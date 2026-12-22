@@ -7,7 +7,15 @@ target count, derived from GitHub-assigned demand.
 
 Enable the allocator with `RUNNERHUB_ADMISSION_FAIRNESS=true` in the controller
 environment after upgrading the controller and participating scale-set
-listeners. The flag defaults to false. Disable it and restart the controller
+listeners:
+
+- **Docker Compose:** set it in `.env`, then run `docker compose ... up -d`.
+- **TrueNAS Custom App:** edit the app's YAML and set
+  `RUNNERHUB_ADMISSION_FAIRNESS: "true"` on the `control` service. Apps
+  installed from an older template need the line added.
+- **TrueNAS catalog app:** turn on **Fair Scheduling Between Pools**.
+
+The flag defaults to false. Disable it and restart the controller
 to roll back. Older listeners continue to use their existing capacity
 preflight and can still provision, subject to any waiting pools that report
 demand. They do not earn a turn until upgraded.
@@ -82,6 +90,8 @@ Each entry in `eligibleDomains` lists compatible agents and one physical
 budget. Residual resources account for live workers across all pools,
 including cleanup reservations that no longer consume pool concurrency.
 Multiple pools may show the same domain. Never add their budgets together.
+`capacity` is physical. `residual.cpuMillis` is measured against `effectiveCpuMillis`,
+which is higher while [CPU overcommit](CPU_OVERCOMMIT.md) is active.
 These readings precede any hypothetical fairness claims. Maintenance,
 security checks and actual worker creation remain separate gates.
 

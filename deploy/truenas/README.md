@@ -430,6 +430,39 @@ secrets/
 
 The `data/` directory contains the persisted GitHub owner claim and `github-sessions.json`. The session file contains GitHub OAuth access/refresh credentials and is written with mode `0600`, so protect `data/` backups as sensitive material. The GitHub App private key and client secret may be local under `secrets/` or externally managed.
 
+Take a recursive ZFS snapshot of the parent dataset, or stop the app before copying the files. Copying `data/` file by file while RunnerHub is running can catch the database halfway through a change.
+
+### Database snapshots
+
+RunnerHub also saves its own database snapshots in `data/backups/`: one a day, keeping 7, and one before the first start of a new version, keeping 3. Existing apps get this with the new image, without a YAML change. To change it, set these on the `control` service:
+
+```yaml
+RUNNERHUB_BACKUP_ENABLED: "true"
+RUNNERHUB_BACKUP_INTERVAL: 24h
+RUNNERHUB_BACKUP_KEEP: "7"
+RUNNERHUB_BACKUP_DIR: ""   # empty means /data/backups
+```
+
+These snapshots contain only the database. They don't include the owner claim, `github-sessions.json`, `agent/`, `secrets/` or the app's YAML, and they're on the same pool, so they don't replace the backup above. See [Backups](../../docs/SELF_HOSTING.md#backups) for what each missing file means, and for what happens when a snapshot fails.
+
+To restore one:
+
+1. Stop the RunnerHub app in TrueNAS and wait until it shows as stopped.
+2. In a TrueNAS shell, list the snapshots. Use your own data path and the control image the app uses:
+
+   ```bash
+   sudo docker run --rm -v /mnt/tank/runnerhub/data:/data -e RUNNERHUB_DB=/data/runnerhub.db \
+     --entrypoint runnerhub-restore ghcr.io/eutelic/runnerhub-control:latest
+   ```
+
+3. Run the same command again with the snapshot's name at the end. It refuses if the control plane is still running or the snapshot is damaged. The database it replaces is kept in `data/runnerhub.db.replaced-<time>/`. If the command is interrupted, run it again before starting the app.
+4. To undo an upgrade, set the app's images to the previous `sha-` tag. With `:latest`, the new version upgrades the restored database again.
+5. Start the app.
+
+If you set `RUNNERHUB_BACKUP_DIR` to another mount, add the same mount and variable to the command. That directory must have mode `0700` and belong to user `10001`; RunnerHub doesn't change it for you.
+
+Agents must enroll again after a restore, because their credentials change each time they check in. See [After a restore](../../docs/SELF_HOSTING.md#restore-a-snapshot).
+
 ## Updates and rollback
 
 The template defaults to `:latest` with `pull_policy: always`.
@@ -510,8 +543,8 @@ After the Deployments wizard installs the standalone deployer:
    provisioned. Already-running jobs on all hosts keep working.
 5. Only after there are **zero active/provisioning/cleanup-reserved workers**
    does the separate deployer ask TrueNAS to pull and redeploy the RunnerHub
-   app. It verifies the new app's health and the exact maintenance generation,
-   then resumes admissions. The default drain deadline is four hours.
+   app. It verifies the new app's health, its readiness (`/readyz`) and the
+   exact maintenance generation, then resumes admissions. The default drain deadline is four hours.
 6. If draining times out **before** an app update, the deployer attempts to
    resume admissions and reports failure. If TrueNAS redeployment or health
    verification fails **after an update was attempted**, admissions remain

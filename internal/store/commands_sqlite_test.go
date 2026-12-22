@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/provider"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func TestCommandTimestampMigrationPreservesNanosecondOrdering(t *testing.T) {
@@ -415,6 +416,7 @@ VALUES(?,?,?,'create','{}',?,?,?,?)`, row.id, row.host, row.id, stamp, row.attem
 	if err != nil || len(workers) != 1 || workers[0].ID != "lost" || !workers[0].UnconfirmedCreate {
 		t.Fatalf("reservations after upgrade and pruning: %+v, %v", workers, err)
 	}
+	storetest.Listened(t, st, now, 4*time.Hour)
 	res, err := st.ReleaseLostHostWorker(ctx, LostWorkerRelease{Before: workers[0], Now: now, LostBefore: now.Add(-2 * time.Hour)})
 	if err != nil || !res.Saved || !res.Quarantined || res.Worker.UnconfirmedCreate {
 		t.Fatalf("transfer to quarantine: %+v, %v", res, err)

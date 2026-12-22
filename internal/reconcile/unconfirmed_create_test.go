@@ -16,6 +16,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func timedOutCreate(t *testing.T) (*store.SQLite, *Reconciler, *api.Service, agent.Command) {
@@ -174,5 +175,106 @@ func TestCreateExpiryBetweenResultAndAck(t *testing.T) {
 	hosts, workers, err := st.PlacementSnapshot(ctx)
 	if err != nil || len(workers) != 0 || len(hosts[0].PendingLostCleanup) != 0 || countAudit(t, st, "create_failed_without_handle") != 1 {
 		t.Fatalf("expiry raced past the failure: hosts=%+v workers=%+v err=%v", hosts, workers, err)
+	}
+}
+
+// GitHub can report a job finished before the host reports creating its
+// container. The worker must stay until that report arrives: the command of a
+// deleted worker is never delivered again, so its container would remain.
+func TestFinishedJobWaitsForItsCreateResult(t *testing.T) {
+	for _, created := range []bool{true, false} {
+		t.Run(fmt.Sprintf("created=%t", created), func(t *testing.T) {
+			ctx := t.Context()
+			st, r, _, cmd := timedOutCreate(t)
+			w, err := st.GetWorker(ctx, "w")
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.State, w.FailureReason, w.JobID, w.JobResult = core.WorkerCompleted, "", "123", "succeeded"
+			if err := st.UpsertWorker(ctx, w); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := r.Once(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w, _ = st.GetWorker(ctx, "w"); w.State != core.WorkerCleanupPending {
+				t.Fatalf("worker is %s while its create is outstanding", w.State)
+			}
+			res := agent.CommandResult{CommandID: cmd.ID, WorkerID: cmd.WorkerID, SafeError: "create failed"}
+			if created {
+				res = agent.CommandResult{CommandID: cmd.ID, WorkerID: cmd.WorkerID, OK: true, Handle: &provider.WorkerHandle{HostID: "A", ProviderID: "104"}}
+			}
+			if err := r.Hub.HandleResult(ctx, "A", res); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := r.Once(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w, err = st.GetWorker(ctx, "w")
+			if err != nil || w.JobResult != "succeeded" {
+				t.Fatalf("job outcome lost: %+v %v", w, err)
+			}
+			commands := r.Hub.Next("A")
+			if !created {
+				if w.State != core.WorkerDeleted || len(commands) != 0 {
+					t.Fatalf("worker is %s with %d commands after a failed create", w.State, len(commands))
+				}
+				return
+			}
+			if len(commands) != 1 || commands[0].Type != agent.CommandDelete || commands[0].Handle.ProviderID != "104" {
+				t.Fatalf("created container is not being deleted: %+v", commands)
+			}
+		})
+	}
+}
+
+// An online host that never reports the create must not hold a finished worker
+// forever. After the host-lost threshold the existing quarantine takes over,
+// and the capacity stays reserved the whole time.
+func TestFinishedJobStopsWaitingForItsCreateResult(t *testing.T) {
+	ctx := t.Context()
+	st, r, _, _ := timedOutCreate(t)
+	w, err := st.GetWorker(ctx, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	w.State, w.FailureReason, w.JobID, w.JobResult, w.UpdatedAt = core.WorkerCompleted, "", "123", "succeeded", now
+	if err := st.UpsertWorker(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	check := func(at time.Duration, state core.WorkerState) {
+		t.Helper()
+		r.Now = func() time.Time { return now.Add(at) }
+		storetest.Listened(t, st, r.Now(), at+time.Hour)
+		if _, err := st.UpdateHost(ctx, "A", func(h *core.Host) error { h.LastSeenAt = r.Now(); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Once(ctx); err != nil {
+			t.Fatal(err)
+		}
+		w, err := st.GetWorker(ctx, "w")
+		if err != nil || w.State != state {
+			t.Fatalf("at %s worker is %s, want %s (%v)", at, w.State, state, err)
+		}
+		hosts, workers, err := st.PlacementSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cpu := scheduler.SummarizeHosts(hosts, workers)["A"].Reserved.CPUMillis; cpu != 1000 {
+			t.Fatalf("at %s the host reserves %d CPU, want 1000", at, cpu)
+		}
+	}
+	check(0, core.WorkerCleanupPending)
+	check(DefaultHostLostAfter-time.Minute, core.WorkerCleanupPending)
+	check(DefaultHostLostAfter+time.Minute, core.WorkerDeleted)
+	check(DefaultHostLostAfter+2*time.Minute, core.WorkerDeleted)
+	h, err := st.GetHost(ctx, "A")
+	if err != nil || h.State != core.HostOnline || len(h.PendingLostCleanup) != 1 {
+		t.Fatalf("container was not quarantined: %+v %v", h, err)
 	}
 }

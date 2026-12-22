@@ -64,6 +64,9 @@ func (s *Service) maintenanceSnapshot(ctx context.Context) (map[string]any, erro
 		"paused": state.Paused, "generation": state.Generation,
 		"reason": state.Reason, "requestedBy": state.RequestedBy,
 		"requestedAt": state.RequestedAt, "activeWorkers": active, "phase": phase,
+		// Tells the deployer that this version serves /readyz, so it must not
+		// treat a failing or intercepted /readyz as an older control plane.
+		"readinessSupported": s.Readiness != nil,
 	}
 	if state.Paused {
 		if gate, result := s.manualResumeGate(); gate != "" {
@@ -211,6 +214,7 @@ func (s *Service) resumeMaintenance(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	state.Paused = false
+	state.ResumedAt = time.Now().UTC()
 	if err := st.SetMaintenance(r.Context(), state); err != nil {
 		problem(w, 500, err)
 		return

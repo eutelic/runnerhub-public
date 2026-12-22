@@ -84,7 +84,7 @@ func (t organizationTokens) Token(ctx context.Context, scope core.GitHubScope) (
 		return "", errors.New("organization installation scope mismatch")
 	}
 	key := scopeCacheKey(scope) + ":installation:" + strconv.FormatInt(t.id, 10)
-	token, err := t.app.cachedToken(ctx, scope, key, t.id, false)
+	token, err := t.app.cachedToken(ctx, scope, key, t.id, "")
 	if err != nil {
 		return "", errors.New("cannot obtain organization installation access; confirm the App installation is active")
 	}

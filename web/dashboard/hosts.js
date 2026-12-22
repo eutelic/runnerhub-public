@@ -9,6 +9,20 @@ function hostDinDBudgetText(host){
   }
   return '—';
 }
+// Describe the domain's overcommit in words; the scheduler decides the numbers.
+function hostCPUOvercommitText(host){
+  const accounting=host?.accounting;
+  const percent=Number(accounting?.cpuOvercommitPercent||100);
+  const own=Number(host?.cpuOvercommitPercent||100);
+  const busy=Number.isFinite(host?.cpuBusyPercent)?' · Machine CPU use: '+host.cpuBusyPercent+'%':'';
+  if(percent<=100)return (own>100?' · CPU overcommit '+own/100+'× has no effect: another agent in this placement domain is set to 1×':'')+busy;
+  const state={
+    active:'active',
+    saturated:'paused: the machine is busy, so new jobs are limited to physical CPU',
+    no_telemetry:'paused: an online agent here is not reporting CPU use, so new jobs are limited to physical CPU'
+  }[accounting.cpuOvercommitState]||'unknown';
+  return ' · Effective CPU: '+cpuCores(accounting.effectiveCpuMillis)+' cores ('+percent/100+'× overcommit, '+state+')'+busy;
+}
 function hostStateRank(host){
   return ({online:0,draining:1,offline:2,archived:3})[String(host?.state||'').toLowerCase()]??3;
 }
@@ -276,7 +290,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       sameNameNote+sharedMachineNote+sharedCapacityNote+offlineNote+mergedNote+previousNote+updateNote+updateOperationNote+
       (state==='archived'?'':'<details class="host-settings" data-host-settings="'+esc(h.id)+'"><summary data-focus-key="host:'+esc(h.id)+':settings-summary">Capacity and scheduling settings</summary>'+
       '<div class="host-resources">'+(h.placementDomainId?'Shared placement-domain resources':'Agent capacity')+' · CPU: '+esc(capacity?.cpuMillis?(used?cpuCores(used.cpu):'unknown')+' / '+cpuCores(capacity.cpuMillis)+' cores':'unknown')+
-      ' · RAM: '+esc(capacity?.memoryBytes?(used?gib(used.ram):'unknown')+' / '+gib(capacity.memoryBytes)+' GiB':'unknown')+
+      esc(hostCPUOvercommitText(h))+' · RAM: '+esc(capacity?.memoryBytes?(used?gib(used.ram):'unknown')+' / '+gib(capacity.memoryBytes)+' GiB':'unknown')+
       ' · Disk available: '+esc(capacity?.diskBytes?gib(capacity.diskBytes)+' GiB':'unknown')+
       ' · DinD budget: '+esc(hostDinDBudgetText(h))+'</div>'+
       (String(h.provider||'').toLowerCase()==='docker'
@@ -289,7 +303,11 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       '<label>Tags<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':tag-input" data-host-tag-input="'+esc(h.id)+'" value="'+
       esc(draft?.tags??hostTagText(h))+'" placeholder="gpu, high-memory"></label></div>'+
       '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-tags" data-host-tags="'+esc(h.id)+'">'+
-      (draft?'Save changes':'Save')+'</button></details>')+'</article>';
+      (draft?'Save changes':'Save')+'</button>'+
+      '<div class="resource-grid"><label>CPU overcommit factor (admin)<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':cpu-overcommit-input" data-host-cpu-overcommit-input="'+esc(h.id)+
+      '" type="number" min="1" max="2" step="0.05" value="'+esc(hostCPUOvercommitDrafts.get(h.id)??Number(h.cpuOvercommitPercent||100)/100)+'"></label>'+
+      '<div class="resource-note muted">1 reserves physical CPU only. Above 1, more jobs share the CPU and may run slower when they peak together. RAM, disk and GPUs are never overcommitted. Keep 1 on a NAS or for latency-sensitive jobs.</div></div>'+
+      '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-cpu-overcommit" data-host-cpu-overcommit="'+esc(h.id)+'">Save CPU overcommit</button></details>')+'</article>';
   }).join('');
   const html=summary+warnings.join('')+'<div class="host-list">'+(cards||'<div class="empty">No hosts match this filter.</div>')+'</div>';
   renderPreservingTableScroll(els.hosts,html);
@@ -367,6 +385,21 @@ async function toggleHostScheduling(button){
   try{
     await j('/api/v1/hosts/'+encodeURIComponent(id)+'/scheduling',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({schedulingDisabled:disabled})});
     message(disabled?'Host disabled for new runner placement. Existing workers remain running.':'Host enabled for runner placement.','success');
+    await refresh(true);
+  }catch(e){message(e.message,'error')}finally{button.disabled=false}
+}
+
+async function saveHostCPUOvercommit(button){
+  const id=button.dataset.hostCpuOvercommit;
+  const input=els.hosts.querySelector('[data-host-cpu-overcommit-input="'+CSS.escape(id)+'"]');
+  const factor=Number(input?.value);
+  const percent=Math.round(factor*100);
+  if(!Number.isFinite(factor)||percent<100||percent>200)return message('CPU overcommit must be between 1 and 2.','error');
+  button.disabled=true;
+  try{
+    await j('/api/v1/hosts/'+encodeURIComponent(id)+'/cpu-overcommit',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({cpuOvercommitPercent:percent})});
+    hostCPUOvercommitDrafts.delete(id);
+    message('CPU overcommit set to '+percent/100+'×. Running jobs are not affected.','success');
     await refresh(true);
   }catch(e){message(e.message,'error')}finally{button.disabled=false}
 }

@@ -376,6 +376,7 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	spec := provider.NewWorkerSpec(pool, worker, jit.EncodedConfig)
+	spec.CPUWeight = scheduler.WorkerCPUWeight(decision, pool)
 	if err := s.Hub.Enqueue(worker.HostID, agent.Command{Type: agent.CommandCreate, WorkerID: id, Provider: worker.ProviderID, Spec: &spec}); err != nil {
 		worker.State = core.WorkerFailed
 		worker.FailureReason = truncate(err.Error())
@@ -545,6 +546,15 @@ type scaleEventRequest struct {
 	RunnerRequestID int64 `json:"runnerRequestId,omitempty"`
 }
 
+// beforeRunnerReady reports whether the runner may already be running although
+// the worker is not ready yet. The host reports a created container separately
+// from GitHub's job events. If that report is slow or the host loses its
+// connection, GitHub's event arrives first; refusing it would make the listener
+// exit and receive the same event again.
+func beforeRunnerReady(state core.WorkerState) bool {
+	return state == core.WorkerProvisioning || state == core.WorkerStarting || state == core.WorkerRegistering
+}
+
 func applyScaleEventState(wk *core.Worker, in scaleEventRequest, state string) error {
 	switch state {
 	case "started", "busy":
@@ -554,7 +564,7 @@ func applyScaleEventState(wk *core.Worker, in scaleEventRequest, state string) e
 		if wk.StartedAt.IsZero() {
 			wk.StartedAt = time.Now().UTC()
 		}
-		if wk.State == core.WorkerRegistering {
+		if beforeRunnerReady(wk.State) {
 			wk.State = core.WorkerReady
 		}
 		if wk.State != core.WorkerBusy {
@@ -568,7 +578,7 @@ func applyScaleEventState(wk *core.Worker, in scaleEventRequest, state string) e
 			wk.CompletedAt = time.Now().UTC()
 		}
 		if wk.State != core.WorkerCompleted {
-			if wk.State == core.WorkerRegistering {
+			if beforeRunnerReady(wk.State) {
 				// A trusted scale-set completion may arrive before RunnerHub
 				// observes the started callback. The handler verified the complete
 				// pool, runner, repository, workflow, run, and job identity above;
@@ -722,6 +732,21 @@ func isLateStartAfterIdleRemoval(state string, wk core.Worker) bool {
 	return isStart && wk.JobResult == "idle-removed" && isStopping
 }
 
+// isFirstStartAfterExit matches a job so short that the host reported its
+// container's exit before GitHub's started event arrived. There is no recorded
+// job to compare with, and the job's completion event still records the outcome.
+func isFirstStartAfterExit(state string, wk core.Worker, in scaleEventRequest) bool {
+	if (state != "started" && state != "busy") || wk.JobID != "" || wk.WorkflowRunID != 0 ||
+		strings.TrimSpace(in.JobID) == "" || in.WorkflowRunID <= 0 {
+		return false
+	}
+	switch wk.State {
+	case core.WorkerCompleted, core.WorkerFailed, core.WorkerCleanupPending, core.WorkerDeleting:
+		return true
+	}
+	return false
+}
+
 func validateScaleEventIdentity(wk core.Worker, in scaleEventRequest, state string) error {
 	if !isTerminalScaleEvent(state) {
 		return nil
@@ -732,7 +757,7 @@ func validateScaleEventIdentity(wk core.Worker, in scaleEventRequest, state stri
 	if wk.WorkflowRunID > 0 && in.WorkflowRunID > 0 && wk.WorkflowRunID != in.WorkflowRunID {
 		return errors.New("terminal event workflow run does not match the worker")
 	}
-	if wk.State == core.WorkerRegistering && (state == "completed" || state == "canceled") {
+	if beforeRunnerReady(wk.State) && (state == "completed" || state == "canceled") {
 		return validateRegistrationTerminalEvent(wk, in)
 	}
 	return nil
@@ -926,15 +951,26 @@ func startedJobMatches(wk core.Worker, in scaleEventRequest) bool {
 // supply the job outcome for a worker whose provider resource ended before the
 // listener reported the job.
 func providerAbsenceOutcomeRecoverable(wk core.Worker, in scaleEventRequest) bool {
-	switch {
-	case wk.FailureReason == providerExitedBeforeRunnable:
-		return validateRegistrationTerminalEvent(wk, in) == nil
-	case wk.ProviderGoneBeforeCleanup || wk.FailureReason == providerDisappearedBeforeCleanup:
-		return startedJobMatches(wk, in)
-	case wk.FailureReason == core.HostLostReason:
-		return startedJobMatches(wk, in)
+	if startedJobMatches(wk, in) {
+		return true
 	}
-	return false
+	if createNeverDispatched(wk) || validateRegistrationTerminalEvent(wk, in) != nil {
+		return false
+	}
+	// The host can report any failure before GitHub's started event, which is
+	// then ignored (isFirstStartAfterExit). With no recorded job to compare,
+	// the verified completion is the only record of the job.
+	if wk.JobID == "" && wk.WorkflowRunID == 0 {
+		return true
+	}
+	// A clean exit after registration leaves no failure reason.
+	return (wk.FailureReason == "" || wk.FailureReason == providerExitedBeforeRunnable) && !wk.ProviderGoneBeforeCleanup
+}
+
+// createNeverDispatched reports whether no host was ever given the worker's
+// create command, so its runner cannot have run a job.
+func createNeverDispatched(wk core.Worker) bool {
+	return wk.FailureReason == admissionAbandonedReason || wk.FailureReason == store.UndeliveredCreateReason
 }
 
 // providerAbsenceFailure reports whether a failure reason only records that
@@ -1031,6 +1067,11 @@ func (s *Service) handleScaleEvent(w http.ResponseWriter, r *http.Request, in sc
 		writeJSON(w, 200, wk)
 		return 0, nil
 	}
+	if isFirstStartAfterExit(state, *wk, in) {
+		s.auditIgnoredScaleEvent(r, wk.ID, "started event after the worker exited", scaleEventMissingCorrelation, in)
+		writeJSON(w, 200, wk)
+		return 0, nil
+	}
 	if err := validateScaleEventIdentity(*wk, in, state); err != nil {
 		return 409, err
 	}
@@ -1097,6 +1138,7 @@ func (s *Service) enqueueWorker(ctx context.Context, pool core.RunnerPool, runne
 	aggregateResources := pool.Isolation == core.IsolationContainerDinD && scheduler.HostSupportsAggregateResourceGroups(decision.Host)
 	worker := core.Worker{Warm: warm, ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: runnerName, GitHubRunnerID: githubRunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, Repository: repository, WorkflowRef: workflow, CreatedAt: now, UpdatedAt: now}
 	spec := provider.NewWorkerSpec(pool, worker, jitConfig)
+	spec.CPUWeight = scheduler.WorkerCPUWeight(decision, pool)
 	if err := s.Hub.EnqueueWorkerCreate(ctx, worker, spec); err != nil {
 		s.workerScheduleMu.Unlock()
 		return core.Worker{}, err

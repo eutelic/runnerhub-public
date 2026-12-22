@@ -51,6 +51,7 @@ const connectAllResults=new Map();
 let connectAllProgress='';
 let hiddenRepoAccounts=loadHiddenRepoAccounts();
 const hostDrafts=new Map();
+const hostCPUOvercommitDrafts=new Map();
 const hostUpdateChecks=new Map();
 const hostUpdateOperations=new Map();
 const snapshot={};
@@ -106,6 +107,7 @@ function clearDashboardSnapshot(){
   efficiencyCache={key:'',at:0,value:[],errors:[]};
   latencyCache={at:0,value:null,error:''};
   hostDrafts.clear();
+  hostCPUOvercommitDrafts.clear();
   hostUpdateChecks.clear();
   hostUpdateOperations.clear();
   historyLastUpdated=0;

@@ -248,7 +248,7 @@ func (p *Provider) probeSystemdAggregateGroup(ctx context.Context, name string, 
 		return "systemd_cleanup_recovery_failed"
 	}
 	defer dir.Close()
-	record, err := p.prepareSystemdGroup(ctx, dir, "", resources)
+	record, err := p.prepareSystemdGroup(ctx, dir, "", resources, 0)
 	if err != nil {
 		log.Printf("docker: prepare systemd aggregate probe: %s", sanitizeDiagnostics(err.Error()))
 		reason := aggregateParentFailureReason(err)
@@ -270,7 +270,7 @@ func (p *Provider) probeSystemdAggregateGroup(ctx context.Context, name string, 
 func (p *Provider) prepareProbeCgroupFSGroup(ctx context.Context, suffix string, resources core.Resources) (aggregateGroup, string) {
 	hostReason := "host_cgroup_inaccessible"
 	if p.cgroupRootReadable() {
-		group, err := p.prepareCgroupFSGroup("probe-"+suffix, resources)
+		group, err := p.prepareCgroupFSGroup("probe-"+suffix, resources, 0)
 		if err == nil {
 			return group, ""
 		}
@@ -281,7 +281,7 @@ func (p *Provider) prepareProbeCgroupFSGroup(ctx context.Context, suffix string,
 		// decision and staging acceptance are recorded.
 		return aggregateGroup{}, hostReason
 	}
-	group, err := p.prepareBudgetGroup(ctx, probePrefix+suffix, probePrefix+suffix, "", resources, "")
+	group, err := p.prepareBudgetGroup(ctx, probePrefix+suffix, probePrefix+suffix, "", resources, 0, "")
 	if err != nil {
 		if cleanupErr := p.cleanupProbeGroup(ctx, group); cleanupErr != nil {
 			// Budget probe groups have no worker marker. A failed rollback must
@@ -493,7 +493,7 @@ func (p *Provider) cgroupRootReadable() bool {
 	return hasCPU && hasMemory
 }
 
-func (p *Provider) prepareCgroupFSGroup(name string, resources core.Resources) (aggregateGroup, error) {
+func (p *Provider) prepareCgroupFSGroup(name string, resources core.Resources, weight int) (aggregateGroup, error) {
 	root := p.cfg.CgroupRoot
 	if err := enableControllers(root); err != nil {
 		return aggregateGroup{}, &aggregateParentError{stage: "enable root controllers", err: err}
@@ -518,6 +518,12 @@ func (p *Provider) prepareCgroupFSGroup(name string, resources core.Resources) (
 		removeEmptyCgroupTree(groupPath)
 		return aggregateGroup{}, &aggregateParentError{stage: "write worker limits", err: err}
 	}
+	if validCPUWeight(weight) {
+		if err := os.WriteFile(filepath.Join(groupPath, "cpu.weight"), []byte(strconv.Itoa(weight)), 0o644); err != nil {
+			removeEmptyCgroupTree(groupPath)
+			return aggregateGroup{}, &aggregateParentError{stage: "write worker CPU weight", err: err}
+		}
+	}
 	return aggregateGroup{
 		Driver:       "cgroupfs",
 		Parent:       "/runnerhub/" + groupName,
@@ -525,7 +531,7 @@ func (p *Provider) prepareCgroupFSGroup(name string, resources core.Resources) (
 	}, nil
 }
 
-func (p *Provider) createSystemdGroup(ctx context.Context, record pendingSystemdGroup, resources core.Resources) error {
+func (p *Provider) createSystemdGroup(ctx context.Context, record pendingSystemdGroup, resources core.Resources, weight int) error {
 	if err := images.ValidatePinned(p.cfg.DinDImage); err != nil {
 		return &aggregateParentError{stage: "validate systemd helper image", err: err}
 	}
@@ -562,6 +568,9 @@ func (p *Provider) createSystemdGroup(ctx context.Context, record pendingSystemd
 		// unbounded and a DinD worker can push the whole host into swap.
 		limit := strconv.FormatInt(resources.MemoryBytes, 10)
 		args = append(args, "MemoryMax="+limit, "MemorySwapMax="+limit)
+	}
+	if validCPUWeight(weight) {
+		args = append(args, "CPUWeight="+strconv.Itoa(weight))
 	}
 	if len(args) > 3 {
 		if _, err := p.hostSystemd(ctx, "systemctl", args...); err != nil {
@@ -792,11 +801,11 @@ func (p *Provider) prepareAggregateResourceGroup(ctx context.Context, s provider
 	var err error
 	switch {
 	case budget:
-		group, err = p.prepareBudgetGroup(ctx, workerContainerName(s.WorkerID), s.WorkerID, s.PoolID, s.Resources, secretDir)
+		group, err = p.prepareBudgetGroup(ctx, workerContainerName(s.WorkerID), s.WorkerID, s.PoolID, s.Resources, s.CPUWeight, secretDir)
 	case driver == "cgroupfs":
-		group, err = p.prepareCgroupFSGroup(s.WorkerID, s.Resources)
+		group, err = p.prepareCgroupFSGroup(s.WorkerID, s.Resources, s.CPUWeight)
 	case driver == "systemd":
-		group, err = p.prepareWorkerSystemdGroup(ctx, stateWorker, secretDir, s.Resources)
+		group, err = p.prepareWorkerSystemdGroup(ctx, stateWorker, secretDir, s.Resources, s.CPUWeight)
 		if err != nil && !group.recovered {
 			p.disableAggregateResourceGroups()
 		}

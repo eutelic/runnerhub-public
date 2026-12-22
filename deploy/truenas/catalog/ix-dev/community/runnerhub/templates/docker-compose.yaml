@@ -35,7 +35,27 @@
 {% do control.environment.add_env("RUNNERHUB_ADMIN_KEY_FILE", "/run/runnerhub-secrets/admin-key") %}
 {% do control.environment.add_env("RUNNERHUB_SCALESET_KEY_FILE", "/run/runnerhub-secrets/scaleset-key") %}
 {% do control.environment.add_env("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", "false") %}
+{% do control.environment.add_env("RUNNERHUB_ADMISSION_FAIRNESS", values.runnerhub.admission_fairness) %}
+{% do control.environment.add_env("RUNNERHUB_BACKUP_ENABLED", values.runnerhub.database_snapshots) %}
 {% do control.environment.add_env("RUNNERHUB_STUCK_JOB_WATCHDOG", values.runnerhub.stuck_job_watchdog) %}
+{% if values.runnerhub.metrics_key %}
+  {% do control.environment.add_env("RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key) %}
+{% endif %}
+{# Optional fleet alert notifications. Earlier installs have no saved alerts section. #}
+{% set alerts = values.get("alerts", {}) %}
+{% if alerts.get("enabled", false) %}
+  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_URL", alerts.webhook_url) %}
+  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_FORMAT", alerts.format) %}
+  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_MIN_SEVERITY", alerts.min_severity) %}
+  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_DELAY", "%dm"|format(alerts.delay_minutes)) %}
+  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP", "true" if alerts.allow_http else "false") %}
+  {% if alerts.token %}
+    {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_TOKEN", alerts.token) %}
+  {% endif %}
+  {% if alerts.signing_secret %}
+    {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET", alerts.signing_secret) %}
+  {% endif %}
+{% endif %}
 {% if values.github.enabled %}
   {% do control.environment.add_env("RUNNERHUB_PUBLIC_URL", values.github.public_url) %}
   {% do control.environment.add_env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com") %}

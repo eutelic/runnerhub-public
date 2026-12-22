@@ -10,8 +10,10 @@ function resetFleetAlertState(){
   if(live)live.textContent='';
 }
 function fleetAlertMuted(a){return !!(a.mutedUntil&&Date.parse(a.mutedUntil)>Date.now())}
+// A severity rise after the acknowledgement needs a new one.
+function fleetAlertAcknowledged(a){return !!a.acknowledgedAt&&!(a.acknowledgedSeverity==='warning'&&a.severity==='critical')}
 // Meaningful state only: timestamps such as lastSeenAt are deliberately ignored.
-function fleetAlertStateKey(a){return [a.state,a.acknowledgedAt?'ack':'',fleetAlertMuted(a)?'muted':''].join('|')}
+function fleetAlertStateKey(a){return [a.state,fleetAlertAcknowledged(a)?'ack':'',fleetAlertMuted(a)?'muted':''].join('|')}
 // Announce only alert changes through one polite live region; unchanged refreshes stay silent.
 function announceFleetAlertChanges(active){
   const states=new Map(active.map(a=>[a.id||a.title,{title:a.title||'Fleet alert',key:fleetAlertStateKey(a)}]));
@@ -39,7 +41,7 @@ function renderPersistentFleetAlerts(alerts){
     const muted=fleetAlertMuted(alert);
     const affected=[alert.repository,alert.affectedType&&alert.affectedId?alert.affectedType+' '+alert.affectedId:''].filter(Boolean).join(' · ');
     const actions=alert.state!=='active'?'':
-      '<div class="actions">'+(alert.acknowledgedAt?'<span class="badge neutral">Acknowledged</span>':
+      '<div class="actions">'+(fleetAlertAcknowledged(alert)?'<span class="badge neutral">Acknowledged</span>':
       '<button type="button" class="secondary compact" data-focus-key="fleet-alert:'+esc(alert.id)+':acknowledge" data-fleet-alert-server-id="'+esc(alert.id)+'" data-fleet-alert-server-action="acknowledge">Acknowledge</button>')+
       (muted?'<span class="muted small">Muted until '+esc(fmtTime(alert.mutedUntil))+'</span><button type="button" class="secondary compact" data-focus-key="fleet-alert:'+esc(alert.id)+':unmute" data-fleet-alert-server-id="'+esc(alert.id)+'" data-fleet-alert-server-action="unmute">Unmute</button>':
       '<button type="button" class="secondary compact" data-focus-key="fleet-alert:'+esc(alert.id)+':mute" data-fleet-alert-server-id="'+esc(alert.id)+'" data-fleet-alert-server-action="mute">Mute 1h</button>')+
@@ -58,6 +60,50 @@ function renderPersistentFleetAlerts(alerts){
     '<div class="muted small">No active sustained fleet alerts.</div>';
   renderPreservingTableScroll(container,'<div class="fleet-alert-heading"><strong>Fleet alerts</strong><span class="muted small">Server monitored · durable across tabs and restarts</span></div>'+body+
     (resolved.length?'<details><summary data-focus-key="fleet-alert-resolved-summary">Recent resolved alerts ('+resolved.length+')</summary><div class="fleet-alert-list">'+resolved.map(row).join('')+'</div></details>':''));
+}
+
+let alertTestPending=false;
+let alertDeliveryStatus=null;
+function alertDeliveryResultText(last){
+  if(!last)return 'nothing sent yet';
+  const what=last.event==='test'?'test notification':(last.event==='resolve'?'resolved: ':'')+(last.title||'alert');
+  const reason=last.error?' ('+last.error+')':'';
+  const outcome=last.state==='delivered'?'delivered':last.state==='pending'?
+    'attempt '+(last.attempts||1)+' '+(last.error?'failed'+reason+', retrying':'in progress'):
+    last.state==='cancelled'?'withdrawn':'failed'+reason;
+  return 'last: '+what+' '+outcome+' · '+fmtTime(last.lastAttemptAt);
+}
+function renderAlertDelivery(status){
+  const container=document.getElementById('alert-delivery');
+  if(!container)return;
+  alertDeliveryStatus=status;
+  let html='';
+  if(status&&status.configured===true){
+    const bad=status.last&&status.last.error&&status.last.state!=='delivered';
+    html='<span class="badge '+(bad?'warn':'neutral')+'">Notifications on</span><span class="muted small">'+
+      esc([status.endpoint,(status.format||'json')+' format',status.minSeverity==='critical'?'critical only':'warning and critical',
+        'after '+Math.round(Number(status.delaySeconds||0)/60)+' min',alertDeliveryResultText(status.last)].filter(Boolean).join(' · '))+'</span>'+
+      (status.canTest?'<button type="button" class="secondary compact" data-focus-key="alert-delivery:test" data-alert-delivery-test'+
+        (alertTestPending?' disabled>Sending…':'>Send test notification')+'</button>':'');
+  }else if(status&&status.configured===false){
+    html='<span class="muted small">Alert notifications are off. Set RUNNERHUB_ALERT_WEBHOOK_URL on the control plane to send alerts to a webhook or ntfy.</span>';
+  }
+  if(container.innerHTML!==html)renderPreservingTableScroll(container,html);
+}
+async function sendAlertDeliveryTest(){
+  if(alertTestPending)return;
+  alertTestPending=true;
+  renderAlertDelivery(alertDeliveryStatus);
+  try{
+    const result=await j('/api/v1/fleet-alert-delivery/test',{method:'POST'});
+    if(result?.state==='delivered')message('Test notification delivered.','success');
+    else message('Test notification failed: '+(result?.error||'unknown error'),'error');
+  }catch(error){message(error.message,'error')}
+  finally{
+    alertTestPending=false;
+    renderAlertDelivery(alertDeliveryStatus);
+  }
+  void refresh();
 }
 
 function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress=[],recommendationByPool=new Map()){

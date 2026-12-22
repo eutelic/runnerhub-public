@@ -442,13 +442,30 @@ function showCleanupEvidence(metrics){
   container.append(legacy);
 }
 
+function showStuckJobs(stuckJobs){
+  const container=document.getElementById('stuck-jobs');
+  if(!container)return;
+  const {summary,rows}=window.RunnerHubQueueDiagnostics.describeStuckJobs(stuckJobs?.ok?stuckJobs.value:null);
+  const note=document.createElement('p');
+  note.textContent=summary;
+  container.replaceChildren(note);
+  if(!rows.length)return;
+  const list=document.createElement('ul');
+  for(const row of rows){
+    const item=document.createElement('li');
+    item.textContent=row;
+    list.append(item);
+  }
+  container.append(list);
+}
+
 async function buildBundle(){
   refreshButton.disabled=true;
   copyButton.disabled=true;
   statusEl.className='';
   statusEl.textContent='Collecting diagnostics…';
   try{
-    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories]=await Promise.all([
+    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories,stuckJobs]=await Promise.all([
       collect('auth','/auth/github/status'),
       collect('hosts','/api/v1/hosts'),
       collect('pools','/api/v1/pools'),
@@ -459,13 +476,15 @@ async function buildBundle(){
       collect('poolHealth','/api/v1/pools/health?includeAdmission=true'),
       collect('versions','/api/v1/fleet/versions'),
       collect('metrics','/api/v1/metrics'),
-      collect('repositories','/api/v1/github/connected-repositories')
+      collect('repositories','/api/v1/github/connected-repositories'),
+      collect('stuckJobs','/api/v1/stuck-jobs')
     ]);
     const fullWorkerEvidence=workers.ok?{ok:true,value:workers.value}:workers;
     if(workers.ok)workers.value=sortWorkers(workers.value);
     showReadiness(pools,scalesets,poolHealth);
     showRepositoryAudit(repositories,pools,scalesets,poolHealth,fullWorkerEvidence);
     showCleanupEvidence(metrics);
+    showStuckJobs(stuckJobs);
     incidentSnapshot=[fullWorkerEvidence,pools,hosts,scalesets,runtime];
     renderIncidents();
     if(auth.ok&&auth.value&&typeof auth.value==='object'){
@@ -489,7 +508,8 @@ async function buildBundle(){
       runtimeHealth:runtime,
       poolEligibility:poolHealth,
       versions,
-      metrics
+      metrics,
+      stuckJobs
     };
     bundleEl.value=JSON.stringify(bundle,null,2);
     statusEl.className='success';

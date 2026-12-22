@@ -30,8 +30,8 @@ func TestQueueMetricsDistinguishMissingFromMeasuredZero(t *testing.T) {
 
 	for pool, want := range map[string]PoolSnapshot{
 		"missing":   {},
-		"immediate": {QueueSamples: 1},
-		"mixed":     {QueueSamples: 2, QueueTotal: 6 * time.Second},
+		"immediate": {QueueSamples: 1, QueueBuckets: [len(QueueBuckets)]uint64{1}},
+		"mixed":     {QueueSamples: 2, QueueTotal: 6 * time.Second, QueueBuckets: [len(QueueBuckets)]uint64{1, 1}},
 	} {
 		if got := m.PoolSnapshot(pool); got != want {
 			t.Errorf("pool %q = %+v, want %+v", pool, got, want)

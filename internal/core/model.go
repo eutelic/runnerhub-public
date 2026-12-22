@@ -90,6 +90,14 @@ type Host struct {
 	PendingLostCleanup []LostWorkerCleanup `json:"pendingLostCleanup,omitempty"`
 	ArchivedAt         time.Time           `json:"archivedAt,omitempty"`
 	MergedIntoHostID   string              `json:"mergedIntoHostId,omitempty"`
+	// CPUOvercommitPercent is an admin setting: schedulable CPU as a
+	// percentage of physical CPU. Zero means 100. Read it via CPUOvercommit.
+	CPUOvercommitPercent int `json:"cpuOvercommitPercent,omitempty"`
+	// CPUBusyPercent is the machine's CPU use over about the last minute. Each
+	// heartbeat replaces or clears it, so it is as fresh as LastSeenAt.
+	CPUBusyPercent *int `json:"cpuBusyPercent,omitempty"`
+	// CPUSaturated is stored so a controller restart keeps the hysteresis.
+	CPUSaturated bool `json:"cpuSaturated,omitempty"`
 	// MachineFingerprints is agent-reported evidence of the underlying
 	// machine; see MachineFingerprint. It is never serialized in API
 	// responses: the store persists it through its own host record, and

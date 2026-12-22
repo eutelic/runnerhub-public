@@ -31,7 +31,10 @@ type AdmissionDomain struct {
 	HostIDs  []string       `json:"hostIds"`
 	Capacity core.Resources `json:"capacity"`
 	Reserved core.Resources `json:"reserved"`
-	Residual core.Resources `json:"residual"`
+	// Residual CPU is measured against EffectiveCPUMillis, like admission.
+	Residual           core.Resources     `json:"residual"`
+	EffectiveCPUMillis int64              `json:"effectiveCpuMillis"`
+	CPUOvercommitState CPUOvercommitState `json:"cpuOvercommitState"`
 }
 
 type PoolAdmission struct {
@@ -155,8 +158,9 @@ func (d AdmissionDiagnostics) eligibleDomains(pool core.RunnerPool) []AdmissionD
 			c, r := account.Capacity, account.Reserved
 			rows = append(rows, AdmissionDomain{
 				Domain: key, Capacity: c, Reserved: r,
+				EffectiveCPUMillis: account.EffectiveCPUMillis, CPUOvercommitState: account.CPUOvercommitState,
 				Residual: core.Resources{
-					CPUMillis:   nonnegativeHeadroom(c.CPUMillis, r.CPUMillis),
+					CPUMillis:   nonnegativeHeadroom(account.EffectiveCPUMillis, r.CPUMillis),
 					MemoryBytes: nonnegativeHeadroom(c.MemoryBytes, r.MemoryBytes),
 					DiskBytes:   nonnegativeHeadroom(c.DiskBytes, r.DiskBytes),
 					GPUs:        int(nonnegativeHeadroom(int64(c.GPUs), int64(r.GPUs))),

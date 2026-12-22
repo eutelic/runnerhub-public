@@ -65,7 +65,8 @@ COPY --from=control-build /out/runnerhubd /usr/local/bin/runnerhubd
 COPY deploy/docker/secret-file.sh /usr/local/lib/runnerhub/secret-file.sh
 COPY deploy/docker/control-entrypoint.sh /usr/local/bin/runnerhub-control-entrypoint
 COPY deploy/docker/runnerhub-setup-link /usr/local/bin/runnerhub-setup-link
-RUN chmod 0755 /usr/local/bin/runnerhub-control-entrypoint /usr/local/bin/runnerhub-setup-link
+COPY deploy/docker/runnerhub-restore /usr/local/bin/runnerhub-restore
+RUN chmod 0755 /usr/local/bin/runnerhub-control-entrypoint /usr/local/bin/runnerhub-setup-link /usr/local/bin/runnerhub-restore
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/runnerhub-control-entrypoint"]
 

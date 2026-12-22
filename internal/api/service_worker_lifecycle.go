@@ -261,6 +261,11 @@ func (s *Service) handleFailedAgentResult(ctx context.Context, hostID string, be
 		}
 		return s.handleFailedProviderDelete(ctx, hostID, before, wk, res)
 	}
+	if wk.JobResult != "" {
+		// The job finished before its create was reported as failed. Without a
+		// handle there is nothing to remove, and the job's result stands.
+		return nil
+	}
 	wk.State = core.WorkerFailed
 	wk.FailureReason = truncate(res.SafeError)
 	wk.FailedAt = wk.UpdatedAt
@@ -462,7 +467,7 @@ func (s *Service) cleanupLateWorkerCreate(ctx context.Context, hostID string, be
 		}
 		handle = wk.ProviderHandle
 	}
-	if !res.OK && wk.FailureReason == "" {
+	if !res.OK && wk.FailureReason == "" && wk.JobResult == "" {
 		wk.FailureReason = truncate(res.SafeError)
 		wk.FailedAt = wk.UpdatedAt
 	}
@@ -643,6 +648,9 @@ func cappedResourceRecommendation(p core.RunnerPool, workers []core.Worker, host
 	sized.Resources.MemoryBytes = rec.Recommended.MemoryBytes
 	ceiling, known := scheduler.AutoSizeCPUCeiling(hosts, sized)
 	telemetry.ApplyCPUCeiling(&rec, ceiling, known)
+	if scheduler.CPUOvercommitConfigured(hosts, p) {
+		telemetry.HoldCPUDecrease(&rec)
+	}
 	return rec
 }
 

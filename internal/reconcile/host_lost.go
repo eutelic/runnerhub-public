@@ -30,14 +30,15 @@ func (r *Reconciler) hostLostAfter() time.Duration {
 	}
 }
 
-// hostLost reports whether a host has gone unseen beyond the threshold. A host
-// that never reported a heartbeat, or that is still marked online, is never lost.
-func hostLost(h core.Host, now time.Time, after time.Duration) bool {
+// hostLost reports whether a host has gone unseen beyond the threshold while
+// the control plane was listening. A host that never reported a heartbeat, or
+// that is still marked online, is never lost.
+func (r *Reconciler) hostLost(ctx context.Context, h core.Host, now time.Time, after time.Duration) bool {
 	switch h.State {
 	case core.HostOnline, core.HostArchived:
 		return false
 	}
-	return !h.LastSeenAt.IsZero() && now.Sub(h.LastSeenAt) >= after
+	return !h.LastSeenAt.IsZero() && now.Sub(h.LastSeenAt) >= after && r.heardFor(ctx, h.LastSeenAt, now) >= after
 }
 
 // Release pool slots but retain physical reservations until manual resolution.
@@ -79,7 +80,7 @@ func (r *Reconciler) releaseLostHostWorkers(ctx context.Context, workers []core.
 			continue
 		}
 		release := store.LostWorkerRelease{Before: before, LostBefore: lostBefore, Now: now}
-		if !deferred && !hostLost(host, now, lostAfter) {
+		if !deferred && !r.hostLost(ctx, host, now, lostAfter) {
 			// An outstanding lease can still return normally. Only move
 			// reservations persisted by expiry, including after reconnect.
 			if !before.UnconfirmedCreate || host.State == core.HostOffline {

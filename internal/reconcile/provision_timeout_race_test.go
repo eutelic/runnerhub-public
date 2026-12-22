@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 // Simulate an agent result committed after Once read its worker snapshot,
@@ -129,6 +130,7 @@ func TestProvisionTimeoutCommitsBeforeDeletingGitHubRegistration(t *testing.T) {
 	}
 
 	github := &provisioningTimeoutRunnerSpy{}
+	storetest.Listened(t, st, now, time.Hour)
 	r := &Reconciler{Store: st, GitHub: github, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)
@@ -201,6 +203,7 @@ func TestProvisionTimeoutRetriesFailedGitHubRegistrationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	github := &provisioningTimeoutRunnerSpy{deleteErrOnce: true}
+	storetest.Listened(t, st, now, time.Hour)
 	r := &Reconciler{Store: st, GitHub: github, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)

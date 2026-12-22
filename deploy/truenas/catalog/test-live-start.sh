@@ -105,13 +105,17 @@ echo "[ ok ] $scenario: clean install is healthy"
 
 if [ "$scenario" = github-dashboard ]; then
   # Setup must accept the admin key the install notes tell the user to read.
-  curl --fail --silent "$url/setup/github-app" | grep -q 'name="admin_key"'
+  # Capture output before matching it: grep -q stops reading at the first match,
+  # and pipefail then reports the command that was still writing as failed.
+  page="$(curl --fail --silent "$url/setup/github-app")"
+  grep -q 'name="admin_key"' <<<"$page"
   key="$(compose exec -T runnerhub-control cat /run/runnerhub-secrets/admin-key)"
   submit() {
     curl --silent -H "Origin: $url" --data-urlencode "admin_key=$1" \
       --data-urlencode "owner=catalog-ci" "$url/setup/github-app"
   }
-  submit wrong-key | grep -q 'not valid for this RunnerHub'
+  page="$(submit wrong-key)"
+  grep -q 'not valid for this RunnerHub' <<<"$page"
   page="$(submit "$key")"
   grep -q 'github.com/settings/apps/new' <<<"$page"
   grep -q "$url/setup/github-app/callback" <<<"$page"
@@ -140,7 +144,8 @@ test "$(as_root 'stat -c "%u" /state/data /state/data/runnerhub.db | xargs')" = 
 echo "[ ok ] $scenario: healthy after a restart"
 
 check_saved_app() {
-  compose logs --no-color runnerhub-scaleset | grep -q 'using GitHub App created from the dashboard'
+  logs="$(compose logs --no-color runnerhub-scaleset)"
+  grep -q 'using GitHub App created from the dashboard' <<<"$logs"
   login="$(curl --silent --output /dev/null --write-out '%{http_code} %{redirect_url}' "$url/auth/github/login")"
   python3 - "$login" "$url" <<'PY'
 import sys

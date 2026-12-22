@@ -14,8 +14,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/actions/scaleset"
 )
 
 func TestRegistrationRestartAfterUnconfirmedAdmission(t *testing.T) {
@@ -136,9 +134,9 @@ func TestBoundedRemovalRetriedAfterRestart(t *testing.T) {
 		}
 	})
 	gh := &fakeScaleSetRunnerClient{}
-	restarted := &scaler{journal: j, github: gh}
+	restarted := &scaler{journal: j, github: gh, logger: slog.New(slog.DiscardHandler)}
 	for i := 0; i < 2; i++ {
-		if err := restarted.recoverRegistrations(t.Context(), nil); err != nil {
+		if err := restarted.recoverRegistrations(t.Context(), nil, newRemovalBudget()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,34 +168,13 @@ func TestRegistrationJournalScopeAndWriteFailure(t *testing.T) {
 	}
 }
 
-func TestIdleRemovalFailureRemainsRecoverable(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	defer server.Close()
-	gh := &fakeScaleSetRunnerClient{removeErr: scaleset.NotFoundError}
-	s := &scaler{logger: slog.Default(), journal: registrationJournal(t.TempDir()), github: gh, hub: runnerHubClient{poolID: "p", base: server.URL, http: server.Client()}, names: map[string]string{"test": "w"}}
-	worker := workerResponse{ID: "w", RunnerName: "test", GitHubRunnerID: 42, State: "ready", PoolID: "p"}
-	if n, err := s.removeExcessIdleWorkers(t.Context(), []workerResponse{worker}, 0); err != nil || n != 0 {
-		t.Fatalf("count=%d err=%v", n, err)
-	}
-	if _, err := os.Stat(s.journal.path(42)); err != nil {
-		t.Fatal(err)
-	}
-	gh.removeErr = scaleset.RunnerNotFoundError
-	if err := s.recoverRegistrations(t.Context(), nil); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(gh.removeCalls, []int64{42, 42}) {
-		t.Fatal(gh.removeCalls)
-	}
-}
-
-func TestRegistration404MustMatchRunnerDelete(t *testing.T) {
+func TestRegistration404MustMatchRunner(t *testing.T) {
 	for _, tc := range []struct {
 		method, path string
 		want         bool
 	}{
 		{"POST", "/access_tokens", false}, {"DELETE", "/_apis/distributedtask/pools/0/agents/43", false},
-		{"DELETE", "/_apis/distributedtask/pools/0/agents/42", true},
+		{"DELETE", "/_apis/distributedtask/pools/0/agents/42", true}, {"GET", "/_apis/distributedtask/pools/0/agents/42", true},
 	} {
 		attempt := &registrationRemoval{id: 42}
 		ctx := context.WithValue(t.Context(), registrationRemovalKey{}, attempt)

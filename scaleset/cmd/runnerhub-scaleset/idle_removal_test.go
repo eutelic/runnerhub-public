@@ -1,0 +1,618 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/actions/scaleset"
+)
+
+var errGitHub = errors.New("GitHub failed")
+
+// idleRemoval is a listener with a control plane and a GitHub in memory. It
+// records the order of their calls. Nothing uses the network, so it also works
+// with a controlled clock.
+type idleRemoval struct {
+	*scaler
+	workers  []workerResponse
+	gone     map[int64]bool // runners GitHub no longer has
+	steps    []string
+	requests int // for replacement runners
+
+	remove    func(ctx context.Context, id int64) error // replaces a normal answer
+	lookup    func(ctx context.Context, id int64) error
+	hubStatus func(ctx context.Context, runner string) int
+}
+
+func (r *idleRemoval) RemoveRunner(ctx context.Context, id int64) error {
+	r.steps = append(r.steps, fmt.Sprintf("remove %d", id))
+	if err := r.remove(ctx, id); err != nil {
+		return err
+	}
+	if r.gone[id] {
+		return scaleset.RunnerNotFoundError
+	}
+	r.gone[id] = true
+	return nil
+}
+
+func (r *idleRemoval) GetRunner(ctx context.Context, id int) (*scaleset.RunnerReference, error) {
+	r.steps = append(r.steps, fmt.Sprintf("look up %d", id))
+	if err := r.lookup(ctx, int64(id)); err != nil {
+		return nil, err
+	}
+	if r.gone[int64(id)] {
+		return nil, scaleset.RunnerNotFoundError
+	}
+	return &scaleset.RunnerReference{ID: id, Name: runnerName(int64(id))}, nil
+}
+
+func (r *idleRemoval) GenerateJitRunnerConfig(context.Context, *scaleset.RunnerScaleSetJitRunnerSetting, int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
+	r.requests++
+	return nil, errors.New("no replacement in this test")
+}
+
+func (r *idleRemoval) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	switch req.URL.Path {
+	case "/api/v1/workers":
+		_ = json.NewEncoder(w).Encode(r.workers)
+	case "/api/v1/pools/p/health":
+		_, _ = w.WriteString(`{"healthy":true}`)
+	case "/api/v1/pools/p/scale-admission":
+		_ = json.NewEncoder(w).Encode(scaleAdmissionResponse{Verified: true, Healthy: true})
+	case "/api/v1/scale-events":
+		var event scaleEvent
+		raw, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(raw, &event)
+		r.steps = append(r.steps, fmt.Sprintf("%s %d", event.State, event.GitHubRunnerID))
+		status := r.hubStatus(req.Context(), event.RunnerName)
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+		w.WriteHeader(status)
+		if status == http.StatusOK {
+			r.workers = slices.DeleteFunc(slices.Clone(r.workers), func(w workerResponse) bool { return w.RunnerName == event.RunnerName })
+		}
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+	return w.Result(), nil
+}
+
+func runnerName(id int64) string { return fmt.Sprintf("runner-%d", id) }
+
+func readyWorker(id int64) workerResponse {
+	return workerResponse{ID: fmt.Sprintf("w-%d", id), PoolID: "p", RunnerName: runnerName(id), GitHubRunnerID: id, State: "ready"}
+}
+
+func newIdleRemoval(t *testing.T, idle int64) *idleRemoval {
+	r := &idleRemoval{
+		gone:      map[int64]bool{},
+		remove:    func(context.Context, int64) error { return nil },
+		lookup:    func(context.Context, int64) error { return nil },
+		hubStatus: func(context.Context, string) int { return http.StatusOK },
+	}
+	for id := int64(1); id <= idle; id++ {
+		r.workers = append(r.workers, readyWorker(id))
+	}
+	r.scaler = &scaler{journal: registrationJournal(t.TempDir())}
+	r.restart()
+	return r
+}
+
+// restart replaces the listener by a new one with the same journal.
+func (r *idleRemoval) restart() {
+	r.scaler = &scaler{
+		max: 100, github: r, logger: slog.New(slog.DiscardHandler), journal: r.journal, names: map[string]string{},
+		hub: runnerHubClient{base: "http://hub", poolID: "p", http: &http.Client{Transport: r}},
+	}
+}
+
+func (r *idleRemoval) record(t *testing.T, ids ...int64) {
+	t.Helper()
+	for _, id := range ids {
+		if err := r.journal.save(registration{RemovalOnly: true, AskedAt: time.Now().Add(-removalSettles), Name: runnerName(id), ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (r *idleRemoval) pass(t *testing.T, jobs int) {
+	t.Helper()
+	r.steps = nil
+	if _, err := r.HandleDesiredRunnerCount(t.Context(), jobs); err != nil {
+		t.Fatalf("the listener would exit: %v", err)
+	}
+}
+
+// replaces is a pass that must ask GitHub for one new runner.
+func (r *idleRemoval) replaces(t *testing.T, jobs int) {
+	t.Helper()
+	r.steps, r.requests = nil, 0
+	if _, err := r.HandleDesiredRunnerCount(t.Context(), jobs); err == nil || r.requests != 1 {
+		t.Errorf("err=%v, %d replacements requested; want 1", err, r.requests)
+	}
+}
+
+func (r *idleRemoval) unsettled() int {
+	entries, _ := os.ReadDir(string(r.journal))
+	return len(entries)
+}
+
+func (r *idleRemoval) want(t *testing.T, count, unsettled int, steps ...string) {
+	t.Helper()
+	if !slices.Equal(r.steps, steps) || r.count() != count || r.unsettled() != unsettled {
+		t.Errorf("steps=%q count=%d unsettled=%d; want %q, %d, %d", r.steps, r.count(), r.unsettled(), steps, count, unsettled)
+	}
+}
+
+func failFor(bad int64, err error) func(context.Context, int64) error {
+	return func(_ context.Context, id int64) error {
+		if id == bad {
+			return err
+		}
+		return nil
+	}
+}
+
+func hang(ctx context.Context, _ int64) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Without a minimum of idle runners, the control plane used to stop the worker
+// before GitHub was asked, killing a job assigned in between.
+func TestIdleRunnerIsRemovedFromGitHubFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		githubErr error
+		hubStatus int
+		first     []string // steps for the first of two idle workers
+		count     int
+		unsettled int
+	}{
+		{"removed", nil, http.StatusOK, []string{"remove 1", "idle-removed 1"}, 0, 0},
+		{"already gone", scaleset.RunnerNotFoundError, http.StatusOK, []string{"remove 1", "idle-removed 1"}, 0, 0},
+		{"has a job", scaleset.JobStillRunningError, http.StatusOK, []string{"remove 1"}, 1, 0},
+		{"GitHub timed out", context.DeadlineExceeded, http.StatusOK, []string{"remove 1"}, 1, 1},
+		{"ambiguous 404", scaleset.NotFoundError, http.StatusOK, []string{"remove 1"}, 1, 1},
+		{"no longer idle", nil, http.StatusConflict, []string{"remove 1", "idle-removed 1"}, 1, 0},
+		{"control plane failed", nil, http.StatusServiceUnavailable, []string{"remove 1", "idle-removed 1"}, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newIdleRemoval(t, 2)
+			r.remove = failFor(1, tc.githubErr)
+			r.hubStatus = func(_ context.Context, runner string) int {
+				if runner == runnerName(1) {
+					return tc.hubStatus
+				}
+				return http.StatusOK
+			}
+			r.pass(t, 0)
+			r.want(t, tc.count, tc.unsettled, append(tc.first, "remove 2", "idle-removed 2")...)
+		})
+	}
+}
+
+// The next listener settles a removal that was interrupted, by asking GitHub
+// what happened. It never removes a runner without knowing current demand.
+func TestInterruptedIdleRemovalIsSettled(t *testing.T) {
+	busy, ended, other := readyWorker(1), readyWorker(1), readyWorker(3)
+	busy.State, busy.JobID = "busy", "job"
+	ended.State = "deleting"
+	other.RunnerName = runnerName(1)
+	confirmed := func(r *registration) { r.Removed = true }
+	for _, tc := range []struct {
+		name      string
+		worker    *workerResponse
+		asked     func(*registration)
+		gone      bool
+		lookupErr error
+		removeErr error
+		hubStatus int
+		count     int
+		unsettled int
+		steps     []string
+	}{
+		{name: "GitHub removed it", gone: true, steps: []string{"look up 1", "idle-removed 1"}},
+		{name: "GitHub still has it", count: 1, steps: []string{"look up 1"}},
+		{name: "GitHub still has it for now", asked: func(r *registration) { r.AskedAt = time.Now() }, count: 1, unsettled: 1, steps: []string{"look up 1"}},
+		{name: "time missing", asked: func(r *registration) { r.AskedAt = time.Time{} }, count: 1, unsettled: 1, steps: []string{"look up 1"}},
+		{name: "time in the future", asked: func(r *registration) { r.AskedAt = time.Now().Add(time.Hour) }, count: 1, unsettled: 1, steps: []string{"look up 1"}},
+		{name: "confirmed", asked: confirmed, gone: true, lookupErr: errGitHub, steps: []string{"idle-removed 1"}},
+		{name: "confirmed and control plane fails", asked: confirmed, gone: true, lookupErr: errGitHub, hubStatus: http.StatusServiceUnavailable, unsettled: 1, steps: []string{"idle-removed 1"}},
+		{name: "confirmed and no longer idle", asked: confirmed, gone: true, hubStatus: http.StatusConflict, count: 1, steps: []string{"idle-removed 1"}},
+		{name: "confirmed and worker ended", asked: confirmed, gone: true, worker: &ended},
+		{name: "GitHub does not answer", gone: true, lookupErr: errGitHub, count: 1, unsettled: 1, steps: []string{"look up 1"}},
+		{name: "ambiguous 404", lookupErr: scaleset.NotFoundError, count: 1, unsettled: 1, steps: []string{"look up 1"}},
+		{name: "control plane fails", gone: true, hubStatus: http.StatusServiceUnavailable, unsettled: 1, steps: []string{"look up 1", "idle-removed 1"}},
+		{name: "no longer idle", gone: true, hubStatus: http.StatusConflict, count: 1, steps: []string{"look up 1", "idle-removed 1"}},
+		{name: "has a job", worker: &busy, count: 1},
+		{name: "worker ended", worker: &ended, steps: []string{"remove 1"}},
+		// Left by an older listener that stopped the worker first.
+		{name: "worker ended and GitHub refuses", worker: &ended, removeErr: scaleset.JobStillRunningError, unsettled: 1, steps: []string{"remove 1"}},
+		{name: "another runner", worker: &other, count: 1, unsettled: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newIdleRemoval(t, 1)
+			if tc.worker != nil {
+				r.workers[0] = *tc.worker
+			}
+			r.gone[1] = tc.gone
+			r.lookup, r.remove = failFor(1, tc.lookupErr), failFor(1, tc.removeErr)
+			if tc.hubStatus != 0 {
+				r.hubStatus = func(context.Context, string) int { return tc.hubStatus }
+			}
+			record := registration{RemovalOnly: true, AskedAt: time.Now().Add(-removalSettles), Name: runnerName(1), ID: 1}
+			if tc.asked != nil {
+				tc.asked(&record)
+			}
+			if err := r.journal.save(record); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.syncActiveWorkers(t.Context()); err != nil {
+				t.Fatalf("the listener would exit: %v", err)
+			}
+			r.want(t, tc.count, tc.unsettled, tc.steps...)
+		})
+	}
+}
+
+// Ten idle runners, nine wanted. Failed removals may have succeeded, so they
+// use up the one that is allowed.
+func TestFailedRemovalsStayWithinTheExcess(t *testing.T) {
+	for _, reached := range []bool{false, true} { // whether GitHub acted on the failed request
+		t.Run(fmt.Sprintf("reached=%v", reached), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newIdleRemoval(t, 10)
+				r.remove = func(_ context.Context, id int64) error {
+					r.gone[id] = r.gone[id] || reached
+					return errGitHub
+				}
+				r.lookup = func(context.Context, int64) error { return errGitHub }
+				r.pass(t, 9)
+				r.want(t, 10, 1, "remove 1")
+				for range 5 {
+					time.Sleep(removalSettles)
+					r.pass(t, 9)
+					r.want(t, 10, 1, "look up 1")
+				}
+				// GitHub recovers after demand rose.
+				r.restart()
+				r.remove, r.lookup = failFor(0, nil), failFor(0, nil)
+				if reached {
+					r.replaces(t, 10)
+					r.want(t, 9, 0, "look up 1", "idle-removed 1")
+				} else {
+					r.pass(t, 10)
+					r.want(t, 10, 0, "look up 1")
+				}
+			})
+		})
+	}
+}
+
+// Two idle runners, one wanted. The removal of the first times out here, and
+// GitHub carries it out after a lookup still found the runner.
+func TestLateRemovalIsNotDoubled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newIdleRemoval(t, 2)
+		r.remove = failFor(1, context.DeadlineExceeded)
+		r.pass(t, 1)
+		r.want(t, 2, 1, "remove 1")
+		r.pass(t, 1)
+		r.want(t, 2, 1, "look up 1")
+		time.Sleep(removalSettles / 2)
+		r.restart() // must not start the wait or the choice again
+		r.pass(t, 1)
+		r.want(t, 2, 1, "look up 1")
+		r.gone[1] = true
+		r.pass(t, 1)
+		r.want(t, 1, 0, "look up 1", "idle-removed 1")
+		if r.gone[2] {
+			t.Error("both runners were removed")
+		}
+	})
+}
+
+// A record without a usable time waits once and then settles.
+func TestRemovalWithoutUsableTimeSettles(t *testing.T) {
+	for name, at := range map[string]time.Duration{"missing": 0, "future": 1000 * time.Hour} {
+		synctest.Test(t, func(t *testing.T) {
+			r := newIdleRemoval(t, 1)
+			record := registration{RemovalOnly: true, Name: runnerName(1), ID: 1}
+			if at != 0 {
+				record.AskedAt = time.Now().Add(at)
+			}
+			if err := r.journal.save(record); err != nil {
+				t.Fatal(err)
+			}
+			r.pass(t, 1)
+			time.Sleep(removalSettles - time.Second)
+			r.pass(t, 1)
+			if r.unsettled() != 1 {
+				t.Errorf("%s: settled early", name)
+			}
+			time.Sleep(time.Second)
+			r.pass(t, 1)
+			r.want(t, 1, 0, "look up 1")
+		})
+	}
+}
+
+// GitHub removed the runner, but the control plane could not be told. The
+// worker is not capacity for a new job, even if GitHub no longer answers.
+func TestConfirmedRemovalIsRemembered(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			r := newIdleRemoval(t, 1)
+			hub := http.StatusServiceUnavailable
+			r.hubStatus = func(context.Context, string) int { return hub }
+			r.pass(t, 0)
+			r.want(t, 0, 1, "remove 1", "idle-removed 1")
+			r.lookup = func(context.Context, int64) error { return errGitHub }
+			if restart {
+				r.restart()
+			}
+			r.replaces(t, 1)
+			r.want(t, 0, 1, "idle-removed 1")
+			hub = http.StatusOK
+			r.pass(t, 0)
+			r.want(t, 0, 0, "idle-removed 1")
+		})
+	}
+}
+
+// The same when a lookup confirmed it, and when the pass has no time left to
+// tell the control plane about every such worker.
+func TestConfirmedRemovalsAreNotCapacityWithoutTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newIdleRemoval(t, 10)
+		hub := func(context.Context, string) int { return http.StatusServiceUnavailable }
+		r.hubStatus = hub
+		for id := int64(1); id <= 10; id++ {
+			r.gone[id] = true
+			r.record(t, id)
+		}
+		r.replaces(t, 1) // ten lookups
+		r.want(t, 0, 10, r.steps...)
+		r.lookup = hang
+		r.hubStatus = func(ctx context.Context, _ string) int { <-ctx.Done(); return 0 }
+		r.restart()
+		r.replaces(t, 1)
+		r.want(t, 0, 10, "idle-removed 1", "idle-removed 10")
+	})
+}
+
+// If the confirmation cannot be written, the runner is looked up again.
+func TestUnwrittenConfirmationIsLookedUp(t *testing.T) {
+	r := newIdleRemoval(t, 1)
+	dir := string(r.journal)
+	r.remove = func(context.Context, int64) error { return os.Rename(dir, dir+"-away") }
+	r.hubStatus = func(context.Context, string) int {
+		_ = os.Rename(dir+"-away", dir)
+		return http.StatusServiceUnavailable
+	}
+	r.pass(t, 0)
+	r.want(t, 0, 1, "remove 1", "idle-removed 1")
+	r.pass(t, 0)
+	r.want(t, 0, 1, "look up 1", "idle-removed 1")
+	r.pass(t, 0)
+	r.want(t, 0, 1, "idle-removed 1")
+}
+
+// After a rollback, an older listener must accept the records.
+func TestOlderListenerReadsRemovalRecord(t *testing.T) {
+	raw, err := json.Marshal(registration{RemovalOnly: true, AskedAt: time.Now(), Removed: true, Name: "a", ID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old struct {
+		RemovalOnly bool   `json:"removalOnly,omitempty"`
+		Name        string `json:"name"`
+		ID          int64  `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil || !old.RemovalOnly || old.Name != "a" || old.ID != 1 {
+		t.Errorf("%s: %+v err=%v", raw, old, err)
+	}
+}
+
+// Whatever GitHub and the control plane answer, and however late GitHub carries
+// out a request, removals never leave fewer runners than there are jobs, and a
+// runner known to be gone never counts as capacity.
+func TestRemovalsNeverGoBelowDemand(t *testing.T) {
+	for seed := range uint64(40) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { simulateRemovals(t, seed) })
+		})
+	}
+}
+
+func simulateRemovals(t *testing.T, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, 1))
+	r := newIdleRemoval(t, 12)
+	healthy, created := false, 12
+	fails := func() bool { return !healthy && rng.IntN(3) == 0 }
+	late := map[int64]time.Time{} // when GitHub will carry out a failed request
+	known := map[int64]bool{}     // runners GitHub told the listener are gone
+	carryOut := func() {
+		for id, at := range late {
+			if !at.After(time.Now()) {
+				r.gone[id] = true
+				delete(late, id)
+			}
+		}
+	}
+	r.lookup = func(_ context.Context, id int64) error {
+		if fails() {
+			return errGitHub
+		}
+		if r.gone[id] {
+			known[id] = true
+		}
+		return nil
+	}
+	r.remove = func(_ context.Context, id int64) error {
+		if !fails() {
+			known[id] = true
+			return nil
+		}
+		switch rng.IntN(3) {
+		case 0:
+			r.gone[id] = true // done, but the answer was lost
+		case 1:
+			late[id] = time.Now().Add(time.Duration(rng.Int64N(int64(removalSettles))))
+		}
+		return errGitHub
+	}
+	r.hubStatus = func(context.Context, string) int {
+		if fails() {
+			return http.StatusServiceUnavailable
+		}
+		return http.StatusOK
+	}
+	// Runners that exist and that no request will still remove.
+	safe := func() int {
+		n := created - len(r.gone)
+		for id := range late {
+			if !r.gone[id] {
+				n--
+			}
+		}
+		return n
+	}
+	pass := func(jobs int) {
+		before := safe()
+		_, _ = r.HandleDesiredRunnerCount(t.Context(), jobs) // may ask for a replacement
+		if safe() < min(before, jobs) {
+			t.Fatalf("seed %d: %d runners left of %d for %d jobs", seed, safe(), before, jobs)
+		}
+		for id := range known {
+			if _, counted := r.names[runnerName(id)]; counted {
+				t.Fatalf("seed %d: removed runner %d counts as capacity", seed, id)
+			}
+		}
+	}
+	for range 20 {
+		time.Sleep(time.Duration(rng.Int64N(int64(removalSettles))))
+		carryOut()
+		if rng.IntN(4) == 0 {
+			r.restart()
+		}
+		for len(r.workers) < 12 {
+			created++
+			r.workers = append(r.workers, readyWorker(int64(created)))
+		}
+		pass(rng.IntN(13))
+	}
+	healthy = true
+	for range 3 {
+		time.Sleep(removalSettles)
+		carryOut()
+		pass(2)
+	}
+	if len(r.workers) > 2 || r.unsettled() != 0 || r.count() != safe() {
+		t.Fatalf("seed %d: %d workers, %d unsettled removals, count %d with %d runners", seed, len(r.workers), r.unsettled(), r.count(), safe())
+	}
+}
+
+// A GitHub or control plane that does not answer costs a pass a few seconds,
+// however many removals are waiting, and every one gets its turn.
+func TestIdleRemovalTimeIsLimited(t *testing.T) {
+	const limit = 6 * time.Second
+	for name, hanging := range map[string]func(*idleRemoval){
+		"GitHub": func(r *idleRemoval) { r.lookup, r.remove = hang, hang },
+		"control plane": func(r *idleRemoval) {
+			for id := int64(1); id <= 100; id++ {
+				r.gone[id] = true
+			}
+			r.hubStatus = func(ctx context.Context, _ string) int { <-ctx.Done(); return 0 }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newIdleRemoval(t, 60)
+				hanging(r)
+				for id := int64(1); id <= 50; id++ {
+					r.record(t, id)
+				}
+				seen := map[string]bool{}
+				timed := func(what string, pass func() error) {
+					r.steps = nil
+					start := time.Now()
+					if err := pass(); err != nil {
+						t.Fatalf("%s: %v", what, err)
+					}
+					if took := time.Since(start); took > limit {
+						t.Fatalf("%s took %s", what, took)
+					}
+					for _, step := range r.steps {
+						seen[step] = true
+					}
+				}
+				timed("startup", func() error { return r.syncActiveWorkers(t.Context()) })
+				for range 50 {
+					timed("pass", func() error { _, err := r.HandleDesiredRunnerCount(t.Context(), 0); return err })
+				}
+				for id := 1; id <= 50; id++ {
+					if !seen[fmt.Sprintf("look up %d", id)] {
+						t.Errorf("runner %d never had its turn", id)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A runner whose removal always fails must not keep the others from being
+// removed, whichever call fails and however slowly.
+func TestFailingRemovalDoesNotStarveOthers(t *testing.T) {
+	stuck := func(ctx context.Context, id int64) error {
+		if id == 1 {
+			return hang(ctx, id)
+		}
+		return nil
+	}
+	synctest.Test(t, func(t *testing.T) {
+		r := newIdleRemoval(t, 2)
+		r.remove = stuck
+		r.pass(t, 1)
+		time.Sleep(removalSettles)
+		r.pass(t, 1) // found again, so now it is the other one's turn
+		if !r.gone[2] || r.gone[1] || r.count() != 1 {
+			t.Errorf("gone=%v count=%d; want runner 2 removed", r.gone, r.count())
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		r := newIdleRemoval(t, 40)
+		r.lookup, r.remove = stuck, stuck
+		r.record(t, 1)
+		r.pass(t, 0)
+		if len(r.gone) != 39 || r.count() != 1 {
+			t.Errorf("%d runners removed, count=%d; want 39 and 1", len(r.gone), r.count())
+		}
+	})
+}
+
+// A removal that cannot be recorded is not started, as a crash could lose it.
+func TestUnrecordedIdleRemovalIsNotStarted(t *testing.T) {
+	r := newIdleRemoval(t, 1)
+	r.syncWorkers(r.workers)
+	r.journal += "/missing"
+	r.retireIdleWorkers(t.Context(), r.workers, 1, 0, newRemovalBudget())
+	r.want(t, 1, 0)
+}

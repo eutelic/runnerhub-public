@@ -14,7 +14,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
-const actor = "stuck-job-watchdog"
+const actor = store.StuckJobActor
 
 // reportedTTL is how long a reported job is remembered after it was last seen.
 // It outlasts GitHub's 24-hour limit on queued self-hosted jobs.
@@ -35,19 +35,22 @@ type Store interface {
 }
 
 // Watchdog scans queued jobs for RunnerHub pools and records stuck ones.
-// It is dry-run only: it never cancels or re-runs workflows. Findings are
-// written as audit events with action "stuck_job". It is not safe for
-// concurrent use; Run is the only intended caller of Once.
+// Findings are written as audit events with action "stuck_job". Without Retry
+// it is a dry run: it never changes anything. It is not safe for concurrent
+// use; Run is the only intended caller of Once.
 type Watchdog struct {
 	Store    Store
 	GitHub   QueueLister
 	Policy   Policy
 	Interval time.Duration
 	Now      func() time.Time
+	Retry    *Retry // nil for dry-run
 
-	reported    map[int64]time.Time // GitHub job ID -> last seen stuck
-	offsets     map[string]int      // repository -> next run offset
-	pausedUntil time.Time           // GitHub rate-limit retry time
+	reported    map[int64]time.Time    // GitHub job ID -> last seen stuck
+	skipped     map[int64]string       // GitHub job ID -> last audited reason for not acting
+	blocked     map[string]activeBlock // repository or run attempt -> why it is not cancelled
+	offsets     map[string]int         // repository -> next run offset
+	pausedUntil time.Time              // GitHub rate-limit retry time
 }
 
 // Finding is one stuck job seen in a scan.
@@ -93,7 +96,7 @@ func (w *Watchdog) Once(ctx context.Context) ([]Finding, error) {
 		return nil, nil
 	}
 	if w.reported == nil {
-		w.reported, w.offsets = map[int64]time.Time{}, map[string]int{}
+		w.reported, w.skipped, w.blocked, w.offsets = map[int64]time.Time{}, map[int64]string{}, map[string]activeBlock{}, map[string]int{}
 	}
 	if w.Policy.Threshold <= 0 {
 		w.Policy = DefaultPolicy()
@@ -118,7 +121,11 @@ func (w *Watchdog) Once(ctx context.Context) ([]Finding, error) {
 	for id, seen := range w.reported {
 		if w.now().Sub(seen) > reportedTTL {
 			delete(w.reported, id)
+			delete(w.skipped, id)
 		}
+	}
+	if w.Retry != nil {
+		errs = append(errs, w.retryStuck(ctx, findings, len(errs) == 0))
 	}
 	return findings, errors.Join(errs...)
 }
@@ -172,7 +179,7 @@ func evaluateJob(job Job, repo string, pools []core.RunnerPool, hosts []core.Hos
 		health := fleet.PoolHealth(pool, hosts, workers, now)
 		a := CheckAssignment(job, repo, pool, workers, health.CapacityLimit > health.ActiveWorkers, now, p.Threshold)
 		labels := append([]string{pool.ScaleSetName}, pool.Labels...)
-		// Nothing is re-run in dry-run, so there are no retriggers to count.
+		// This only detects; retry mode counts its re-runs in durable records.
 		switch d := Evaluate(job, labels, a.Assigned, 0, now, p); d {
 		case DecisionIgnore:
 			continue
@@ -215,14 +222,18 @@ func poolsByRepo(pools []core.RunnerPool) map[string][]core.RunnerPool {
 // write is not remembered, so the next scan retries it.
 func (w *Watchdog) audit(ctx context.Context, f Finding) error {
 	if _, done := w.reported[f.Job.JobID]; !done {
-		detail := fmt.Sprintf("dry-run %s: %s run %d attempt %d job %q queued %s in pool %s; %s",
-			f.Decision, f.Repo, f.Job.RunID, f.Job.Attempt, f.Job.Name, w.now().Sub(f.Job.QueuedAt).Round(time.Second), f.PoolID, f.Reason)
+		mode, result := "dry-run", "dry_run_"+string(f.Decision)
+		if w.Retry != nil {
+			mode, result = "retry", "detected"
+		}
+		detail := fmt.Sprintf("%s %s: %s run %d attempt %d job %q queued %s in pool %s; %s",
+			mode, f.Decision, f.Repo, f.Job.RunID, f.Job.Attempt, f.Job.Name, w.now().Sub(f.Job.QueuedAt).Round(time.Second), f.PoolID, f.Reason)
 		if err := w.Store.AppendAudit(ctx, core.AuditEvent{
 			Actor:        actor,
 			Action:       "stuck_job",
 			ResourceType: "workflow_job",
 			ResourceID:   f.Repo + "#" + strconv.FormatInt(f.Job.JobID, 10),
-			Result:       "dry_run_" + string(f.Decision),
+			Result:       result,
 			SafeDetail:   truncate(detail),
 		}); err != nil {
 			return fmt.Errorf("record stuck job %d: %w", f.Job.JobID, err)

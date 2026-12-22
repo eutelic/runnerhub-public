@@ -20,10 +20,15 @@ import (
 // reserved for closing the message session.
 const registrationCleanupTimeout = 2 * time.Second
 
+// RemovalOnly marks the removal of an admitted, idle runner. AskedAt is when
+// GitHub was asked to remove it, and Removed that GitHub confirmed it. Older
+// listeners ignore the last two.
 type registration struct {
-	RemovalOnly bool   `json:"removalOnly,omitempty"`
-	Name        string `json:"name"`
-	ID          int64  `json:"id"`
+	RemovalOnly bool      `json:"removalOnly,omitempty"`
+	AskedAt     time.Time `json:"askedAt,omitzero"`
+	Removed     bool      `json:"removed,omitempty"`
+	Name        string    `json:"name"`
+	ID          int64     `json:"id"`
 }
 
 type registrationJournal string
@@ -103,7 +108,7 @@ func (j registrationJournal) clear(id int64) error {
 }
 
 // A generic SDK 404 can come from token refresh. Only a response to this
-// runner's DELETE confirms that the registration is already absent.
+// runner's own GET or DELETE confirms that the registration is absent.
 type registrationRemovalKey struct{}
 type registrationRemoval struct {
 	id     int64
@@ -116,8 +121,13 @@ func observeRegistrationRemoval(ctx context.Context, resp *http.Response) {
 		return
 	}
 	a.absent = resp != nil && resp.StatusCode == http.StatusNotFound && resp.Request != nil &&
-		resp.Request.Method == http.MethodDelete && resp.Request.URL != nil &&
+		(resp.Request.Method == http.MethodDelete || resp.Request.Method == http.MethodGet) && resp.Request.URL != nil &&
 		strings.HasSuffix(resp.Request.URL.Path, "/_apis/distributedtask/pools/0/agents/"+strconv.FormatInt(a.id, 10))
+}
+
+// confirms reports whether err means that the registration is gone.
+func (a *registrationRemoval) confirms(err error) bool {
+	return errors.Is(err, scaleset.RunnerNotFoundError) || (a.absent && errors.Is(err, scaleset.NotFoundError))
 }
 
 func (s *scaler) removeRegistration(ctx context.Context, id int64) error {
@@ -125,10 +135,25 @@ func (s *scaler) removeRegistration(ctx context.Context, id int64) error {
 	cleanup, cancel := context.WithTimeout(context.WithValue(ctx, registrationRemovalKey{}, evidence), registrationCleanupTimeout)
 	defer cancel()
 	err := s.github.RemoveRunner(cleanup, id)
-	if errors.Is(err, scaleset.RunnerNotFoundError) || (evidence.absent && errors.Is(err, scaleset.NotFoundError)) {
+	if evidence.confirms(err) {
 		return nil
 	}
 	return err
+}
+
+// registrationExists asks GitHub about a runner without changing anything.
+func (s *scaler) registrationExists(ctx context.Context, r registration) (bool, error) {
+	evidence := &registrationRemoval{id: r.ID}
+	runner, err := s.github.GetRunner(context.WithValue(ctx, registrationRemovalKey{}, evidence), int(r.ID))
+	switch {
+	case evidence.confirms(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	case runner == nil || int64(runner.ID) != r.ID || runner.Name != r.Name:
+		return false, errors.New("github returned a different runner")
+	}
+	return true, nil
 }
 
 func (s *scaler) finishRemoval(ctx context.Context, id int64) error {
@@ -140,7 +165,7 @@ func (s *scaler) finishRemoval(ctx context.Context, id int64) error {
 
 // Reconcile only while holding the GitHub session for this pool. A failed
 // controller lookup must leave the registration intact and block replacement.
-func (s *scaler) recoverRegistrations(ctx context.Context, workers []workerResponse) error {
+func (s *scaler) recoverRegistrations(ctx context.Context, workers []workerResponse, budget removalBudget) error {
 	if s.journal == "" {
 		return nil
 	}
@@ -148,6 +173,7 @@ func (s *scaler) recoverRegistrations(ctx context.Context, workers []workerRespo
 	if err != nil {
 		return err
 	}
+	var removals []registration
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") {
 			continue
@@ -164,10 +190,15 @@ func (s *scaler) recoverRegistrations(ctx context.Context, workers []workerRespo
 		if json.Unmarshal(data, &r) != nil || r.ID <= 0 || r.Name == "" || s.journal.path(r.ID) != path {
 			return errors.New("invalid pending GitHub registration record")
 		}
+		if r.RemovalOnly {
+			removals = append(removals, r)
+			continue
+		}
 		if err := s.reconcileRegistration(ctx, r, workers); err != nil {
 			return fmt.Errorf("recover GitHub runner %d: %w", r.ID, err)
 		}
 	}
+	s.settleRemovals(ctx, removals, workers, budget)
 	return nil
 }
 
@@ -189,10 +220,8 @@ func (s *scaler) reconcileRegistration(ctx context.Context, r registration, work
 			return errors.New("unknown registration owner state")
 		}
 	}
-	if !r.RemovalOnly {
-		if err := s.hub.abandonIfMissing(ctx, r); err != nil {
-			return err
-		}
+	if err := s.hub.abandonIfMissing(ctx, r); err != nil {
+		return err
 	}
 	return s.finishRemoval(ctx, r.ID)
 }

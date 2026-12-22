@@ -51,8 +51,9 @@ func (m *maintenanceFake) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(405)
 			return
 		}
-	default:
-		w.WriteHeader(404)
+	default: // As a control plane from before /readyz answers it.
+		w.Header().Set("X-Frame-Options", "DENY")
+		http.NotFound(w, r)
 		return
 	}
 	phase := "running"

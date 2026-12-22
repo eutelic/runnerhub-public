@@ -17,7 +17,11 @@ runnerhub_load_secret RUNNERHUB_ENROLLMENT_TOKEN RUNNERHUB_ENROLLMENT_TOKEN_FILE
 runnerhub_load_secret RUNNERHUB_AGENT_SECRET RUNNERHUB_AGENT_SECRET_FILE
 runnerhub_load_secret RUNNERHUB_ADMIN_KEY RUNNERHUB_ADMIN_KEY_FILE
 runnerhub_load_secret RUNNERHUB_SCALESET_KEY RUNNERHUB_SCALESET_KEY_FILE
+runnerhub_load_secret RUNNERHUB_VIEWER_KEY RUNNERHUB_VIEWER_KEY_FILE
 runnerhub_load_secret RUNNERHUB_GITHUB_CLIENT_SECRET RUNNERHUB_GITHUB_CLIENT_SECRET_FILE
+runnerhub_load_secret RUNNERHUB_ALERT_WEBHOOK_URL RUNNERHUB_ALERT_WEBHOOK_URL_FILE
+runnerhub_load_secret RUNNERHUB_ALERT_WEBHOOK_TOKEN RUNNERHUB_ALERT_WEBHOOK_TOKEN_FILE
+runnerhub_load_secret RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET_FILE
 
 runtime_dir=/run/runnerhub
 runnerhub_claim_runtime_dir "$runtime_dir"
@@ -78,6 +82,7 @@ repair_db_file "$db_path"
 repair_db_file "$db_path-wal"
 repair_db_file "$db_path-shm"
 repair_db_file "$db_path-journal"
+repair_db_file "$db_path.lock"
 chown runnerhub:runnerhub /data
 trap - EXIT
 

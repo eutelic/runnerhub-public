@@ -13,6 +13,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func newTestHub(t *testing.T) (*store.SQLite, *agenthub.Hub, *api.Service) {
@@ -76,6 +77,7 @@ func TestDeadHostWorkersAreReleasedAndHostBecomesArchivable(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	storetest.Listened(t, st, now, 4*time.Hour)
 	r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)

@@ -35,6 +35,7 @@ func (r *Reconciler) reconcileDeletedGitHubRunners(ctx context.Context) error {
 		if err := r.reconcileGitHubDeregistration(ctx, &worker, r.Now()); err != nil {
 			errs = append(errs, err)
 		}
+		r.progressed()
 	}
 	return errors.Join(errs...)
 }

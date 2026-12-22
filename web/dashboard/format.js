@@ -32,7 +32,7 @@ function learningText(rec){
 }
 function fmtDuration(value){return value&&value!=='0s'?value:'—'}
 function bottleneckLabel(value){return ({pool_concurrency:'pool limit',host_resources:'host resources',no_compatible_host:'no compatible host'})[value]||value||'—'}
-function reservedCPU(capacity){const used=cpuCores(capacity?.reserved?.cpuMillis);const total=cpuCores(capacity?.capacity?.cpuMillis);return total?used+' / '+total+' cores':'—'}
+function reservedCPU(capacity){const used=cpuCores(capacity?.reserved?.cpuMillis);const total=cpuCores(capacity?.capacity?.cpuMillis);const effective=cpuCores(capacity?.effectiveCpuMillis);return total?used+' / '+total+' cores'+(effective>total?' ('+effective+' with overcommit)':''):'—'}
 function reservedRAM(capacity){const used=gib(capacity?.reserved?.memoryBytes);const total=gib(capacity?.capacity?.memoryBytes);return total?used+' / '+total+' GiB':'—'}
 function repoName(pool){return pool?.scope?.repository?pool.scope.owner+'/'+pool.scope.repository:pool?.scope?.owner||''}
 // Organization pools only cover their explicit allowlist; an empty or malformed

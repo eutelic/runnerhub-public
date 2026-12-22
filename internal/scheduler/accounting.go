@@ -11,6 +11,14 @@ type HostAccounting struct {
 	Reserved      core.Resources `json:"reserved"`
 	ActiveWorkers int            `json:"activeWorkers"`
 	BusyWorkers   int            `json:"busyWorkers"`
+	// EffectiveCPUMillis is what placement may reserve in total right now;
+	// Capacity stays physical. They differ only while overcommit is active.
+	EffectiveCPUMillis int64 `json:"effectiveCpuMillis"`
+	// CPUOvercommitPercent is the domain's configured factor.
+	CPUOvercommitPercent int                `json:"cpuOvercommitPercent"`
+	CPUOvercommitState   CPUOvercommitState `json:"cpuOvercommitState"`
+	// machineCPUMillis caps a single job. Fairness claims never reduce it.
+	machineCPUMillis int64
 }
 
 func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]core.Host, map[string]HostAccounting) {
@@ -38,6 +46,7 @@ func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]c
 		capacities[key] = true
 		domains[key] = row
 	}
+	applyCPUOvercommit(domains, hosts)
 	for _, worker := range workers {
 		key := PlacementDomainForWorker(byID, worker.HostID)
 		row := domains[key]

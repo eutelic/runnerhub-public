@@ -32,7 +32,7 @@ Before upstream submission:
    metadata, and the current library hash are refreshed.
 6. Run the upstream port validator again. Port assignments change often, so
    recheck the full upstream catalog right before submission. The staged default
-   is 30688, last validated on December 21, 2026. It applies only to new catalog
+   is 30694, last validated on December 22, 2026. It applies only to new catalog
    installations; existing TrueNAS Custom Apps retain their configured port.
 7. Add the final icon/screenshots through the TrueNAS media workflow.
 8. Open the required TrueNAS Apps issue, then the app-addition pull request.

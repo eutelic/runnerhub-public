@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +17,13 @@ import (
 // runSubcommand runs a command that is not the server and exits. Without one
 // it returns, and main starts the server.
 func runSubcommand(args []string) {
+	if len(args) > 0 && args[0] == "restore" {
+		if err := restoreCommand(context.Background(), args[1:], os.Getenv, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "runnerhubd restore: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(args) == 0 || args[0] != "setup-link" {
 		return
 	}

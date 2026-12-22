@@ -165,7 +165,8 @@ olderPools:
 
 func (s placementSnapshot) fits(pool core.RunnerPool, host core.Host) bool {
 	domain := s.domains[PlacementDomainKey(host)]
-	return resourceFitCount(domain.Capacity, domain.Reserved, EffectivePoolResources(host, pool)) > 0
+	req := EffectivePoolResources(host, pool)
+	return resourceFitCount(domain.capacityFor(req), domain.Reserved, req) > 0
 }
 
 func (s placementSnapshot) tryBackfill(pool core.RunnerPool, host core.Host, ready []core.RunnerPool) (placementSnapshot, bool) {
@@ -187,6 +188,7 @@ func (s placementSnapshot) hold(pool core.RunnerPool, host core.Host) {
 	key := PlacementDomainKey(host)
 	domain := s.domains[key]
 	req := EffectivePoolResources(host, pool)
+	domain.EffectiveCPUMillis = nonnegativeHeadroom(domain.EffectiveCPUMillis, req.CPUMillis)
 	domain.Capacity = core.Resources{
 		CPUMillis:   nonnegativeHeadroom(domain.Capacity.CPUMillis, req.CPUMillis),
 		MemoryBytes: nonnegativeHeadroom(domain.Capacity.MemoryBytes, req.MemoryBytes),

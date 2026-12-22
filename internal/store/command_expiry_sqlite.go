@@ -84,7 +84,7 @@ WHERE json_extract(data,'$.state')='provisioning'
 AND COALESCE(json_extract(data,'$.providerHandle'),'')=''
 AND (w.id,json_extract(w.data,'$.hostId')) IN (SELECT worker_id,host_id FROM agent_commands
     WHERE `+expireUndeliveredCreateFilter+`)`,
-		stamp, stamp, undeliveredCreateReason, now.UTC().Format(time.RFC3339Nano), cutoff)
+		stamp, stamp, UndeliveredCreateReason, now.UTC().Format(time.RFC3339Nano), cutoff)
 	if err != nil {
 		return err
 	}

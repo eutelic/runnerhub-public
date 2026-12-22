@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -45,6 +46,11 @@ type fleetAlertCandidate struct {
 	Type     string
 	EntityID string
 	Repo     string
+	// Pools, Since and Inherit are set when listener alerts are grouped.
+	Pools      []store.FleetAlertPool
+	Since      time.Time
+	Inherit    *store.FleetAlert
+	Individual bool
 }
 
 // RunFleetAlertMonitor continuously samples durable control-plane state. It
@@ -96,40 +102,38 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	if err != nil {
 		return err
 	}
+	held, baseline := fleetAlertMaintenance(maintenance, now)
+	if held {
+		return s.holdFleetAlerts(ctx, alerts, now)
+	}
+	s.fleetAlertBaseline = baseline
 	s.scaleSetStatusMu.RLock()
 	statuses := make([]scaleSetStatusResponse, 0, len(s.scaleSetStatuses))
 	for _, status := range s.scaleSetStatuses {
 		statuses = append(statuses, status)
 	}
 	s.scaleSetStatusMu.RUnlock()
-	candidates := detectServerFleetAlerts(hosts, pools, workers, statuses, maintenance.Paused, now)
-	current := make(map[string]fleetAlertCandidate, len(candidates))
+	candidates := detectServerFleetAlerts(hosts, pools, workers, statuses, false, now)
+	settling := s.recentlyListening(ctx, now)
+	if settling {
+		candidates = slices.DeleteFunc(candidates, func(c fleetAlertCandidate) bool { return c.Cause == causeHostOffline })
+	}
+	open, err := alerts.ListOpenFleetAlerts(ctx)
+	if err != nil {
+		return err
+	}
+	listeners := groupListenerAlerts(candidates, open, pools, statuses, now)
+	candidates = listeners.candidates
+	for _, alert := range listeners.absorbed {
+		alert.State = store.FleetAlertGrouped
+		if err := alerts.UpsertFleetAlert(ctx, alert); err != nil {
+			return err
+		}
+	}
+	current := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
-		current[candidate.ID] = candidate
-		previous, getErr := alerts.GetFleetAlert(ctx, candidate.ID)
-		if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
-			return getErr
-		}
-		if errors.Is(getErr, store.ErrNotFound) || previous.State == "resolved" {
-			previous = store.FleetAlert{ID: candidate.ID, FirstSeenAt: now}
-		}
-		state := "observing"
-		if !now.Before(previous.FirstSeenAt.Add(fleetAlertSustainment)) {
-			state = "active"
-		}
-		previous.Title = candidate.Title
-		previous.Detail = candidate.Detail
-		previous.Href = candidate.Href
-		previous.Severity = candidate.Severity
-		previous.Cause = candidate.Cause
-		previous.AffectedType = candidate.Type
-		previous.AffectedID = candidate.EntityID
-		previous.Repository = candidate.Repo
-		previous.State = state
-		previous.LastSeenAt = now
-		previous.RecoveryStartedAt = time.Time{}
-		previous.ResolvedAt = time.Time{}
-		if err := alerts.UpsertFleetAlert(ctx, previous); err != nil {
+		current[candidate.ID] = struct{}{}
+		if err := s.observeFleetAlert(ctx, alerts, candidate, now); err != nil {
 			return err
 		}
 	}
@@ -138,44 +142,115 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 		return err
 	}
 	for _, previous := range existing {
-		if _, present := current[previous.ID]; present || previous.State == "resolved" {
+		if _, present := current[previous.ID]; present || !previous.Open() {
 			continue
 		}
-		if listenerAlertSignalUnknown(previous, pools, statuses, maintenance.Paused, now) {
-			// A control-plane restart clears the process-local listener snapshot.
-			// Missing/stale telemetry cannot prove recovery; cancel any tentative
-			// recovery window and keep the durable incident open until a fresh
-			// listener observation can confirm health or removal.
-			if previous.State == "resolving" {
-				previous.State = "active"
-				previous.RecoveryStartedAt = time.Time{}
-				if err := alerts.UpsertFleetAlert(ctx, previous); err != nil {
-					return err
-				}
+		detail := "The condition is no longer detected."
+		unknown := listenerAlertSignalUnknown(previous, pools, statuses, false, now) ||
+			settling && previous.Cause == causeHostOffline && slices.ContainsFunc(hosts, func(h core.Host) bool {
+				return h.ID == previous.AffectedID && hostOffline(h, now)
+			})
+		if previous.ID == listenerIncidentID {
+			unknown = listeners.hold
+			if listeners.heldTitle != "" {
+				previous.Title, previous.Detail = listeners.heldTitle, listeners.heldDetail
 			}
-			continue
-		}
-		switch previous.State {
-		case "observing":
-			previous.State = "resolved"
-			previous.ResolvedAt = now
-		case "active":
-			previous.State = "resolving"
-			previous.RecoveryStartedAt = now
-		case "resolving":
-			if !now.Before(previous.RecoveryStartedAt.Add(fleetAlertSustainment)) {
-				previous.State = "resolved"
-				previous.ResolvedAt = now
+			previous.AffectedPools = listeners.members
+			if listeners.leftover != "" {
+				previous.Detail = "The other listeners recovered. Listener " + listeners.leftover + " and is tracked as its own alert once this incident closes."
+				detail = "The other listeners recovered. Listener " + listeners.leftover + " and is now tracked as its own alert."
 			}
-		default:
-			previous.State = "resolved"
-			previous.ResolvedAt = now
 		}
-		if err := alerts.UpsertFleetAlert(ctx, previous); err != nil {
+		if err := s.recoverFleetAlert(ctx, alerts, previous, unknown, detail, now); err != nil {
 			return err
 		}
 	}
+	s.fleetAlertsSampled.Store(true)
 	return nil
+}
+
+// observeFleetAlert records one more observation of a detected condition.
+func (s *Service) observeFleetAlert(ctx context.Context, alerts store.FleetAlertStore, candidate fleetAlertCandidate, now time.Time) error {
+	alert, err := alerts.GetFleetAlert(ctx, candidate.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	if errors.Is(err, store.ErrNotFound) || !alert.Open() {
+		fresh := store.FleetAlert{ID: candidate.ID, FirstSeenAt: now, Severity: candidate.Severity}
+		if !candidate.Since.IsZero() {
+			fresh.FirstSeenAt = candidate.Since
+		}
+		// A mute lasts until it expires, even if the condition briefly clears.
+		if alert.MutedUntil.After(now) {
+			fresh.MutedUntil = alert.MutedUntil
+		}
+		if from := candidate.Inherit; from != nil {
+			fresh.AcknowledgedAt, fresh.AcknowledgedSeverity = from.AcknowledgedAt, from.AcknowledgedSeverity
+			if from.MutedUntil.After(fresh.MutedUntil) {
+				fresh.MutedUntil = from.MutedUntil
+			}
+		}
+		alert = fresh
+	}
+	if alert.Severity != candidate.Severity {
+		alert.SeveritySince = now
+	}
+	alert.State = store.FleetAlertObserving
+	if !now.Before(alert.FirstSeenAt.Add(fleetAlertSustainment)) {
+		alert.State = store.FleetAlertActive
+	}
+	alert.Title = candidate.Title
+	alert.Detail = candidate.Detail
+	alert.Href = candidate.Href
+	alert.Severity = candidate.Severity
+	alert.Cause = candidate.Cause
+	alert.AffectedType = candidate.Type
+	alert.AffectedID = candidate.EntityID
+	alert.Repository = candidate.Repo
+	alert.AffectedPools = candidate.Pools
+	alert.Individual = candidate.Individual && alert.State == store.FleetAlertActive
+	alert.LastSeenAt = now
+	alert.RecoveryStartedAt = time.Time{}
+	alert.ResolvedAt = time.Time{}
+	return s.saveFleetAlert(ctx, alerts, alert, true, now)
+}
+
+// recoverFleetAlert advances an open alert whose condition was not detected.
+func (s *Service) recoverFleetAlert(ctx context.Context, alerts store.FleetAlertStore, alert store.FleetAlert, unknown bool, detail string, now time.Time) error {
+	if unknown {
+		// A control-plane restart clears the process-local listener snapshot.
+		// Missing/stale telemetry cannot prove recovery; cancel any tentative
+		// recovery window and keep the durable incident open until a fresh
+		// listener observation can confirm health or removal.
+		if alert.State == store.FleetAlertResolving {
+			alert.State = store.FleetAlertActive
+			alert.RecoveryStartedAt = time.Time{}
+		}
+		return s.saveFleetAlert(ctx, alerts, alert, false, now)
+	}
+	if fleetAlertCloses(alert, now) {
+		alert.State = store.FleetAlertResolved
+		alert.ResolvedAt = now
+		return s.saveResolvedFleetAlert(ctx, alerts, alert, detail, now)
+	}
+	if alert.State != store.FleetAlertResolving {
+		alert.State = store.FleetAlertResolving
+		alert.RecoveryStartedAt = now
+	}
+	return s.saveFleetAlert(ctx, alerts, alert, false, now)
+}
+
+// fleetAlertCloses reports whether an undetected alert resolves now. One that
+// was never sustained nor announced needs no recovery window.
+func fleetAlertCloses(alert store.FleetAlert, now time.Time) bool {
+	switch alert.State {
+	case store.FleetAlertObserving:
+		return !alert.Announced
+	case store.FleetAlertResolving:
+		return !now.Before(alert.RecoveryStartedAt.Add(fleetAlertSustainment))
+	default:
+		return false
+	}
 }
 
 func listenerAlertSignalUnknown(alert store.FleetAlert, pools []core.RunnerPool, statuses []scaleSetStatusResponse, maintenancePaused bool, now time.Time) bool {
@@ -236,6 +311,24 @@ func detectServerFleetAlerts(hosts []core.Host, pools []core.RunnerPool, workers
 	return out
 }
 
+const causeHostOffline = "host_offline"
+
+func hostOffline(host core.Host, now time.Time) bool {
+	return host.State == core.HostOffline && !host.LastSeenAt.IsZero() && now.Sub(host.LastSeenAt) >= fleetAlertSustainment
+}
+
+// recentlyListening reports whether the control plane has listened for less
+// time than a silent host needs to be reported. Until then, silence can mean
+// that the host has not reconnected yet, so it neither raises nor clears alerts.
+func (s *Service) recentlyListening(ctx context.Context, now time.Time) bool {
+	st, ok := s.Store.(store.ListeningStore)
+	if !ok {
+		return false
+	}
+	since, err := st.ListeningSince(ctx, now)
+	return err != nil || now.Sub(since) < fleetAlertSustainment
+}
+
 func detectHostAlerts(hosts []core.Host, now time.Time) []fleetAlertCandidate {
 	var out []fleetAlertCandidate
 	for _, host := range hosts {
@@ -246,13 +339,13 @@ func detectHostAlerts(hosts []core.Host, now time.Time) []fleetAlertCandidate {
 				Href:   "/diagnostics.html", Severity: "critical", Cause: "lost_cleanup_full", Type: "host", EntityID: host.ID,
 			})
 		}
-		if host.State != core.HostOffline || host.LastSeenAt.IsZero() || now.Sub(host.LastSeenAt) < fleetAlertSustainment {
+		if !hostOffline(host, now) {
 			continue
 		}
 		out = append(out, fleetAlertCandidate{
 			ID: "host:" + host.ID, Title: "Host " + firstNonBlank(host.Name, host.ID) + " offline",
 			Detail: "No agent heartbeat has been received for at least five minutes. Check host connectivity and agent diagnostics.",
-			Href:   "/diagnostics.html", Severity: "warning", Cause: "host_offline", Type: "host", EntityID: host.ID,
+			Href:   "/diagnostics.html", Severity: "warning", Cause: causeHostOffline, Type: "host", EntityID: host.ID,
 		})
 	}
 	return out
@@ -302,7 +395,7 @@ func detectListenerFleetAlerts(pools []core.RunnerPool, statuses []scaleSetStatu
 	}
 	if connected > 0 && ready == 0 && allStatusesKnown {
 		out = append(out, fleetAlertCandidate{
-			ID: "listeners:none-ready", Title: "No connected scale-set listeners are ready",
+			ID: listenerIncidentID, Title: "No connected scale-set listeners are ready",
 			Detail: "All enabled connected pools have reported listener state, but none is ready. Check listener diagnostics and GitHub access.",
 			Href:   "/diagnostics.html", Severity: "critical", Cause: "no_ready_listeners", Type: "fleet", EntityID: "listeners",
 		})
@@ -440,22 +533,35 @@ func (s *Service) updateFleetAlert(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusNotFound, errors.New("fleet alert not found"))
 		return
 	}
-	now := time.Now().UTC()
-	switch r.PathValue("action") {
-	case "acknowledge":
-		alert.AcknowledgedAt = now
-	case "mute":
-		alert.MutedUntil = now.Add(time.Hour)
-	case "unmute":
-		alert.MutedUntil = time.Time{}
-	default:
+	if err := s.applyFleetAlertAction(r.Context(), alerts, &alert, r.PathValue("action"), time.Now().UTC()); errors.Is(err, errUnknownAlertAction) {
 		http.NotFound(w, r)
 		return
-	}
-	if err := alerts.UpsertFleetAlert(r.Context(), alert); err != nil {
+	} else if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return
 	}
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "fleet_alert_" + r.PathValue("action"), ResourceType: "fleet_alert", ResourceID: alert.ID, Result: "ok"})
 	writeJSON(w, http.StatusOK, alert)
+}
+
+var errUnknownAlertAction = errors.New("unknown fleet alert action")
+
+// applyFleetAlertAction requires fleetAlertMu. It also withdraws a waiting
+// notification; the next sample queues it again if it is still wanted.
+func (s *Service) applyFleetAlertAction(ctx context.Context, alerts store.FleetAlertStore, alert *store.FleetAlert, action string, now time.Time) error {
+	switch action {
+	case "acknowledge":
+		alert.AcknowledgedAt = now
+		alert.AcknowledgedSeverity = alert.Severity
+	case "mute":
+		alert.MutedUntil = now.Add(time.Hour)
+	case "unmute":
+		alert.MutedUntil = time.Time{}
+	default:
+		return errUnknownAlertAction
+	}
+	if !alert.Open() {
+		return alerts.UpsertFleetAlert(ctx, *alert)
+	}
+	return s.saveFleetAlert(ctx, alerts, *alert, false, now)
 }

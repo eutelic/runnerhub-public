@@ -12,7 +12,7 @@ The default target is **trusted private-repository CI** with ephemeral workers. 
 
 For KVM-backed Android emulator CI, see [dedicated native emulator host setup](docs/ANDROID_EMULATOR_RUNNERS.md). This requires a verified Linux amd64 process host; ordinary TrueNAS Docker workers do not expose KVM.
 
-See [docs/SECURITY.md](docs/SECURITY.md) for the security model and [how to report a vulnerability](docs/SECURITY.md#reporting-a-vulnerability).
+See [docs/SECURITY.md](docs/SECURITY.md) for the security model and [how to report a vulnerability](docs/SECURITY.md#reporting-a-vulnerability), and [docs/METRICS.md](docs/METRICS.md) for Prometheus metrics.
 
 ## Implemented
 
@@ -41,6 +41,7 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the security model and [how to repo
 RunnerHub separates **soft host preference** from **hard placement constraints**:
 
 - Give a machine a higher scheduling priority when normal `runs-on: runnerhub` work should prefer it. Priority is considered only after compatibility and resource checks, so jobs automatically fall back to lower-priority hosts when the preferred machine is offline or full.
+- An admin can let a host run more jobs than its physical CPU would allow, up to a factor of 2. Memory and disk stay strict. It is off by default; read [CPU overcommit](docs/CPU_OVERCOMMIT.md) before enabling it.
 - Use machine tags for hard capabilities or intentional placement boundaries such as `gpu`, `high-memory`, or `fast`.
 - Use a custom runner profile when a workflow must explicitly select a machine class. A profile named `fast` is exposed to GitHub as `runs-on: runnerhub-fast`.
 - Ordinary custom profiles use `container-trusted` or `container-dind`; Docker-capable publisher profiles require privileged-worker support on both the RunnerHub deployment and the selected host. On verified cgroup-v2 Docker hosts, DinD CPU/RAM is a total logical-worker budget shared by the runner, daemon, and nested containers; unsupported hosts retain conservative two-envelope accounting.

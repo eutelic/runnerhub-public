@@ -634,3 +634,19 @@ func TestLifecycleIgnoresNegativeDurationsIndependently(t *testing.T) {
 		t.Errorf("success=%d failure=%d, want one each", got.LifecycleSuccess, got.LifecycleFailure)
 	}
 }
+
+func TestHoldCPUDecreaseKeepsOnlyCPU(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		ready       bool
+		recommended int64
+		want        int64
+	}{{"decrease", true, 3000, 5000}, {"increase", true, 6000, 6000}, {"collecting", false, 3000, 3000}} {
+		rec := ResourceRecommendation{Ready: tt.ready, Current: core.Resources{CPUMillis: 5000, MemoryBytes: 8 << 30}, Recommended: core.Resources{CPUMillis: tt.recommended, MemoryBytes: 4 << 30}}
+		HoldCPUDecrease(&rec)
+		if rec.Recommended.CPUMillis != tt.want || rec.Recommended.MemoryBytes != 4<<30 || (rec.Reason != "") != (tt.name == "decrease") {
+			t.Errorf("%s: %+v", tt.name, rec)
+		}
+	}
+	HoldCPUDecrease(nil)
+}

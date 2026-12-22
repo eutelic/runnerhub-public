@@ -44,6 +44,7 @@ function renderSignedOutDashboard(){
   const alerts=document.getElementById('fleet-alerts');
   if(alerts)alerts.innerHTML='';
   resetFleetAlertState();
+  renderAlertDelivery(null);
   show(els.fleetWarning,false);
   els.deployerSummary.textContent='';
   show(els.repairDeployer,false);
@@ -115,6 +116,7 @@ async function refresh(force=false){
     const scalesetsP=collect('scalesets','/api/v1/scalesets/status',[]);
     const runtimeP=collect('runtime','/api/v1/runtime-health',[]);
     const fleetAlertsP=collect('fleetAlerts','/api/v1/fleet-alerts',[]);
+    const alertDeliveryP=collect('alertDelivery','/api/v1/fleet-alert-delivery',null);
     const deployerP=collect('deployer','/api/v1/deployer/status',{available:false,detail:'Not available'});
     const maintenanceP=collect('maintenance','/api/v1/maintenance',{paused:false,activeWorkers:0,phase:'unknown'});
     const versionsP=collect('versions','/api/v1/fleet/versions',null);
@@ -156,6 +158,8 @@ async function refresh(force=false){
       if(!isCurrent())return;
       renderPersistentFleetAlerts(fleetAlerts);
     });
+
+    const alertDeliveryDone=alertDeliveryP.then(status=>{if(isCurrent())renderAlertDelivery(status)});
 
     const auditDone=auditP.then(a=>{
       if(!isCurrent())return;
@@ -255,7 +259,7 @@ async function refresh(force=false){
     })();
 
     await Promise.all([
-      fleetCoreDone,fleetAlertsDone,auditDone,deployerDone,reposDone,
+      fleetCoreDone,fleetAlertsDone,alertDeliveryDone,auditDone,deployerDone,reposDone,
       recommendationDone,efficiencyDone,latencyDone
     ]);
     if(!isCurrent())return;

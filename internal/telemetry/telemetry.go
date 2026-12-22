@@ -12,6 +12,13 @@ import (
 
 const maxTrackedPools = 256
 
+// QueueBuckets are the upper bounds of PoolSnapshot.QueueBuckets. Longer
+// delays only count in QueueSamples.
+var QueueBuckets = [...]time.Duration{
+	5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute,
+	5 * time.Minute, 10 * time.Minute, 30 * time.Minute, time.Hour,
+}
+
 type Snapshot struct {
 	RunnerRequests   uint64        `json:"runnerRequests"`
 	LifecycleSuccess uint64        `json:"lifecycleSuccess"`
@@ -32,6 +39,8 @@ type Snapshot struct {
 type PoolSnapshot struct {
 	QueueSamples uint64        `json:"queueSamples"`
 	QueueTotal   time.Duration `json:"queueTotal"`
+	// QueueBuckets counts each delay once, in the first bucket that fits it.
+	QueueBuckets [len(QueueBuckets)]uint64 `json:"-"`
 }
 
 type Metrics struct {
@@ -102,6 +111,12 @@ func (m *Metrics) Queue(poolID string, d time.Duration) {
 	s := m.pools[poolID]
 	s.QueueSamples++
 	s.QueueTotal += d
+	for i, bound := range QueueBuckets {
+		if d <= bound {
+			s.QueueBuckets[i]++
+			break
+		}
+	}
 	m.pools[poolID] = s
 }
 
@@ -494,6 +509,17 @@ func ApplyCPUCeiling(rec *ResourceRecommendation, ceilingMillis int64, known boo
 		return
 	}
 	rec.Reason += fmt.Sprintf("; CPU growth capped at %dm so the pool's configured concurrency fits its largest compatible host", ceiling)
+}
+
+// HoldCPUDecrease keeps the current CPU request when jobs may have shared
+// overcommitted CPU. Contention lowers observed peaks, so shrinking requests
+// on that evidence would pack more jobs in and lower the peaks again.
+func HoldCPUDecrease(rec *ResourceRecommendation) {
+	if rec == nil || !rec.Ready || rec.Recommended.CPUMillis >= rec.Current.CPUMillis {
+		return
+	}
+	rec.Recommended.CPUMillis = rec.Current.CPUMillis
+	rec.Reason += "; CPU decrease withheld because a compatible host overcommits CPU, which can hide true peaks"
 }
 
 func percentile95(values []int64) int64 {

@@ -50,12 +50,30 @@ default branch, prefilled with the same `smokeWorkflow` text as "Copy smoke
 workflow". It is offered only where an enabled pool answers `runs-on: runnerhub`.
 The user commits the file on GitHub; RunnerHub writes nothing to the repository.
 
+## Fleet alerts and notifications
+
+`GET /api/v1/fleet-alerts` returns durable alerts. States are `observing`,
+`active`, `resolving`, `resolved` and `grouped`. `grouped` is final: a short
+per-pool listener observation became part of the fleet-wide listener incident,
+whose ID is always `listeners:none-ready`. The dashboard hides `grouped` rows.
+`acknowledgedSeverity` records what the
+operator acknowledged; Acknowledge is offered again after a later rise.
+
+`GET /api/v1/fleet-alert-delivery` reports whether webhook delivery is configured
+and the last attempt. Any viewer can read it; only admins get `endpoint` (scheme
+and host) and `canTest`. `POST /api/v1/fleet-alert-delivery/test` is admin-only,
+makes one attempt, and returns its result with status 200 even if delivery failed.
+Neither returns the URL path, token or response body. Configuration and the
+payload are described in [Self-hosting](SELF_HOSTING.md#alert-notifications).
+
 ## Scheduling and reservations
 
 `GET /api/v1/hosts` keeps its existing host fields and adds `accounting`: the
 scheduler's placement-domain capacity, reservations, active count and busy count.
 Agents in one domain display the same totals; do not sum those totals per agent.
-Disabled/offline agents cannot reduce the domain's admissible capacity. Archived
+Disabled/offline agents cannot reduce the domain's physical capacity, but any
+unarchived agent's lower [CPU overcommit](CPU_OVERCOMMIT.md) factor applies. `capacity` is
+always physical; `effectiveCpuMillis` is the CPU that placement may reserve now. Archived
 identities resolve to their merged host for retained cleanup reservations.
 
 `GET /api/v1/workers` adds `reservedResources` computed by the scheduler. This

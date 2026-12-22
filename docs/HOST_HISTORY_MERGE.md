@@ -54,12 +54,34 @@ hosts sharing the domain while the lost host is offline, draining or disabled.
 
 The reconciler acts when a host is no longer online, has a known last heartbeat
 and has been unseen for `RUNNERHUB_HOST_LOST_AFTER` (a Go duration, default
-`2h`, minimum `10m`). It rechecks host and worker state before marking a worker
+`2h`, minimum `10m`), during which the control plane was also listening. It
+rechecks host and worker state before marking a worker
 lost, recording the quarantine and expiring undeliverable commands together.
 The worker gets `hostLostAt` and `cleanupOutcome=unverified`. A live worker
 without a prior failure or job result gets the reason “host unreachable;
 worker lost”. Existing job results and failures survive, and GitHub runner
 deregistration continues to retry.
+
+### Time the control plane was not listening
+
+A host counts as lost only when it has been unseen for the whole threshold
+**and** the control plane has been listening for that long. RunnerHub records
+every 30 seconds that it is listening. A gap of more than 5 minutes starts the
+count again:
+
+- the control plane was stopped, or its machine was suspended
+- the clock changed by more than 5 minutes
+- an older database was restored
+- a version without this record ran in between, or this is the first start
+  after upgrading from one
+
+Shorter restarts don't affect the count. After a longer gap, hosts have the
+full threshold to reconnect and keep their jobs, so a host that really died is
+released that much later. To release it sooner, archive it with `force`.
+
+For the same reason, a gap restarts the 10-minute limit for a host to report a
+new worker, the wait for a finished job's container to be reported, and the 5
+minutes before a silent host raises an alert.
 
 A leased create can leave a resource behind even if the worker timed out and
 was marked deleted before host loss. Its reservation survives command expiry
@@ -78,6 +100,33 @@ that host and raises the critical `lost_cleanup_full` fleet alert. Additional
 lost workers retain their reservations in `cleanup_pending` without sending
 deletes. The reconciler moves them into quarantine as entries become available.
 
+### Find quarantined workers
+
+`GET /api/v1/hosts` lists them under `pendingLostCleanup` for each host, with
+the worker, provider, handle, resources and time. The dashboard doesn't show
+them. This prints one line per entry:
+
+```bash
+curl -fsS -H "Authorization: Bearer $RUNNERHUB_API_KEY" "$RUNNERHUB_URL/api/v1/hosts" |
+  jq -r '.[] | .id as $h | .name as $n | .pendingLostCleanup[]? |
+    [$h, $n, .workerId, .providerId, .providerHandle, .lostAt] | @tsv'
+```
+
+**Left over from a control-plane outage.** Before the listening record existed,
+starting the control plane after it had been down longer than the threshold
+could mark every host lost at once, including healthy ones. The signs are:
+
+- entries on several hosts, or on a host that is online, with a `lostAt` within
+  a minute of the start
+- `worker_host_lost` audit events that give an `unseen since` time close to when
+  the control plane stopped
+
+Upgrading doesn't clear these entries. The host was working all along, so its
+runner may have finished or may still be running a job. Check the handle on the
+host first, for example with `docker ps -a --no-trunc --filter id=HANDLE`. If the
+container is still running a job, wait for it to finish. Remove what is left,
+including a Docker-in-Docker sidecar, and then resolve each entry.
+
 ### Resolve a reservation
 
 Verify the resource's identity on the physical machine and remove it if it
@@ -86,6 +135,12 @@ still exists. An administrator can then call
 
 ```json
 {"providerId":"proxmox","providerHandle":"104","note":"Verified the VM was removed"}
+```
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $RUNNERHUB_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"providerId":"docker","providerHandle":"HANDLE","note":"Verified the container was removed"}' \
+  "$RUNNERHUB_URL/api/v1/hosts/HOST_ID/lost-cleanup/WORKER_ID/resolve"
 ```
 
 Match the recorded provider and handle exactly. Send `"providerHandle":""` if

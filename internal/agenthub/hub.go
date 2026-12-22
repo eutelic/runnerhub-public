@@ -536,7 +536,7 @@ var errArchivedHeartbeat = errors.New("archived host cannot heartbeat")
 
 // applyHeartbeat updates only heartbeat-owned host fields. Operator-managed
 // fields (drain state, user tags, priority, placement domain, scheduling
-// switch) are left as they are in the row being updated.
+// switch, CPU overcommit) are left as they are in the row being updated.
 func (h *Hub) applyHeartbeat(host *core.Host, b agent.Heartbeat) error {
 	if host.State == core.HostArchived {
 		return errArchivedHeartbeat
@@ -555,6 +555,7 @@ func (h *Hub) applyHeartbeat(host *core.Host, b agent.Heartbeat) error {
 	host.OS = b.Capabilities.OS
 	host.Architecture = b.Capabilities.Architecture
 	host.Capacity = b.Capabilities.Capacity
+	host.ObserveCPUBusy(b.HostCPUBusyPercent)
 	if strings.TrimSpace(b.AgentVersion) != "" {
 		host.AgentVersion = b.AgentVersion
 	}

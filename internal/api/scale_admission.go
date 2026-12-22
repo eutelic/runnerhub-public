@@ -12,6 +12,8 @@ import (
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
+const admissionAbandonedReason = "unconfirmed scale-set admission abandoned before dispatch"
+
 func (s *Service) scaleEventWorkers(ctx context.Context, poolID, runnerName string) ([]core.Worker, error) {
 	if indexed, ok := s.Store.(store.ScaleWorkerEventReader); ok {
 		return indexed.ListScaleWorkers(ctx, poolID, runnerName)
@@ -101,6 +103,6 @@ func (s *Service) fenceScaleAdmission(ctx context.Context, pool core.RunnerPool,
 	now := time.Now().UTC()
 	return s.Store.UpsertWorker(ctx, core.Worker{
 		ID: "worker-" + randomID(), PoolID: pool.ID, Scope: pool.Scope, Repository: repository, RunnerName: name, GitHubRunnerID: id,
-		State: core.WorkerDeleted, CreatedAt: now, UpdatedAt: now, FailureReason: "unconfirmed scale-set admission abandoned before dispatch",
+		State: core.WorkerDeleted, CreatedAt: now, UpdatedAt: now, FailureReason: admissionAbandonedReason,
 	})
 }

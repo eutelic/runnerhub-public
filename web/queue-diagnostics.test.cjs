@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
+const {describeStuckJobs, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
 
 function pool(overrides = {}) {
   return {id: 'p1', name: 'default', scope: {kind:'repository',owner:'eutelic',repository:'runnerhub'},
@@ -416,4 +416,14 @@ test('unknown or satisfied admission demand never implies a GitHub queue count',
   }
   assert.match(row({target:2,unmet:0,waitReason:'none'}).admission.demand,/0 more workers needed/);
   assert.match(row({target:2,unmet:1,waitReason:'none'}).admission.demand,/next worker/);
+});
+
+test('stuck-job history names the mode and lists recent events',()=>{
+  assert.deepEqual(describeStuckJobs(null),{summary:'Watchdog history is unavailable.',rows:[]});
+  assert.match(describeStuckJobs({mode:'off',events:[]}).summary,/off\. Nothing is recorded/);
+  const event={createdAt:'2026-12-22T00:00:00Z',action:'stuck_job_rerun',result:'helped',resourceId:'o/r#1',safeDetail:'the re-run is running'};
+  const shown=describeStuckJobs({mode:'retry',events:Array(30).fill(event)});
+  assert.match(shown.summary,/retry mode/);
+  assert.equal(shown.rows.length,20);
+  assert.equal(shown.rows[0],'2026-12-22T00:00:00Z · stuck_job_rerun (helped) · o/r#1 · the re-run is running');
 });

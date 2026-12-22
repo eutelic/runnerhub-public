@@ -3,6 +3,8 @@ groups:
     description: Configure RunnerHub
   - name: GitHub App Configuration
     description: Configure the GitHub App used by RunnerHub
+  - name: Alert Configuration
+    description: Configure fleet alert notifications
   - name: Network Configuration
     description: Configure network access
   - name: Storage Configuration
@@ -31,6 +33,22 @@ questions:
           schema:
             type: boolean
             default: false
+        - variable: admission_fairness
+          label: Fair Scheduling Between Pools
+          description: |
+            When several runner pools compete for the same machine, start waiting jobs in the order their pools began waiting.
+            Without it, a busy pool can keep other pools waiting.
+          schema:
+            type: boolean
+            default: false
+        - variable: database_snapshots
+          label: Database Snapshots
+          description: |
+            Saves a copy of the RunnerHub database in the data storage every day and before each upgrade.
+            Snapshots do not replace backups of the app storage.
+          schema:
+            type: boolean
+            default: true
         - variable: stuck_job_watchdog
           label: Stuck Job Watchdog
           description: |
@@ -44,6 +62,18 @@ questions:
                 description: "Off"
               - value: dry-run
                 description: Report Only
+        - variable: metrics_key
+          label: Prometheus Metrics Key
+          description: |
+            Optional. Lets Prometheus read RunnerHub's metrics with this key as its bearer token. Leave it blank if you don't use Prometheus.
+            The key can also read the rest of RunnerHub, but change nothing. Generate a new one, for example with: openssl rand -hex 32
+          schema:
+            type: string
+            default: ""
+            private: true
+            max_length: 256
+            valid_chars: "^$|^[A-Za-z0-9_-]{32,}$"
+            valid_chars_error: Must be at least 32 letters, digits, "-" or "_", or left blank.
 
   - variable: github
     label: ""
@@ -121,6 +151,86 @@ questions:
             max_length: 65535
             show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
 
+  - variable: alerts
+    label: ""
+    group: Alert Configuration
+    schema:
+      type: dict
+      attrs:
+        - variable: enabled
+          label: Send Fleet Alerts to a Webhook
+          description: Notifies an HTTPS endpoint or ntfy topic when a fleet alert persists, and again when it resolves.
+          schema:
+            type: boolean
+            default: false
+        - variable: webhook_url
+          label: Webhook URL
+          description: |
+            Treat this URL as a secret. For ntfy, include the topic, for example https://ntfy.example.com/my-topic.
+          schema:
+            type: string
+            required: true
+            private: true
+            max_length: 2048
+            show_if: [["enabled", "=", true]]
+        - variable: format
+          label: Format
+          schema:
+            type: string
+            default: json
+            show_if: [["enabled", "=", true]]
+            enum:
+              - value: json
+                description: JSON
+              - value: ntfy
+                description: ntfy
+        - variable: token
+          label: Access Token
+          description: Optional. Sent as an Authorization Bearer header.
+          schema:
+            type: string
+            default: ""
+            private: true
+            max_length: 4096
+            show_if: [["enabled", "=", true]]
+        - variable: signing_secret
+          label: Signing Secret
+          description: Optional. Signs each request with HMAC-SHA256.
+          schema:
+            type: string
+            default: ""
+            private: true
+            max_length: 4096
+            show_if: [["enabled", "=", true]]
+        - variable: min_severity
+          label: Minimum Severity
+          schema:
+            type: string
+            default: warning
+            show_if: [["enabled", "=", true]]
+            enum:
+              - value: warning
+                description: Warning
+              - value: critical
+                description: Critical Only
+        - variable: delay_minutes
+          label: Delay (Minutes)
+          description: How long a problem must last before a notification is sent.
+          schema:
+            type: int
+            min: 2
+            max: 1440
+            default: 5
+            show_if: [["enabled", "=", true]]
+        - variable: allow_http
+          label: Allow Unencrypted HTTP
+          description: |
+            Only needed for an http:// URL that uses a host name. Alert contents and the token are sent unencrypted.
+          schema:
+            type: boolean
+            default: false
+            show_if: [["enabled", "=", true]]
+
   - variable: network
     label: ""
     group: Network Configuration
@@ -148,7 +258,7 @@ questions:
                 label: Port Number
                 schema:
                   type: int
-                  default: 30688
+                  default: 30694
                   min: 1
                   max: 65535
                   required: true

@@ -20,6 +20,9 @@ type scaleSetStatusResponse struct {
 	State     string    `json:"state"`
 	Detail    string    `json:"detail,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
+	// readySince is when the listener last became ready, as seen by this
+	// process. It is zero while the listener is in any other state.
+	readySince time.Time
 }
 type scaleSetStatusRequest struct {
 	PoolID string `json:"poolId"`
@@ -34,6 +37,12 @@ func (s *Service) setScaleSetStatus(poolID, state, detail string) (scaleSetStatu
 		s.scaleSetStatuses = map[string]scaleSetStatusResponse{}
 	}
 	prev, ok := s.scaleSetStatuses[v.PoolID]
+	if v.State == "ready" {
+		v.readySince = v.UpdatedAt
+		if prev.State == "ready" {
+			v.readySince = prev.readySince
+		}
+	}
 	changed := !ok || prev.State != v.State || prev.Detail != v.Detail
 	s.scaleSetStatuses[v.PoolID] = v
 	s.scaleSetStatusMu.Unlock()
@@ -101,6 +110,10 @@ type scaleSetConfigResponse struct {
 
 	RunnerGroupID       int64    `json:"runnerGroupId,omitempty"`
 	AllowedRepositories []string `json:"allowedRepositories,omitempty"`
+
+	// SessionRefresh changes when the stuck-job watchdog wants the listener to
+	// reopen its GitHub message session. Listeners restart on any change.
+	SessionRefresh string `json:"sessionRefresh,omitempty"`
 }
 
 const installationRetryHint = " RunnerHub also retries this automatically while the GitHub App is installed on the repository."
@@ -155,6 +168,13 @@ func (s *Service) scaleSetConfigs(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, err)
 		return
 	}
+	refreshes, err := s.sessionRefreshes(r.Context())
+	if err != nil {
+		// Without the stored values every refreshed listener would restart.
+		// An error makes the manager keep its current listeners instead.
+		problem(w, 500, err)
+		return
+	}
 	out := []scaleSetConfigResponse{}
 	for _, p := range pools {
 		if p.Scope.Kind != core.ScopeRepository && p.Scope.Kind != core.ScopeOrganization {
@@ -191,7 +211,7 @@ func (s *Service) scaleSetConfigs(w http.ResponseWriter, r *http.Request) {
 		cfg := scaleSetConfigResponse{
 			RegistrationURL: "https://github.com/" + p.Scope.Owner + "/" + p.Scope.Repository,
 			Name:            firstNonEmpty(strings.TrimSpace(p.ScaleSetName), "runnerhub"), Labels: p.Labels, PoolID: p.ID,
-			MinRunners: p.WarmLimit(), MaxRunners: p.MaxConcurrency, AppInstallationID: p.GitHubInstallationID,
+			MinRunners: p.WarmLimit(), MaxRunners: p.MaxConcurrency, AppInstallationID: p.GitHubInstallationID, SessionRefresh: refreshes[p.ID],
 		}
 		if p.Scope.Kind == core.ScopeOrganization {
 			// A disable or edit may have committed during GitHub preflight.

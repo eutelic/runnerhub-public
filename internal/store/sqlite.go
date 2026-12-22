@@ -58,6 +58,10 @@ func OpenSQLite(path string) (*SQLite, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.migrateStuckJobs(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.migrateUnconfirmedCreates(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -71,6 +75,11 @@ CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, data BLOB NOT NULL, update
 CREATE TABLE IF NOT EXISTS pools(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS fleet_alerts(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
+-- Outbound alert notifications; seq keeps the events of one incident in order. Times are Unix milliseconds.
+CREATE TABLE IF NOT EXISTS fleet_alert_deliveries(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, alert_id TEXT NOT NULL, incident_id TEXT NOT NULL, state TEXT NOT NULL, next_attempt_at INTEGER NOT NULL, last_attempt_at INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL);
+-- What was announced for each open incident, independent of the prunable history above.
+CREATE TABLE IF NOT EXISTS fleet_alert_announcements(incident_id TEXT PRIMARY KEY, alert_id TEXT NOT NULL, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_fleet_alert_deliveries_incident ON fleet_alert_deliveries(incident_id,seq);
 CREATE INDEX IF NOT EXISTS idx_workers_updated_history ON workers(updated_at DESC,id DESC);
 -- Live control-plane paths must never scan historical deleted workers.
 CREATE INDEX IF NOT EXISTS idx_workers_non_deleted ON workers(updated_at DESC,id DESC) WHERE COALESCE(json_extract(data,'$.state'),'') != 'deleted';
@@ -90,7 +99,11 @@ CREATE INDEX IF NOT EXISTS idx_agent_commands_delivery ON agent_commands(host_id
 CREATE INDEX IF NOT EXISTS idx_undelivered_creates ON agent_commands(created_at) WHERE command_type='create' AND attempts=0 AND acked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_worker_command_history ON agent_commands(worker_id,host_id,command_type);
 -- The global admission gate persists across self-redeployment.
-CREATE TABLE IF NOT EXISTS deployment_maintenance(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);`)
+CREATE TABLE IF NOT EXISTS deployment_maintenance(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);
+-- One row, overwritten by each readiness probe.
+CREATE TABLE IF NOT EXISTS readiness_probe(id INTEGER PRIMARY KEY CHECK(id=1), checked_at TEXT NOT NULL);
+-- One row: since when the control plane has been listening, and when it last said so.
+CREATE TABLE IF NOT EXISTS control_plane_listening(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);`)
 	return err
 }
 func marshal(v any) ([]byte, error)     { return json.Marshal(v) }
@@ -167,6 +180,7 @@ func (s *SQLite) upsertHost(ctx context.Context, v core.Host, setDomain bool) er
   '$.placementDomainId',CASE WHEN ?4=1 THEN COALESCE(json_extract(hosts.data,'$.placementDomainId'),'')
     ELSE COALESCE(json_extract(excluded.data,'$.placementDomainId'),'') END,
   '$.schedulingDisabled',json(CASE WHEN COALESCE(json_extract(hosts.data,'$.schedulingDisabled'),0)=1 THEN 'true' ELSE 'false' END),
+  '$.cpuOvercommitPercent',COALESCE(json_extract(hosts.data,'$.cpuOvercommitPercent'),0),
   '$.pendingLostCleanup',json(COALESCE(json_extract(hosts.data,'$.pendingLostCleanup'),'null')),
   '$.resourceAudit',json(CASE WHEN julianday(json_extract(excluded.data,'$.resourceAudit.collectedAt')) >
     COALESCE(julianday(json_extract(hosts.data,'$.resourceAudit.collectedAt')),0)

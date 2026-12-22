@@ -66,6 +66,14 @@ a repository. To run a workflow, set its runs-on label to runnerhub.
 
 No repository connection is required for the app itself to remain healthy.
 
+**Prometheus metrics**
+
+To monitor RunnerHub with Prometheus, set Prometheus Metrics Key to a new random
+key and scrape /api/v1/metrics/prometheus on the web port with that key as the
+bearer token. The key can read RunnerHub but change nothing. Anyone who can
+inspect containers on the host can read it from the control container's
+environment. Leave the field blank to add no key.
+
 <!-- x-readme:warnings:start -->
 
 **!!! WARNING !!!**

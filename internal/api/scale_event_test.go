@@ -694,3 +694,242 @@ func TestRegistrationCompletionBrokerIdentity(t *testing.T) {
 		}
 	}
 }
+
+// The host reports a created container separately from GitHub's job events, so
+// either can arrive first. Refusing the event makes the listener exit and
+// receive it again, which stops the whole pool.
+func TestScaleEventBeforeCreateResultIsAccepted(t *testing.T) {
+	for _, workerState := range []core.WorkerState{core.WorkerProvisioning, core.WorkerStarting} {
+		for _, events := range [][]string{{"started"}, {"started", "completed"}, {"completed"}} {
+			t.Run(fmt.Sprintf("%s/%s", workerState, strings.Join(events, "+")), func(t *testing.T) {
+				ctx := context.Background()
+				st, err := store.OpenSQLite(":memory:")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer st.Close()
+				wk := registeringScaleWorker()
+				wk.State, wk.ProviderHandle, wk.JobID, wk.WorkflowRunID = workerState, "", "", 0
+				if err := st.UpsertHost(ctx, core.Host{ID: wk.HostID}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.UpsertWorker(ctx, wk); err != nil {
+					t.Fatal(err)
+				}
+				hub, err := agenthub.New(st, "enrollment-secret-long-enough", "agent-secret-long-enough-for-hmac-and-encryption")
+				if err != nil {
+					t.Fatal(err)
+				}
+				svc := &Service{Store: st, Hub: hub}
+				if err := hub.Enqueue(wk.HostID, agent.Command{Type: agent.CommandCreate, WorkerID: wk.ID, Provider: wk.ProviderID}); err != nil {
+					t.Fatal(err)
+				}
+				commands, err := st.LeaseCommands(ctx, wk.HostID, time.Now().UTC(), time.Now().UTC().Add(time.Minute), 1)
+				if err != nil || len(commands) != 1 {
+					t.Fatalf("leased %d creates: %v", len(commands), err)
+				}
+				for _, event := range events {
+					body := fmt.Sprintf(`{"poolId":%q,"runnerName":%q,"state":%q,"repository":%q,"workflowRef":%q,"workflowRunId":4200,"jobId":"12345"}`,
+						wk.PoolID, wk.RunnerName, event, wk.Repository, wk.WorkflowRef)
+					if rec := postScaleEventBody(svc, body); rec.Code != http.StatusOK {
+						t.Fatalf("%s status=%d body=%s", event, rec.Code, rec.Body)
+					}
+				}
+				if err := svc.HandleAgentResult(ctx, wk.HostID, agent.CommandResult{
+					CommandID: commands[0].ID, WorkerID: wk.ID, OK: true, Handle: &provider.WorkerHandle{ProviderID: "container", HostID: wk.HostID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				got, err := st.GetWorker(ctx, wk.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := core.WorkerBusy
+				if events[len(events)-1] == "completed" {
+					want = core.WorkerCleanupPending
+				}
+				if got.State != want || got.ProviderHandle != "container" || got.JobID != "12345" {
+					t.Fatalf("worker = %s handle=%q job=%q, want %s with the created container", got.State, got.ProviderHandle, got.JobID, want)
+				}
+			})
+		}
+	}
+}
+
+// A very short job's container can exit before GitHub's started event arrives.
+func TestScaleEventFirstStartAfterExitIsIgnored(t *testing.T) {
+	for _, state := range []core.WorkerState{core.WorkerFailed, core.WorkerCleanupPending, core.WorkerDeleting} {
+		t.Run(string(state), func(t *testing.T) {
+			st, err := store.OpenSQLite(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			wk := registeringScaleWorker()
+			wk.State, wk.JobID, wk.WorkflowRunID = state, "", 0
+			if err := st.UpsertWorker(t.Context(), wk); err != nil {
+				t.Fatal(err)
+			}
+			svc := &Service{Store: st}
+			body := `{"poolId":"pool-out-of-order","runnerName":"runner-out-of-order","state":"started"%s}`
+			if rec := postScaleEventBody(svc, fmt.Sprintf(body, `,"workflowRunId":4200,"jobId":"12345"`)); rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+			}
+			if rec := postScaleEventBody(svc, fmt.Sprintf(body, "")); rec.Code != http.StatusConflict {
+				t.Fatalf("event without a job: status=%d body=%s", rec.Code, rec.Body)
+			}
+			if got, err := st.GetWorker(t.Context(), wk.ID); err != nil || got.State != state || !got.StartedAt.IsZero() {
+				t.Fatalf("late start changed the worker: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+// GitHub's completed event can arrive after the host reported the container's
+// exit, and even after its removal. The job's result must still be recorded.
+func TestScaleEventCompletionAfterExitRecordsResult(t *testing.T) {
+	exitCode := 0
+	exited := agent.CommandResult{OK: true, State: &provider.WorkerState{State: core.WorkerCompleted, ExitCode: &exitCode}}
+	createFailed := agent.CommandResult{SafeError: "create failed"}
+	for _, tc := range []struct {
+		name    string
+		state   core.WorkerState
+		started string // "before" or "after" the host's report, or neither
+		result  agent.CommandResult
+		deleted bool
+		reason  string
+	}{
+		{name: "idle exit", state: core.WorkerReady, result: exited},
+		{name: "idle exit then started", state: core.WorkerReady, started: "after", result: exited},
+		{name: "idle exit then started, removed", state: core.WorkerReady, started: "after", result: exited, deleted: true},
+		{name: "busy exit", state: core.WorkerReady, started: "before", result: exited},
+		{name: "busy exit, removed", state: core.WorkerReady, started: "before", result: exited, deleted: true},
+		{name: "create failed after the job started", state: core.WorkerProvisioning, started: "before", result: createFailed, reason: "create failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.OpenSQLite(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			wk := registeringScaleWorker()
+			wk.State, wk.JobID, wk.WorkflowRunID = tc.state, "", 0
+			if tc.state == core.WorkerProvisioning {
+				wk.ProviderHandle = ""
+			}
+			if err := st.UpsertHost(ctx, core.Host{ID: wk.HostID}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.UpsertWorker(ctx, wk); err != nil {
+				t.Fatal(err)
+			}
+			hub, err := agenthub.New(st, "enrollment-secret-long-enough", "agent-secret-long-enough-for-hmac-and-encryption")
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := &Service{Store: st, Hub: hub}
+			hub.SetResultHandler(svc.HandleAgentResult)
+			post := func(state, jobID string) int {
+				return postScaleEventBody(svc, fmt.Sprintf(`{"poolId":%q,"runnerName":%q,"state":%q,"repository":%q,"workflowRef":%q,"workflowRunId":4200,"jobId":%q,"result":%q}`,
+					wk.PoolID, wk.RunnerName, state, wk.Repository, wk.WorkflowRef, jobID, map[string]string{"completed": "succeeded"}[state])).Code
+			}
+			if tc.started == "before" && post("started", "12345") != http.StatusOK {
+				t.Fatal("started event was refused")
+			}
+			res := tc.result
+			res.WorkerID = wk.ID
+			if err := svc.HandleAgentResult(ctx, wk.HostID, res); err != nil {
+				t.Fatal(err)
+			}
+			if tc.started == "after" && post("started", "12345") != http.StatusOK {
+				t.Fatal("late started event was refused")
+			}
+			if tc.deleted {
+				commands := hub.Next(wk.HostID)
+				if len(commands) != 1 || commands[0].Type != agent.CommandDelete {
+					t.Fatalf("expected one delete, got %+v", commands)
+				}
+				if err := hub.HandleResult(ctx, wk.HostID, agent.CommandResult{CommandID: commands[0].ID, WorkerID: wk.ID, OK: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := st.GetWorker(ctx, wk.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.started == "before" && !tc.deleted && before.State == core.WorkerCleanupPending && post("completed", "999") != http.StatusConflict {
+				t.Error("a different job's completion was accepted")
+			}
+			for range 2 {
+				if code := post("completed", "12345"); code != http.StatusOK {
+					t.Fatalf("completed event status=%d", code)
+				}
+			}
+			got, err := st.GetWorker(ctx, wk.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.JobResult != "succeeded" || got.JobID != "12345" || got.WorkflowRunID != 4200 || got.FailureReason != tc.reason {
+				t.Errorf("result=%q job=%q run=%d reason=%q", got.JobResult, got.JobID, got.WorkflowRunID, got.FailureReason)
+			}
+			if before.State != core.WorkerFailed && (got.State != before.State || got.CleanupOutcome != before.CleanupOutcome) {
+				t.Errorf("completion changed cleanup: %s/%s to %s/%s", before.State, before.CleanupOutcome, got.State, got.CleanupOutcome)
+			}
+		})
+	}
+}
+
+// A create that fails after its job already finished must not turn the
+// finished job into a failure, with or without a handle left to clean up.
+func TestFailedCreateKeepsFinishedJob(t *testing.T) {
+	leftover := &provider.WorkerHandle{ProviderID: "leftover", HostID: "host-out-of-order"}
+	for _, tc := range []struct {
+		before, after core.WorkerState
+		handle        *provider.WorkerHandle
+	}{
+		{core.WorkerCompleted, core.WorkerCompleted, nil},
+		{core.WorkerCompleted, core.WorkerCleanupPending, leftover},
+		{core.WorkerCleanupPending, core.WorkerCleanupPending, nil},
+		{core.WorkerCleanupPending, core.WorkerCleanupPending, leftover},
+	} {
+		handle := tc.handle
+		t.Run(fmt.Sprintf("%s/handle=%t", tc.before, handle != nil), func(t *testing.T) {
+			ctx := t.Context()
+			st, err := store.OpenSQLite(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			hub, err := agenthub.New(st, "enrollment-secret-long-enough", "agent-secret-long-enough-for-hmac-and-encryption")
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := &Service{Store: st, Hub: hub}
+			hub.SetResultHandler(svc.HandleAgentResult)
+			wk := registeringScaleWorker()
+			if err := st.UpsertHost(ctx, core.Host{ID: wk.HostID, State: core.HostOnline}); err != nil {
+				t.Fatal(err)
+			}
+			wk.State, wk.ProviderHandle = core.WorkerProvisioning, ""
+			if err := hub.EnqueueWorkerCreate(ctx, wk, provider.WorkerSpec{WorkerID: wk.ID}); err != nil {
+				t.Fatal(err)
+			}
+			create := hub.Next(wk.HostID)
+			wk.State, wk.JobResult = tc.before, "succeeded"
+			if err := st.UpsertWorker(ctx, wk); err != nil {
+				t.Fatal(err)
+			}
+			if err := hub.HandleResult(ctx, wk.HostID, agent.CommandResult{CommandID: create[0].ID, WorkerID: wk.ID, SafeError: "create failed", Handle: handle}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.GetWorker(ctx, wk.ID)
+			if err != nil || got.State != tc.after || got.JobResult != "succeeded" || got.FailureReason != "" || !got.FailedAt.IsZero() {
+				t.Errorf("finished job changed: state=%s result=%q reason=%q err=%v", got.State, got.JobResult, got.FailureReason, err)
+			}
+			if deletes := hub.Next(wk.HostID); (len(deletes) == 1) != (handle != nil) {
+				t.Errorf("queued deletes = %+v", deletes)
+			}
+		})
+	}
+}

@@ -414,6 +414,7 @@ func isRunnerHubConflict(err error) bool {
 
 type scaleSetRunnerClient interface {
 	GenerateJitRunnerConfig(context.Context, *scaleset.RunnerScaleSetJitRunnerSetting, int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
+	GetRunner(context.Context, int) (*scaleset.RunnerReference, error)
 	RemoveRunner(context.Context, int64) error
 }
 
@@ -595,6 +596,10 @@ type scaler struct {
 	lastAssignedJobs        int
 	hasAssignedStats        bool
 	reportedAdmissionDemand bool
+
+	// When each idle runner's removal was last attempted, as a running number.
+	removalTried map[int64]int
+	removalTries int
 }
 
 func (s *scaler) count() int {
@@ -608,7 +613,7 @@ func (s *scaler) syncActiveWorkers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := s.recoverRegistrations(ctx, workers); err != nil {
+	if err := s.recoverRegistrations(ctx, workers, newRemovalBudget()); err != nil {
 		return err
 	}
 	s.syncWorkers(workers)
@@ -700,37 +705,62 @@ func (s *scaler) acquireAvailableJobs(ctx context.Context, available []*scaleset
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("acquire scale-set jobs: %w", err)
 	}
+	missing, err := s.acquireJobs(ctx, ids)
+	if err != nil || len(missing) == 0 {
+		return err
+	}
+	// GitHub does not document what it means when the reply leaves out a job, or
+	// whether that job is offered again. GitHub's own listeners (actions/scaleset
+	// and actions-runner-controller) request once, ignore what the reply left out
+	// and acknowledge. Repeating a request is a no-op for jobs already held, so
+	// ask once more, then acknowledge as they do. Failing here would redeliver
+	// the same message forever and stop the whole pool.
+	if missing, err = s.acquireJobs(ctx, missing); err != nil {
+		return err
+	}
+	if len(missing) > 0 && s.logger != nil {
+		s.logger.Warn("GitHub did not confirm some offered jobs; they may be cancelled or already acquired",
+			"pool", s.hub.poolID, "offered", len(ids), "notAcquired", missing)
+	}
+	return nil
+}
+
+// acquireJobs returns the requested IDs that GitHub reported as not acquired.
+func (s *scaler) acquireJobs(ctx context.Context, ids []int64) ([]int64, error) {
 	acquired, err := s.jobs.AcquireJobs(ctx, ids)
 	if err != nil {
-		return fmt.Errorf("acquire scale-set jobs: %w", err)
+		return nil, fmt.Errorf("acquire scale-set jobs: %w", err)
 	}
 	// An adapter may return without an error after cancellation. Never
 	// acknowledge this delivery when GitHub acquisition is no longer certain.
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("acquire scale-set jobs: %w", err)
+		return nil, fmt.Errorf("acquire scale-set jobs: %w", err)
 	}
-	// Some client implementations return nil on successful acquisition. When
-	// GitHub returns an explicit (even empty) ID slice, never acknowledge a partial acquisition:
-	// the listener must retry the delivery rather than lose unacquired work.
-	if acquired != nil {
-		remaining := make(map[int64]bool, len(ids))
-		for _, id := range ids {
-			remaining[id] = true
+	// Some client implementations return nil on successful acquisition.
+	if acquired == nil {
+		return nil, nil
+	}
+	pending := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	for _, id := range acquired {
+		unclaimed, requested := pending[id]
+		if !requested {
+			return nil, fmt.Errorf("acquire scale-set jobs: GitHub returned unexpected job ID %d", id)
 		}
-		for _, id := range acquired {
-			if !seen[id] {
-				return fmt.Errorf("acquire scale-set jobs: GitHub returned unexpected job ID %d", id)
-			}
-			if !remaining[id] {
-				return fmt.Errorf("acquire scale-set jobs: GitHub returned duplicate job ID %d", id)
-			}
-			delete(remaining, id)
+		if !unclaimed {
+			return nil, fmt.Errorf("acquire scale-set jobs: GitHub returned duplicate job ID %d", id)
 		}
-		if len(remaining) > 0 {
-			return fmt.Errorf("acquire scale-set jobs: GitHub acquired %d of %d requested jobs", len(ids)-len(remaining), len(ids))
+		pending[id] = false
+	}
+	var missing []int64
+	for _, id := range ids {
+		if pending[id] {
+			missing = append(missing, id)
 		}
 	}
-	return nil
+	return missing, nil
 }
 
 // Match the controller safety cap for standalone and older configurations.
@@ -768,7 +798,8 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 	if err != nil {
 		return s.count(), fmt.Errorf("refresh RunnerHub active workers: %w", err)
 	}
-	if err := s.recoverRegistrations(ctx, workers); err != nil {
+	budget := newRemovalBudget()
+	if err := s.recoverRegistrations(ctx, workers, budget); err != nil {
 		return s.count(), err
 	}
 	s.syncWorkers(workers)
@@ -788,10 +819,8 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 		return s.count(), nil
 	}
 	if s.count() > target {
-		if s.min > 0 || health.MaxIdleAgeSeconds > 0 {
-			return s.retireIdleWorkers(ctx, workers, s.count()-target, 0, true)
-		}
-		return s.removeExcessIdleWorkers(ctx, workers, target)
+		s.retireIdleWorkers(ctx, workers, s.count()-target, 0, budget)
+		return s.count(), nil
 	}
 	if healthErr != nil {
 		if s.count() < target {
@@ -800,10 +829,7 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 		return s.count(), nil
 	}
 	if health.MaxIdleAgeSeconds > 0 && s.count() > assignedTarget {
-		_, err := s.retireIdleWorkers(ctx, workers, s.count()-assignedTarget, health.MaxIdleAgeSeconds, true)
-		if err != nil {
-			return s.count(), err
-		}
+		s.retireIdleWorkers(ctx, workers, s.count()-assignedTarget, health.MaxIdleAgeSeconds, budget)
 		// Retirement can change the advertised capacity before replacement.
 		if s.count() < target {
 			health, err = s.hub.poolHealth(ctx)
@@ -874,10 +900,6 @@ func (s *scaler) provisionRunners(ctx, preflight context.Context, health poolHea
 	return s.count(), nil
 }
 
-func (s *scaler) removeExcessIdleWorkers(ctx context.Context, workers []workerResponse, target int) (int, error) {
-	return s.retireIdleWorkers(ctx, workers, s.count()-target, 0, false)
-}
-
 func idleSince(worker workerResponse) time.Time {
 	if !worker.RegisteredAt.IsZero() {
 		return worker.RegisteredAt
@@ -890,83 +912,6 @@ func idleWorker(worker workerResponse) bool {
 		worker.QueuedAt.IsZero() && worker.StartedAt.IsZero() && worker.AcquiredAt.IsZero() && worker.CompletedAt.IsZero() &&
 		worker.JobResult == "" && worker.WorkflowRunID == 0 && worker.GitHubJobID == "" && worker.GitHubStartedAt.IsZero() &&
 		strings.TrimSpace(worker.JobID) == "" && strings.TrimSpace(worker.JobName) == ""
-}
-
-func (s *scaler) retireIdleWorkers(ctx context.Context, workers []workerResponse, remaining, maxAgeSeconds int, githubFirst bool) (int, error) {
-	now := time.Now()
-	detail := "scale-set desired capacity decreased"
-	if maxAgeSeconds > 0 {
-		detail = "scale-set runner exceeded maximum idle age"
-	}
-	candidates := make([]workerResponse, 0)
-	for _, worker := range workers {
-		since := worker.RegisteredAt
-		if idleWorker(worker) && (maxAgeSeconds == 0 || (!since.IsZero() && int64(now.Sub(since)/time.Second) >= int64(maxAgeSeconds))) {
-			candidates = append(candidates, worker)
-		}
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		return idleSince(candidates[i]).Before(idleSince(candidates[j]))
-	})
-
-	for _, worker := range candidates {
-		if remaining <= 0 || ctx.Err() != nil {
-			break
-		}
-		eventCtx := ctx
-		cancelEvent := func() {}
-		// An opt-out can restart the listener with min=0 while warm workers
-		// from the previous session are still online.
-		removeFirst := githubFirst || worker.Warm
-		if removeFirst {
-			// GitHub arbitrates deletion against job assignment. Keep the
-			// control-plane worker intact if GitHub refuses or cannot confirm.
-			err := s.removeRegistration(ctx, worker.GitHubRunnerID)
-			if err != nil {
-				s.logger.Info("skipping idle retirement because GitHub runner deletion was not confirmed", "pool", s.hub.poolID, "runner", worker.RunnerName, "failure", listenerFailureSummary(err))
-				continue
-			}
-			// Once GitHub has removed the registration, finish the control-plane
-			// cleanup even if the listener is closing its session.
-			eventCtx, cancelEvent = context.WithTimeout(context.WithoutCancel(ctx), registrationCleanupTimeout)
-		}
-		err := s.hub.event(eventCtx, scaleEvent{
-			RunnerName:     worker.RunnerName,
-			GitHubRunnerID: worker.GitHubRunnerID,
-			State:          "idle-removed",
-			Detail:         detail,
-		})
-		cancelEvent()
-		if err != nil {
-			if isRunnerHubConflict(err) {
-				// The control plane rechecks readiness atomically with job-start
-				// callbacks. A worker that became busy is left running.
-				s.logger.Info("skipping scale-down because runner is no longer idle", "pool", s.hub.poolID, "runner", worker.RunnerName)
-				continue
-			}
-			return s.count(), fmt.Errorf("mark idle RunnerHub worker for cleanup: %w", err)
-		}
-
-		s.mu.Lock()
-		delete(s.names, worker.RunnerName)
-		s.mu.Unlock()
-		remaining--
-		if removeFirst {
-			continue
-		}
-		if err := s.journal.save(registration{RemovalOnly: true, Name: worker.RunnerName, ID: worker.GitHubRunnerID}); err != nil {
-			return s.count(), fmt.Errorf("journal idle runner removal: %w", err)
-		}
-		if err := s.finishRemoval(context.WithoutCancel(ctx), worker.GitHubRunnerID); err != nil {
-			// RunnerHub has already claimed and stopped this worker. Its ephemeral
-			// process will disconnect; a GitHub cleanup error must not restart the
-			// listener or prevent remaining idle workers from being reclaimed.
-			s.logger.Warn("remove scale-set runner after idle cleanup was queued", "pool", s.hub.poolID, "runner", worker.RunnerName, "githubRunnerID", worker.GitHubRunnerID, "error", err)
-		} else {
-			s.logger.Info("removed excess idle scale-set runner", "pool", s.hub.poolID, "runner", worker.RunnerName, "worker", worker.ID)
-		}
-	}
-	return s.count(), nil
 }
 
 func (s *scaler) HandleJobStarted(ctx context.Context, info *scaleset.JobStarted) error {
@@ -1051,6 +996,10 @@ type managedConfig struct {
 
 	RunnerGroupID       int      `json:"runnerGroupId,omitempty"`
 	AllowedRepositories []string `json:"allowedRepositories,omitempty"`
+
+	// SessionRefresh is part of the fingerprint, so a new value makes the
+	// manager close this pool's message session and open a new one.
+	SessionRefresh string `json:"sessionRefresh,omitempty"`
 }
 
 type managedListener struct {

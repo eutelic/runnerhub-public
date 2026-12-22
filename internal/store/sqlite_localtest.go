@@ -23,6 +23,7 @@ type SQLite struct {
 	operations         map[string]Operation
 	providerDeleteSeen map[string]bool
 	fleetAlerts        map[string]FleetAlert
+	listening          core.Listening
 }
 
 func OpenSQLite(string) (*SQLite, error) {
@@ -47,6 +48,7 @@ func (s *SQLite) upsertHost(_ context.Context, v core.Host, setDomain bool) erro
 		}
 		// Heartbeats must not overwrite an operator's scheduling preference.
 		v.SchedulingDisabled = old.SchedulingDisabled
+		v.CPUOvercommitPercent = old.CPUOvercommitPercent
 		// Quarantined lost-worker entries change only through the release and
 		// resolve paths, never through a stale heartbeat or enrollment snapshot.
 		v.PendingLostCleanup = old.PendingLostCleanup
@@ -314,7 +316,7 @@ func (s *SQLite) expireUndeliveredCreates(now time.Time) {
 		}
 		w := s.workers[rec.Command.WorkerID]
 		if w.HostID == rec.HostID && w.State == core.WorkerProvisioning && w.ProviderHandle == "" {
-			w.State, w.FailureReason = core.WorkerFailed, undeliveredCreateReason
+			w.State, w.FailureReason = core.WorkerFailed, UndeliveredCreateReason
 			w.FailedAt, w.UpdatedAt = now.UTC(), now.UTC()
 			s.workers[w.ID] = w
 		}

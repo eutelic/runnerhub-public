@@ -337,7 +337,7 @@ func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 		if host.LastSeenAt.IsZero() || now.Sub(host.LastSeenAt) >= time.Minute {
 			reason = "stale host heartbeat"
 		} else {
-			reason = scheduler.HostRejectionReasonWithCapacity(host, pool, accounting.Reserved, accounting.Capacity)
+			reason = accounting.RejectionReason(host, pool)
 		}
 		fit = append(fit, mcpHostPoolFit{PoolID: pool.ID, PoolName: safeMCPText(pool.Name, 100), Labels: append([]string(nil), pool.Labels...), Isolation: pool.Isolation, Eligible: reason == "", Reason: reason})
 	}
@@ -395,14 +395,16 @@ func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 }
 
 type mcpPoolHostValidation struct {
-	HostID     string         `json:"hostId"`
-	HostName   string         `json:"hostName"`
-	State      core.HostState `json:"state"`
-	LastSeenAt time.Time      `json:"lastSeenAt,omitzero"`
-	Capacity   core.Resources `json:"capacity"`
-	Reserved   core.Resources `json:"reserved"`
-	Eligible   bool           `json:"eligible"`
-	Reason     string         `json:"reason,omitempty"`
+	HostID             string                       `json:"hostId"`
+	HostName           string                       `json:"hostName"`
+	State              core.HostState               `json:"state"`
+	LastSeenAt         time.Time                    `json:"lastSeenAt,omitzero"`
+	Capacity           core.Resources               `json:"capacity"`
+	Reserved           core.Resources               `json:"reserved"`
+	EffectiveCPUMillis int64                        `json:"effectiveCpuMillis"`
+	CPUOvercommitState scheduler.CPUOvercommitState `json:"cpuOvercommitState"`
+	Eligible           bool                         `json:"eligible"`
+	Reason             string                       `json:"reason,omitempty"`
 }
 
 type mcpPoolValidationResponse struct {
@@ -471,6 +473,7 @@ func (s *Service) mcpValidatePool(w http.ResponseWriter, r *http.Request) {
 		item := mcpPoolHostValidation{
 			HostID: host.ID, HostName: safeMCPText(host.Name, 100), State: host.State, LastSeenAt: host.LastSeenAt,
 			Capacity: hostAccounting.Capacity, Reserved: hostAccounting.Reserved,
+			EffectiveCPUMillis: hostAccounting.EffectiveCPUMillis, CPUOvercommitState: hostAccounting.CPUOvercommitState,
 		}
 		reason := ""
 		if configErr != nil {
@@ -478,7 +481,7 @@ func (s *Service) mcpValidatePool(w http.ResponseWriter, r *http.Request) {
 		} else if host.LastSeenAt.IsZero() || now.Sub(host.LastSeenAt) >= time.Minute {
 			reason = "stale host heartbeat"
 		} else {
-			reason = scheduler.HostRejectionReasonWithCapacity(host, pool, hostAccounting.Reserved, hostAccounting.Capacity)
+			reason = hostAccounting.RejectionReason(host, pool)
 		}
 		for _, capability := range requested {
 			if capabilityReason := poolHostCapabilityReason(pool, host, capability); capabilityReason != "" {

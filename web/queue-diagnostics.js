@@ -373,7 +373,21 @@
     return Number.isFinite(timestamp) && timestamp <= now ? raw : '';
   }
 
-  const api = {summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
+  // Turns GET /api/v1/stuck-jobs into display text. Events are newest first.
+  function describeStuckJobs(data) {
+    if (!data || !Array.isArray(data.events)) return {summary: 'Watchdog history is unavailable.', rows: []};
+    const modes = {
+      off: 'The watchdog is off.',
+      'dry-run': 'The watchdog is in dry-run mode: it reports stuck jobs and never acts.',
+      retry: 'The watchdog is in retry mode: it may refresh listener sessions, and re-run runs in allowed repositories.'
+    };
+    const summary = (modes[data.mode] || 'Unknown watchdog mode: ' + data.mode + '.') + (data.events.length ? '' : ' Nothing is recorded.');
+    const rows = data.events.slice(0, 20).map(event =>
+      [event.createdAt, event.action + ' (' + event.result + ')', event.resourceId, event.safeDetail].filter(Boolean).join(' · '));
+    return {summary, rows};
+  }
+
+  const api = {describeStuckJobs, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
   scope.RunnerHubQueueDiagnostics = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -31,6 +31,10 @@ const MachineFingerprintHeader = "X-RunnerHub-Machine-Fingerprint"
 // and prioritized command leasing. Older controllers omit it.
 const CommandConcurrencyHeader = "X-RunnerHub-Command-Concurrency"
 
+// HostCPUHeader is set on heartbeat responses by controllers that accept
+// Heartbeat.HostCPUBusyPercent. Older controllers reject unknown fields.
+const HostCPUHeader = "X-RunnerHub-Host-CPU"
+
 type Heartbeat struct {
 	HostID        string                          `json:"hostId"`
 	At            time.Time                       `json:"at"`
@@ -43,6 +47,9 @@ type Heartbeat struct {
 	// means no trustworthy source (or the controller has not advertised
 	// MachineFingerprintHeader yet).
 	MachineFingerprints []core.MachineFingerprint `json:"machineFingerprints,omitempty"`
+	// HostCPUBusyPercent is whole-machine CPU use over about the last minute.
+	// It is absent until enough samples exist and on unsupported platforms.
+	HostCPUBusyPercent *int `json:"hostCpuBusyPercent,omitempty"`
 }
 type CommandType string
 

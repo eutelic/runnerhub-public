@@ -80,6 +80,7 @@ func TestScalerPrincipalFailsEveryAdminGate(t *testing.T) {
 		{"configureAutoPublishing", http.MethodPost, "/api/v1/deployer/apps/demo/automatic", `{}`, svc.configureAutoPublishing},
 		{"archiveHost", http.MethodPost, "/api/v1/hosts/h1/archive", `{}`, svc.archiveHost},
 		{"updateFleetAlert", http.MethodPost, "/api/v1/fleet-alerts/a1/ack", `{}`, svc.updateFleetAlert},
+		{"testFleetAlertDelivery", http.MethodPost, "/api/v1/fleet-alert-delivery/test", `{}`, svc.testFleetAlertDelivery},
 		{"revokeHostCredentials", http.MethodPost, "/api/v1/hosts/h1/revoke-credentials", `{}`, svc.revokeHostCredentials},
 		{"hostAgentUpdateOperation", http.MethodGet, "/api/v1/hosts/h1/update-agent", ``, svc.hostAgentUpdateOperation},
 		{"startHostBootstrapOperation", http.MethodPost, "/api/v1/hosts/bootstrap-operations", `{}`, svc.startHostBootstrapOperation},

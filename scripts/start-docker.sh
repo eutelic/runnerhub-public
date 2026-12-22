@@ -150,7 +150,10 @@ echo "Starting outbound GitHub scale-set listener..."
 
 listener_ready=false
 for _ in $(seq 1 60); do
-  if "${compose[@]}" --profile autoscale logs --no-color scaleset 2>/dev/null | grep -q 'scale-set listener ready'; then
+  # Capture the logs first: grep -q stops reading at the first match, and pipefail
+  # then reports the still-writing logs command as failed. A failure means try again.
+  if logs="$("${compose[@]}" --profile autoscale logs --no-color scaleset 2>/dev/null)" &&
+    grep -q 'scale-set listener ready' <<<"$logs"; then
     listener_ready=true
     break
   fi

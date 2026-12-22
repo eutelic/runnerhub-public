@@ -43,31 +43,31 @@ PY
 }
 
 expect_pass baseline
-mutate 'port_number: 30688' 'port_number: 30605'
+mutate 'port_number: 30694' 'port_number: 30605'
 expect_fail mismatched_fixture_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30605'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30605'
 expect_fail mismatched_callback_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://user:password@127.0.0.1:30688'
+mutate 'http://127.0.0.1:30694' 'http://user:password@127.0.0.1:30694'
 expect_fail callback_credentials
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688/extra'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694/extra'
 expect_fail callback_path
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:not-a-port'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:not-a-port'
 expect_fail malformed_callback_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688?token=secret'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694?token=secret'
 expect_fail callback_query
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688#fragment'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694#fragment'
 expect_fail callback_fragment
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688?'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694?'
 expect_fail empty_callback_query
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688#'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694#'
 expect_fail empty_callback_fragment
 reset_fixture
 python3 - "$questions" <<'PY'
@@ -75,26 +75,26 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 text = p.read_text()
-needle = '                  default: 30688'
+needle = '                  default: 30694'
 if text.count(needle) != 1:
     sys.exit("unexpected catalog schema structure")
 p.write_text(text.replace(needle, '                  default: 65536'))
 PY
 expect_fail out_of_range_schema_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1'
 expect_fail missing_callback_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'ftp://127.0.0.1:30688'
+mutate 'http://127.0.0.1:30694' 'ftp://127.0.0.1:30694'
 expect_fail unsupported_callback_scheme
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://example.com:30688'
+mutate 'http://127.0.0.1:30694' 'http://example.com:30694'
 expect_fail callback_host_mismatch
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:030688'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:030694'
 expect_fail noncanonical_callback_port
 reset_fixture
-mutate 'http://127.0.0.1:30688' 'http://127.0.0.1:30688/?'
+mutate 'http://127.0.0.1:30694' 'http://127.0.0.1:30694/?'
 expect_fail callback_empty_query_with_slash
 reset_fixture
 python3 - "$fixture" <<'PY'
@@ -102,7 +102,7 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 text = p.read_text()
-needle = '    port_number: 30688'
+needle = '    port_number: 30694'
 if text.count(needle) != 1:
     sys.exit("unexpected fixture port structure")
 p.write_text(text.replace(needle, needle + '\n' + needle))
@@ -114,7 +114,7 @@ from pathlib import Path
 import sys
 p = Path(sys.argv[1])
 text = p.read_text()
-needle = '                  default: 30688'
+needle = '                  default: 30694'
 if text.count(needle) != 1:
     sys.exit("unexpected catalog schema structure")
 p.write_text(text.replace(needle, needle + '\n' + needle))

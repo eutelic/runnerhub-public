@@ -535,6 +535,9 @@ exit 1`
 		"--mount", "type=bind,src=" + externalsDir + ",dst=/home/runner/externals,readonly",
 	}
 	dindArgs = append(dindArgs, aggregateSidecarArgs(createdGroup)...)
+	if createdGroup.Parent == "" {
+		dindArgs = append(dindArgs, cpuSharesArgs(s.CPUWeight)...)
+	}
 	// Keep individual container ceilings as a defensive bound. On verified
 	// aggregate-capable hosts the shared parent cgroup is the authoritative
 	// logical-worker CPU/RAM budget; on legacy hosts the scheduler conservatively
@@ -651,6 +654,8 @@ func (p *Provider) runnerArgs(s provider.WorkerSpec, name, jitPath string) []str
 	}
 	if parent := p.workerCgroupParent(safeID(s.WorkerID)); parent != "" {
 		args = append(args, "--cgroup-parent", parent)
+	} else {
+		args = append(args, cpuSharesArgs(s.CPUWeight)...)
 	}
 	if s.Resources.CPUMillis > 0 {
 		args = append(args, "--cpus", strconv.FormatFloat(float64(s.Resources.CPUMillis)/1000, 'f', 3, 64))

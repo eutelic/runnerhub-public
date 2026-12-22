@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func TestServerFleetAlertsRequireSustainedEvidenceAndPersistResolution(t *testing.T) {
@@ -26,6 +27,7 @@ func TestServerFleetAlertsRequireSustainedEvidenceAndPersistResolution(t *testin
 		t.Fatal(err)
 	}
 	svc := &Service{Store: st}
+	storetest.Listened(t, st, now, time.Hour)
 	if err := svc.reconcileFleetAlertsAt(ctx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -36,6 +38,7 @@ func TestServerFleetAlertsRequireSustainedEvidenceAndPersistResolution(t *testin
 	if alert.State != "observing" || !alert.FirstSeenAt.Equal(now) {
 		t.Fatalf("first sustained observation=%+v", alert)
 	}
+	storetest.Listened(t, st, now.Add(6*time.Minute), time.Hour)
 	if err := svc.reconcileFleetAlertsAt(ctx, now.Add(6*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -267,9 +270,11 @@ func TestFleetAlertConcurrentActionsSurviveSampling(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := &Service{Store: st, Auth: auth.New(auth.Config{APIKeys: map[string]auth.Principal{"admin-key": {Name: "admin", Role: auth.RoleAdmin}}})}
+	storetest.Listened(t, st, now.Add(-6*time.Minute), time.Hour)
 	if err := svc.reconcileFleetAlertsAt(ctx, now.Add(-6*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	storetest.Listened(t, st, now, time.Hour)
 	handler := svc.Handler()
 	// Each round races two independent operator actions with the sampler.
 	// All must preserve both actions and the monitor's active incident state.

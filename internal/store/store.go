@@ -87,6 +87,8 @@ type MaintenanceState struct {
 	Reason      string    `json:"reason,omitempty"`
 	RequestedBy string    `json:"requestedBy,omitempty"`
 	RequestedAt time.Time `json:"requestedAt,omitempty"`
+	// ResumedAt is when the last pause ended.
+	ResumedAt time.Time `json:"resumedAt,omitzero"`
 }
 
 // MaintenanceStore persists the global admission gate across restarts.
@@ -135,7 +137,10 @@ func providerDeleteDuration(detail string) int64 {
 }
 
 const undeliveredCreateTTL = 10 * time.Minute
-const undeliveredCreateReason = "create command expired before delivery"
+
+// UndeliveredCreateReason marks a worker whose create command no host received.
+const UndeliveredCreateReason = "create command expired before delivery"
+
 const deletedCreateGrace = 5 * time.Minute
 
 type Store interface {

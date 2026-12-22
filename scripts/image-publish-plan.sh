@@ -65,7 +65,7 @@ else
           bootstrap=true
           scaleset=true
           ;;
-        deploy/docker/control-entrypoint.sh|deploy/docker/runnerhub-setup-link)
+        deploy/docker/control-entrypoint.sh|deploy/docker/runnerhub-setup-link|deploy/docker/runnerhub-restore)
           control=true
           ;;
         deploy/docker/agent-entrypoint.sh)

@@ -1,7 +1,10 @@
 runnerhub:
   enable_scaleset: true
   diagnostics_enabled: false
+  admission_fairness: false
+  database_snapshots: true
   stuck_job_watchdog: dry-run
+  metrics_key: ""
 
 github:
   enabled: true
@@ -11,12 +14,15 @@ github:
   app_slug: disabled-for-catalog-ci
   client_secret: disabled-for-catalog-ci
   private_key: disabled-for-catalog-ci
-  public_url: http://127.0.0.1:30688
+  public_url: http://127.0.0.1:30694
+
+alerts:
+  enabled: false
 
 network:
   web_port:
     bind_mode: published
-    port_number: 30688
+    port_number: 30694
     host_ips:
       - 127.0.0.1
 

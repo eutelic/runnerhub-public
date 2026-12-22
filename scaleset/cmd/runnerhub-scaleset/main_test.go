@@ -324,6 +324,10 @@ func (f *fakeScaleSetRunnerClient) GenerateJitRunnerConfig(_ context.Context, _ 
 	return f.jit, nil
 }
 
+func (f *fakeScaleSetRunnerClient) GetRunner(context.Context, int) (*scaleset.RunnerReference, error) {
+	return nil, scaleset.RunnerNotFoundError
+}
+
 func (f *fakeScaleSetRunnerClient) RemoveRunner(_ context.Context, id int64) error {
 	f.removeCalls = append(f.removeCalls, id)
 	return f.removeErr
@@ -422,41 +426,6 @@ func TestScaleEmptyPollRemovesOnlyExcessIdleRunner(t *testing.T) {
 	}
 	if len(gh.removeCalls) != 1 || gh.removeCalls[0] != 102 {
 		t.Fatalf("GitHub runner removals=%v, want [102]", gh.removeCalls)
-	}
-}
-
-func TestScaleDownConflictLeavesRunnerRegistered(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/v1/workers":
-			_ = json.NewEncoder(w).Encode([]workerResponse{{ID: "worker", PoolID: "pool-a", RunnerName: "runner", GitHubRunnerID: 202, State: "ready"}})
-		case "/api/v1/scale-events":
-			http.Error(w, "runner became busy", http.StatusConflict)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	gh := &fakeScaleSetRunnerClient{}
-	s := &scaler{
-		names:  map[string]string{},
-		min:    0,
-		max:    2,
-		github: gh,
-		hub:    runnerHubClient{base: srv.URL, poolID: "pool-a", http: srv.Client()},
-		logger: slog.Default(),
-	}
-	workers, err := s.hub.poolWorkers(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.syncWorkers(workers)
-	got, err := s.removeExcessIdleWorkers(context.Background(), workers, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != 1 || len(gh.removeCalls) != 0 {
-		t.Fatalf("remaining=%d GitHub removals=%v, want runner retained", got, gh.removeCalls)
 	}
 }
 

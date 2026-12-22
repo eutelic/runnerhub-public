@@ -118,6 +118,34 @@ with the authenticated capabilities check below before dispatching a workflow.
    authenticated `GET /api/v1/deployments/runnerhub/status` for final result,
    and check RunnerHub admission resumes.
 
+## How a redeploy is verified
+
+After TrueNAS reports the app running, the deployer:
+
+1. waits for the configured health URL to return 200;
+2. waits for `/readyz` on the maintenance URL to answer
+   `200 {"status":"ready"}`;
+3. reads the authenticated maintenance state once more. If the control plane
+   only now reports readiness support, step 2 must still succeed.
+
+These waits share the target's `timeout_seconds`. CI admissions resume only
+after all of them pass. No configuration change is needed, and the health URL
+still ends in `/healthz`.
+
+- A control plane older than `/readyz` passes on the health check alone, as
+  before. The deployer accepts it as older only when `/readyz` returns
+  RunnerHub's own plain 404 and no answer since the update has shown readiness
+  support. A proxy that replaces RunnerHub's 404 page or its `X-Frame-Options`
+  header therefore stops a rollback to such a version in `recovery_required`.
+- An older deployer keeps checking only `/healthz`. Update the standalone
+  deployer to get the readiness check.
+- Anything else ends in `recovery_required` with admissions paused. If the
+  detail says `/readyz reports unready`, the control container's log has a
+  `readiness: control plane is not ready` line with the reason. If it says the
+  answer is `not from RunnerHub`, a reverse proxy on the maintenance URL is
+  blocking or redirecting the path. Let `/readyz` through without sign-in. It
+  exposes only a one-word status.
+
 ## Resuming CI after `recovery_required`
 
 A self-redeploy that ends in `recovery_required` leaves CI admissions paused

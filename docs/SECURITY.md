@@ -51,6 +51,8 @@ If you will not retry, check the remote machine after the start script exits. Lo
 
 Durable create commands must briefly retain JIT material while an agent is offline. RunnerHub encrypts those command payloads with AEAD using a key derived from the control-plane agent secret, decrypts them only for delivery to the authenticated host, scrubs the stored payload after acknowledgment, and prunes old acknowledged rows.
 
+Outbound alert notifications are off unless an administrator sets `RUNNERHUB_ALERT_WEBHOOK_URL` in the environment; no API can change the destination. The URL, token and signing secret are never logged, audited or returned. Redirects and proxies are not used, link-local destinations are refused after DNS resolution, and cleartext HTTP needs a loopback or private address or an explicit opt-in. See [Alert notifications](SELF_HOSTING.md#alert-notifications).
+
 API keys are hashed in memory before comparison. When `RUNNERHUB_TRUST_OIDC_HEADERS=true` is enabled, trusted identity headers (`X-RunnerHub-User`, `X-RunnerHub-Role`) are accepted only over a permission-restricted (`0600`) Unix domain socket (`RUNNERHUB_OIDC_PROXY_UNIX_SOCKET`) or an mTLS-authenticated reverse proxy (`RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE`), never from arbitrary loopback peers. The reverse proxy must strip any incoming `X-RunnerHub-User` and `X-RunnerHub-Role` headers from external clients before forwarding authenticated requests. A control plane bound beyond loopback requires native TLS unless the operator deliberately enables the insecure-HTTP override for a separately protected network.
 
 ## Docker privilege boundary

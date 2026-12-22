@@ -69,6 +69,7 @@ func (s *Service) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(agent.ResourceAuditHeader, "1")
 	w.Header().Set(agent.MachineFingerprintHeader, "1")
+	w.Header().Set(agent.HostCPUHeader, "1")
 	w.Header().Set(agent.CommandConcurrencyHeader, "1")
 	w.WriteHeader(http.StatusNoContent)
 }

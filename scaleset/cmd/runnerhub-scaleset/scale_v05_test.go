@@ -171,43 +171,43 @@ func TestScaleV05MixedInvalidAndDuplicateNotifications(t *testing.T) {
 	}
 }
 
-func TestScaleV05RejectsExplicitPartialAcquisition(t *testing.T) {
-	acquirer := &recordingJobAcquirer{acquired: []int64{101}}
-	s := &scaler{jobs: acquirer}
-	message := &scaleset.RunnerScaleSetMessage{
-		JobAvailableMessages: []*scaleset.JobAvailable{
-			{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 101}},
-			{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 102}},
-		},
-	}
-	if err := s.Scale(context.Background(), message); err == nil {
-		t.Fatal("partial acquisition must not acknowledge the delivery")
-	}
-	acquirer.acquired = []int64{101, 102}
-	if err := s.Scale(context.Background(), message); err != nil {
-		t.Fatalf("redelivery with full acquisition should succeed: %v", err)
-	}
-	if acquirer.calls != 2 {
-		t.Fatalf("expected two acquisition attempts, got %d", acquirer.calls)
+// A job cancelled between the offer and the acquisition is missing from GitHub's
+// response every time. Refusing the delivery would redeliver it forever.
+func TestScaleV05AcknowledgesPartialAcquisition(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		responses [][]int64
+		requests  [][]int64
+	}{
+		{"cancelled job", [][]int64{{101}, {}}, [][]int64{{101, 102}, {102}}},
+		{"already acquired redelivery", [][]int64{{}, {}}, [][]int64{{101, 102}, {101, 102}}},
+		{"temporary omission", [][]int64{{102}, {101}}, [][]int64{{101, 102}, {101}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acquirer := &scriptedJobAcquirer{responses: tc.responses}
+			s := &scaler{jobs: acquirer, logger: slog.New(slog.DiscardHandler)}
+			if err := s.Scale(context.Background(), &scaleset.RunnerScaleSetMessage{
+				JobAvailableMessages: []*scaleset.JobAvailable{
+					{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 101}},
+					{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 102}},
+				},
+			}); err != nil {
+				t.Fatalf("delivery was not acknowledged: %v", err)
+			}
+			if !reflect.DeepEqual(acquirer.requests, tc.requests) {
+				t.Fatalf("requests = %v, want %v", acquirer.requests, tc.requests)
+			}
+		})
 	}
 }
 
-func TestScaleV05RejectsExplicitEmptyAcquisition(t *testing.T) {
-	acquirer := &recordingJobAcquirer{acquired: []int64{}}
-	s := &scaler{jobs: acquirer}
-	message := &scaleset.RunnerScaleSetMessage{
-		JobAvailableMessages: []*scaleset.JobAvailable{
-			{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 101}},
-		},
-	}
-	if err := s.Scale(context.Background(), message); err == nil {
-		t.Fatal("explicit empty acquisition must not acknowledge valid demand")
-	}
-	// Nil remains the documented legacy success response.
-	acquirer.acquired = nil
-	if err := s.Scale(context.Background(), message); err != nil {
-		t.Fatalf("nil legacy acquisition result should remain accepted: %v", err)
-	}
+type scriptedJobAcquirer struct{ responses, requests [][]int64 }
+
+func (a *scriptedJobAcquirer) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
+	a.requests = append(a.requests, ids)
+	next := a.responses[0]
+	a.responses = a.responses[1:]
+	return next, nil
 }
 
 func TestScaleV05RejectsUnexpectedAcquisitionID(t *testing.T) {

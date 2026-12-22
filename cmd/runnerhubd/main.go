@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/agenthub"
+	"github.com/eutelic/runnerhub/internal/alertwebhook"
 	apihttp "github.com/eutelic/runnerhub/internal/api"
 	"github.com/eutelic/runnerhub/internal/auth"
 	cachepkg "github.com/eutelic/runnerhub/internal/cache"
@@ -20,6 +21,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
 	"github.com/eutelic/runnerhub/internal/mcpaccess"
 	"github.com/eutelic/runnerhub/internal/policy"
+	"github.com/eutelic/runnerhub/internal/readiness"
 	"github.com/eutelic/runnerhub/internal/reconcile"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
@@ -27,6 +29,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/telemetry"
 	webui "github.com/eutelic/runnerhub/web"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -41,15 +44,19 @@ import (
 
 var version = "dev"
 
+// reconcilerStallAfter exceeds the longest reconciler step, which can wait on
+// several 30-second GitHub timeouts, so a GitHub outage never looks stalled.
+const reconcilerStallAfter = 5 * time.Minute
+
 func main() {
 	runSubcommand(os.Args[1:])
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	dbPath := env("RUNNERHUB_DB", "runnerhub.db")
-	st, err := store.OpenSQLite(dbPath)
+	backups := newBackups(dbPath)
+	st, closeStore, err := openStore(ctx, dbPath, backups)
 	must(err)
-	defer st.Close()
-	must(migrateLegacyRunnerPools(ctx, st))
+	defer closeStore()
 	enroll := mustEnv("RUNNERHUB_ENROLLMENT_TOKEN")
 	agentSecret := mustEnv("RUNNERHUB_AGENT_SECRET")
 	hub, err := agenthub.New(st, enroll, agentSecret)
@@ -101,7 +108,10 @@ func main() {
 	if githubBrowser != nil {
 		sessionAuth = githubBrowser.Authenticate
 	}
-	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth)
+	deployerRoot := env("RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT", "/data/deployer-bootstrap")
+	apiKeys, err := loadAPIKeys(os.Getenv, clientSecret, deployerRoot)
+	must(err)
+	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth, apiKeys)
 	if githubBrowser != nil {
 		githubBrowser.SetAdminAuthorizer(adminKeyAuthorizer(authm))
 	}
@@ -110,7 +120,7 @@ func main() {
 		appSetup = newAppSetup(appDir, publicURL, filepath.Join(authStateDir(dbPath), githubauth.OwnerFileName), authm, stop)
 	}
 	deployerBootstrap := &deployer.BootstrapManager{
-		Root:             env("RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT", "/data/deployer-bootstrap"),
+		Root:             deployerRoot,
 		MaintenanceToken: strings.TrimSpace(os.Getenv("RUNNERHUB_ADMIN_KEY")),
 		LegacyTrueNAS: deployer.TrueNASConfig{
 			Endpoint:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_URL")),
@@ -145,13 +155,19 @@ func main() {
 	}
 	svc.AdmissionFairness = boolEnv("RUNNERHUB_ADMISSION_FAIRNESS", false)
 	hub.SetResultHandler(svc.HandleAgentResult)
+	// Deferred after st.Close, so it runs first.
+	defer startAlertWebhook(ctx, svc, st, publicURL)()
 	go svc.RunFleetAlertMonitor(ctx, time.Minute)
+	go backups.Run(ctx, st)
 	go svc.RunWorkerQueueBackfill(ctx)
 	go svc.RunInstallationRecovery(ctx)
 	if err := svc.RecoverAgentUpdates(ctx); err != nil {
 		log.Printf("agent update recovery could not inspect durable operations: %v", err)
 	}
+	ready := readiness.New(st.ProbeReadWrite)
+	svc.Readiness = ready
 	rec := &reconcile.Reconciler{
+		Progress:              ready.Loop("reconciler", reconcilerStallAfter),
 		Store:                 st,
 		GitHub:                gh,
 		Hub:                   hub,
@@ -180,7 +196,8 @@ func main() {
 			}
 		}()
 	}
-	startStuckJobWatchdog(ctx, st, gh)
+	// Deferred after the store's close, so it runs first.
+	defer startStuckJobWatchdog(ctx, st, gh, svc)()
 	addr := env("RUNNERHUB_HTTP_ADDR", "127.0.0.1:8080")
 	certFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_CERT_FILE"))
 	keyFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_KEY_FILE"))
@@ -195,21 +212,38 @@ func main() {
 		defer cancel()
 		_ = server.Shutdown(shutdown)
 	}()
-	scheme := "http"
-	if certFile != "" {
-		scheme = "https"
-	}
-	log.Printf("runnerhub %s listening on %s://%s", version, scheme, addr)
-	if certFile != "" {
-		err = server.ListenAndServeTLS(certFile, keyFile)
-	} else {
-		err = server.ListenAndServe()
-	}
+	err = serveAPI(server, certFile, keyFile, func() { go reconcile.TrackListening(ctx, st) })
 	if err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }
-func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthenticator) (*auth.Manager, *x509.CertPool, string) {
+
+// serveAPI calls listening once nothing but serving is left to do. Reading the
+// certificate can stall, for example on a network filesystem, and no heartbeat
+// arrives meanwhile, so it comes first.
+func serveAPI(server *http.Server, certFile, keyFile string, listening func()) error {
+	scheme := "http"
+	if certFile != "" {
+		scheme = "https"
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return fmt.Errorf("load RUNNERHUB_TLS_CERT_FILE and RUNNERHUB_TLS_KEY_FILE: %w", err)
+		}
+		server.TLSConfig.Certificates = []tls.Certificate{cert}
+	}
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		return err
+	}
+	log.Printf("runnerhub %s listening on %s://%s", version, scheme, server.Addr)
+	listening()
+	if certFile != "" {
+		return server.ServeTLS(listener, "", "")
+	}
+	return server.Serve(listener)
+}
+
+func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthenticator, apiKeys map[string]auth.Principal) (*auth.Manager, *x509.CertPool, string) {
 	trustOIDC := boolEnv("RUNNERHUB_TRUST_OIDC_HEADERS", false)
 	oidcUnixSocket := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_UNIX_SOCKET"))
 	oidcCAFile := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE"))
@@ -223,13 +257,46 @@ func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthen
 		must(caErr)
 	}
 	authm := auth.New(auth.Config{
-		APIKeys:              auth.ParseKeys(os.Getenv("RUNNERHUB_API_KEYS")),
+		APIKeys:              apiKeys,
 		TrustOIDCHeaders:     trustOIDC,
 		OIDCProxyClientCAs:   oidcClientCAs,
 		SessionAuthenticator: sessionAuth,
 		PairedAuthenticator:  newPairedAuthenticator(grants),
 	})
 	return authm, oidcClientCAs, oidcUnixSocket
+}
+
+// loadAPIKeys parses the API keys and adds the optional metrics key, which must
+// differ from every other secret. The alert webhook reads its own *_FILE
+// settings, so its secrets come from there; for the rest, only the container
+// entrypoint turns a *_FILE setting into its variable. clientSecret is the one
+// in use, which may come from the GitHub App saved by the dashboard instead of
+// the environment.
+func loadAPIKeys(getenv func(string) string, clientSecret, deployerRoot string) (map[string]auth.Principal, error) {
+	keys := auth.ParseKeys(getenv("RUNNERHUB_API_KEYS"))
+	viewer := getenv("RUNNERHUB_VIEWER_KEY")
+	if strings.TrimSpace(viewer) == "" {
+		return keys, nil // Nothing below may affect installs without the key.
+	}
+	reserved, err := deployer.SavedSecrets(deployerRoot)
+	if err != nil {
+		return nil, fmt.Errorf("RUNNERHUB_VIEWER_KEY could not be compared with the deployer's saved keys: %w", err)
+	}
+	for _, name := range []string{"RUNNERHUB_ENROLLMENT_TOKEN", "RUNNERHUB_AGENT_SECRET", "RUNNERHUB_ADMIN_KEY", "RUNNERHUB_SCALESET_KEY", "RUNNERHUB_GITHUB_CLIENT_SECRET"} {
+		reserved[name] = getenv(name)
+	}
+	webhook, err := alertwebhook.SecretsFromEnv(getenv)
+	if err != nil {
+		return nil, fmt.Errorf("RUNNERHUB_VIEWER_KEY could not be compared with the alert webhook's secrets: %w", err)
+	}
+	maps.Copy(reserved, webhook)
+	if strings.TrimSpace(getenv("RUNNERHUB_GITHUB_CLIENT_SECRET")) == "" {
+		reserved["the client secret of the GitHub App saved in RUNNERHUB_GITHUB_APP_DIR"] = clientSecret
+	}
+	if err := auth.AddViewerKey(keys, viewer, reserved); err != nil {
+		return nil, fmt.Errorf("RUNNERHUB_VIEWER_KEY %w", err)
+	}
+	return keys, nil
 }
 
 func newPairedAuthenticator(grants *mcpaccess.Registry) func(string) (auth.Principal, bool) {
@@ -596,25 +663,82 @@ func hasAdminKey(keys map[string]auth.Principal) bool {
 	return false
 }
 
-// startStuckJobWatchdog starts the dry-run stuck-job watchdog when
-// RUNNERHUB_STUCK_JOB_WATCHDOG=dry-run. It never cancels or re-runs workflows.
-func startStuckJobWatchdog(ctx context.Context, st stuckjobs.Store, gh githubrunner.Backend) {
-	switch mode := strings.ToLower(strings.TrimSpace(os.Getenv("RUNNERHUB_STUCK_JOB_WATCHDOG"))); mode {
-	case "", "off":
-	case "dry-run":
-		lister, ok := gh.(stuckjobs.QueueLister)
-		if !ok {
-			log.Printf("stuck-job watchdog disabled: GitHub App is not configured")
-			return
+// shutdownWait is how long background work may take to stop before the store
+// closes. Docker kills the container 10 seconds after SIGTERM, and no deployment
+// file changes that.
+const shutdownWait = stuckjobs.StopTimeout
+
+// waitAfterStop returns a function that waits for done, but no longer than
+// shutdownWait after ctx ends. Several waits therefore share one limit.
+func waitAfterStop(ctx context.Context, done <-chan struct{}, name string) func() {
+	late := make(chan struct{})
+	context.AfterFunc(ctx, func() { time.AfterFunc(shutdownWait, func() { close(late) }) })
+	return func() {
+		select {
+		case <-done:
+		case <-late:
+			log.Printf("%s did not stop in time", name)
 		}
-		wd := &stuckjobs.Watchdog{Store: st, GitHub: lister, Policy: stuckjobs.DefaultPolicy(), Interval: 2 * time.Minute}
-		log.Printf("stuck-job watchdog enabled in dry-run mode")
-		go func() {
-			if err := wd.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("stuck-job watchdog stopped: %v", err)
-			}
-		}()
-	default:
-		log.Fatalf("RUNNERHUB_STUCK_JOB_WATCHDOG must be off or dry-run, got %q", mode)
 	}
+}
+
+// startStuckJobWatchdog starts the stuck-job watchdog in the mode set by
+// RUNNERHUB_STUCK_JOB_WATCHDOG. Only "retry" ever changes anything. The returned
+// function stops it and waits, so that an action in progress is recorded before
+// the store closes.
+func startStuckJobWatchdog(ctx context.Context, st *store.SQLite, gh githubrunner.Backend, svc *apihttp.Service) func() {
+	cfg, err := stuckjobs.ParseConfig(os.Getenv)
+	must(err)
+	if cfg.Mode == stuckjobs.ModeOff {
+		return func() {}
+	}
+	lister, ok := gh.(stuckjobs.QueueLister)
+	if !ok {
+		log.Printf("stuck-job watchdog disabled: GitHub App is not configured")
+		return func() {}
+	}
+	wd := &stuckjobs.Watchdog{Store: st, GitHub: lister, Policy: stuckjobs.DefaultPolicy(), Interval: 2 * time.Minute}
+	if cfg.Mode == stuckjobs.ModeRetry {
+		runs, ok := gh.(stuckjobs.RunControl)
+		if !ok {
+			log.Fatal("RUNNERHUB_STUCK_JOB_WATCHDOG=retry is not supported by this GitHub backend")
+		}
+		wd.Retry = &stuckjobs.Retry{GitHub: runs, Actions: st, Listeners: svc, Repositories: cfg.Repositories, RetriesPerRun: cfg.RetriesPerRun}
+	}
+	svc.StuckJobMode = cfg.Mode
+	log.Printf("stuck-job watchdog enabled in %s mode; %d repositories allow run retries", cfg.Mode, len(cfg.Repositories))
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := wd.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("stuck-job watchdog stopped: %v", err)
+		}
+	}()
+	wait := waitAfterStop(ctx, done, "stuck-job watchdog")
+	return func() {
+		cancel()
+		wait()
+	}
+}
+
+// startAlertWebhook starts outbound fleet alert delivery if
+// RUNNERHUB_ALERT_WEBHOOK_URL is set. After ctx ends, the returned function
+// waits until the last delivery result is saved; the store must stay open.
+func startAlertWebhook(ctx context.Context, svc *apihttp.Service, st store.Store, publicURL string) func() {
+	cfg, enabled, err := alertwebhook.ConfigFromEnv(publicURL)
+	must(err)
+	if !enabled {
+		return func() {}
+	}
+	notifier, err := alertwebhook.New(cfg, st)
+	must(err)
+	log.Printf("alert webhook enabled: %s endpoint, minimum severity %s, delay %s", notifier.Format(), notifier.MinSeverity(), notifier.Delay())
+	svc.AlertNotifier = notifier
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		notifier.Run(ctx, svc.FleetAlertsHeld)
+	}()
+	return waitAfterStop(ctx, done, "alert webhook")
 }

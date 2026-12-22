@@ -111,12 +111,14 @@ step 'Validate deployment shell syntax'
 sh -n deploy/docker/secret-file.sh
 sh -n deploy/docker/control-entrypoint.sh
 sh -n deploy/docker/runnerhub-setup-link
+sh -n deploy/docker/runnerhub-restore
 sh -n deploy/docker/agent-entrypoint.sh
 sh -n deploy/docker/scaleset-entrypoint.sh
 sh -n deploy/docker/bootstrap-entrypoint.sh
 sh -n deploy/docker/init-secrets.sh
 bash -n deploy/docker/test-control-data-ownership.sh
 bash -n deploy/docker/test-setup-link.sh
+bash -n deploy/docker/test-restore.sh
 bash -n scripts/init-docker-env.sh
 bash -n scripts/start-docker.sh
 bash -n scripts/json-quote.sh

@@ -141,7 +141,7 @@ runs-on: runnerhub-publisher
 
 The publisher pool is always created with `container-dind`, a private Docker daemon, and a default concurrency of one. The normal `runnerhub` pool remains `container-trusted`.
 
-A registered idle publisher still occupies its full host reservation while it waits for an assignment. The scale-set listener queues excess idle runners for cleanup when GitHub demand and the pool's warm target allow it. On job completion or provider exit, a terminal worker leaves the pool concurrency count. Its host reservation lasts until the agent confirms provider deletion, including DinD sidecar cleanup. A failed GitHub deregistration is recorded by reconciliation and the provider cleanup can still proceed.
+A registered idle publisher still occupies its full host reservation while it waits for an assignment. The scale-set listener queues excess idle runners for cleanup when GitHub demand and the pool's warm target allow it. It first removes the runner from GitHub, which refuses if the runner has a job, and only then stops the worker. On job completion or provider exit, a terminal worker leaves the pool concurrency count. Its host reservation lasts until the agent confirms provider deletion, including DinD sidecar cleanup. A failed GitHub deregistration is recorded by reconciliation and the provider cleanup can still proceed.
 
 Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support:
 

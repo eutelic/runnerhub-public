@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/hostinfo"
 	"github.com/eutelic/runnerhub/internal/provider"
 	"io"
 	"log"
@@ -60,6 +61,8 @@ type Client struct {
 	token                string
 	poll                 time.Duration
 	acceptsResourceAudit bool
+	acceptsHostCPU       bool
+	hostCPU              hostinfo.CPUSampler
 	// acceptsMachineFingerprints follows the latest heartbeat response so a
 	// rollback to an older controller stops the field after one rejection.
 	acceptsMachineFingerprints bool
@@ -512,6 +515,7 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	hostID := c.hostID
 	acceptsFingerprints := c.acceptsMachineFingerprints
 	acceptsAudit := c.acceptsResourceAudit
+	acceptsHostCPU := c.acceptsHostCPU
 	lastAuditAt := c.lastResourceAuditAt
 	c.mu.Unlock()
 
@@ -521,6 +525,12 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	}
 	if acceptsAudit && cap.ResourceAudit != nil && cap.ResourceAudit.CollectedAt.After(lastAuditAt) {
 		heartbeat.ResourceAudit = cap.ResourceAudit
+	}
+	// A Proxmox agent schedules a remote node, so its local CPU is irrelevant.
+	if cap.Provider != "proxmox" {
+		if busy, ok := c.hostCPU.Sample(time.Now()); ok && acceptsHostCPU {
+			heartbeat.HostCPUBusyPercent = &busy
+		}
 	}
 	if err := c.doAuth(ctx, http.MethodPost, "/api/v1/agent/heartbeat", heartbeat, nil); err != nil {
 		return err
@@ -705,15 +715,20 @@ func (c *Client) executeHostPortProbe(ctx context.Context, cmd Command, r Comman
 
 func (c *Client) doAuth(ctx context.Context, method, path string, body any, out any) error {
 	_, token := c.credentials()
-	err := c.do(ctx, method, path, body, out, token)
-	if err == nil || !isUnauthorizedError(err) {
-		return err
+	for {
+		err := c.do(ctx, method, path, body, out, token)
+		if !isUnauthorizedError(err) {
+			return err
+		}
+		// Heartbeats rotate the token, so a slow request can be overtaken, and
+		// so can its retry. A 401 only counts against the newest token. That
+		// ends the loop: a rejected credential gets no further rotation.
+		_, latest := c.credentials()
+		if latest == "" || latest == token {
+			return err
+		}
+		token = latest
 	}
-	_, latest := c.credentials()
-	if latest == "" || latest == token {
-		return err
-	}
-	return c.do(ctx, method, path, body, out, latest)
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, out any, bearer string) error {
@@ -745,6 +760,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 		// to advertise support, and stop sending the field after a rollback.
 		c.mu.Lock()
 		c.acceptsResourceAudit = resp.Header.Get(ResourceAuditHeader) == "1"
+		c.acceptsHostCPU = resp.Header.Get(HostCPUHeader) == "1"
 		c.acceptsMachineFingerprints = resp.Header.Get(MachineFingerprintHeader) == "1"
 		c.acceptsCommandConcurrency = resp.Header.Get(CommandConcurrencyHeader) == "1"
 		if !c.acceptsResourceAudit {
@@ -752,7 +768,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 		}
 		c.mu.Unlock()
 	}
-	if refreshed := strings.TrimSpace(resp.Header.Get("X-RunnerHub-Agent-Token")); refreshed != "" {
+	// The control plane authenticates before it rotates, so a token sent with a
+	// 401 is not ours to adopt. Other failures can follow a real rotation.
+	if refreshed := strings.TrimSpace(resp.Header.Get("X-RunnerHub-Agent-Token")); refreshed != "" && resp.StatusCode != http.StatusUnauthorized {
 		c.mu.Lock()
 		// Only adopt a refresh answering the current token: a late response
 		// to a request made with a superseded token must not clobber a newer

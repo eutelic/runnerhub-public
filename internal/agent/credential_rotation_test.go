@@ -3,12 +3,15 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/eutelic/runnerhub/internal/provider"
 )
@@ -225,5 +228,133 @@ func TestConcurrentRotationNeverRevertsOrRaces(t *testing.T) {
 	defer c.mu.Unlock()
 	if c.credentialUnsaved {
 		t.Fatal("clearCredentials must clear the unsaved flag")
+	}
+}
+
+// Every heartbeat rotates the token, and the control plane accepts only the
+// current and the previous one. A slow request can therefore be overtaken by
+// rotations more than once. The credential is still good, so the request must
+// be retried with the latest token; reporting 401 would end the agent.
+func TestRequestOvertakenByRotationsKeepsCredential(t *testing.T) {
+	const overtaken = 3
+	var c *Client
+	var mu sync.Mutex
+	current, polls := 1, 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/poll" {
+			polls++ // requests of this test are sequential
+			if polls <= overtaken {
+				for range 2 {
+					if err := c.doAuth(context.Background(), http.MethodPost, "/api/v1/agent/heartbeat", nil, nil); err != nil {
+						t.Errorf("heartbeat: %v", err)
+					}
+				}
+			}
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		token := r.Header.Get("Authorization")[len("Bearer "):]
+		if token != fmt.Sprintf("token-%d", current) && token != fmt.Sprintf("token-%d", current-1) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path != "/poll" {
+			current++
+			w.Header().Set("X-RunnerHub-Agent-Token", fmt.Sprintf("token-%d", current))
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+	c, _ = newRotationClient(t, ts.URL, t.TempDir())
+	if err := c.doAuth(t.Context(), http.MethodGet, "/poll", nil, nil); err != nil {
+		t.Fatalf("a good credential was reported as rejected: %v", err)
+	}
+	if polls != overtaken+1 {
+		t.Errorf("polls=%d, want %d", polls, overtaken+1)
+	}
+
+	// Once revoked, no heartbeat brings a newer token, so there is no retry.
+	mu.Lock()
+	current += 10
+	mu.Unlock()
+	if err := c.doAuth(t.Context(), http.MethodGet, "/poll", nil, nil); !isUnauthorizedError(err) {
+		t.Fatalf("revoked credential: err=%v", err)
+	}
+	if polls != overtaken+2 {
+		t.Errorf("a revoked credential was retried: polls=%d", polls)
+	}
+}
+
+// The control plane authenticates before it rotates, so a token sent with a
+// 401 comes from a misbehaving responder. Adopting it would lose the good
+// credential and retry without end.
+func TestRotationOnUnauthorizedResponseIsIgnored(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var requests atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		if n > 20 {
+			cancel() // fail quickly instead of looping until the timeout
+		}
+		w.Header().Set("X-RunnerHub-Agent-Token", fmt.Sprintf("other-%d", n))
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer ts.Close()
+	c, path := newRotationClient(t, ts.URL, t.TempDir())
+	if err := c.doAuth(ctx, http.MethodPost, "/api/v1/agent/heartbeat", nil, nil); !isUnauthorizedError(err) {
+		t.Errorf("err=%v, want the 401", err)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("sent %d requests, want 1", n)
+	}
+	if got, err := loadCredential(path); err != nil || got.Token != "token-1" || c.token != "token-1" {
+		t.Errorf("stored=%+v err=%v memory=%q, want token-1", got, err, c.token)
+	}
+}
+
+// The control plane can rotate and still fail the request. The agent must keep
+// that token, or it would be left with a superseded one.
+func TestRotationOnOtherFailuresIsKept(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusInternalServerError} {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("X-RunnerHub-Agent-Token", "token-2")
+			w.WriteHeader(status)
+		}))
+		defer ts.Close()
+		c, path := newRotationClient(t, ts.URL, t.TempDir())
+		if err := c.doAuth(t.Context(), http.MethodPost, "/api/v1/agent/heartbeat", nil, nil); err == nil {
+			t.Errorf("%d: no error", status)
+		}
+		if got, err := loadCredential(path); err != nil || got.Token != "token-2" {
+			t.Errorf("%d: stored=%+v err=%v", status, got, err)
+		}
+	}
+}
+
+// Even if every request is overtaken by a rotation, cancelling ends the retries.
+func TestOvertakenRequestStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var c *Client
+	var requests atomic.Int64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		c.mu.Lock() // as if a concurrent heartbeat had adopted a newer token
+		c.token = fmt.Sprintf("newer-%d", n)
+		c.mu.Unlock()
+		if n == 3 {
+			cancel()
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer ts.Close()
+	c, _ = newRotationClient(t, ts.URL, t.TempDir())
+	err := c.doAuth(ctx, http.MethodGet, "/poll", nil, nil)
+	if !errors.Is(err, context.Canceled) && !isUnauthorizedError(err) {
+		t.Errorf("err=%v", err)
+	}
+	if n := requests.Load(); n != 3 {
+		t.Errorf("sent %d requests, want none after the cancellation", n)
 	}
 }

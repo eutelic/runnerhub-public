@@ -3,6 +3,7 @@ package api
 import (
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/agenthub"
+	"github.com/eutelic/runnerhub/internal/alertwebhook"
 	"github.com/eutelic/runnerhub/internal/auth"
 	cachepkg "github.com/eutelic/runnerhub/internal/cache"
 	"github.com/eutelic/runnerhub/internal/cireconcile"
@@ -18,6 +19,8 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type Service struct {
@@ -30,6 +33,7 @@ type Service struct {
 	Scheduler         scheduler.Scheduler
 	AdmissionFairness bool
 	admissionIntents  map[string]admissionIntent
+	StuckJobMode      string // "off" (or empty), "dry-run" or "retry"; shown in Diagnostics
 	Policy            policy.Engine
 	Metrics           *telemetry.Metrics
 	EnrollmentToken   string
@@ -39,6 +43,7 @@ type Service struct {
 	// honored when identifying unauthenticated MCP pairing clients.
 	TrustedProxies            []netip.Prefix
 	mcpQueue                  mcpQueueCache
+	prometheus                prometheusCache
 	Cache                     *cachepkg.Store
 	Static                    http.Handler
 	MachineBootstrap          machinebootstrap.Bootstrapper
@@ -50,10 +55,16 @@ type Service struct {
 	AgentUpdateEnabled        bool
 	// ControlPlaneRevision is this build's source revision (main.version).
 	// The fleet versions view flags agents built from a different revision.
-	ControlPlaneRevision   string
-	DeployerBootstrap      *deployer.BootstrapManager
+	ControlPlaneRevision string
+	DeployerBootstrap    *deployer.BootstrapManager
+	// Readiness serves GET /readyz without authentication, so it must not
+	// return details.
+	Readiness              http.Handler
 	CIReconcilerStatus     *cireconcile.Status
 	fleetAlertMu           sync.Mutex
+	fleetAlertsSampled     atomic.Bool            // a sample succeeded since the process started
+	fleetAlertBaseline     time.Time              // evidence before this does not announce an alert
+	AlertNotifier          *alertwebhook.Notifier // nil when delivery is not configured
 	scaleEventMu           sync.Mutex
 	workerScheduleMu       sync.Mutex
 	hostPortProbeMu        sync.Mutex
@@ -97,6 +108,9 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /mcp/connections", s.mcpConnections)
 	m.HandleFunc("POST /mcp/connections", s.mcpConnections)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	if s.Readiness != nil {
+		m.Handle("GET /readyz", s.Readiness)
+	}
 	m.HandleFunc("GET /auth/github/status", s.githubAuthStatus)
 	m.HandleFunc("GET /auth/github/login", s.githubLogin)
 	m.HandleFunc("GET /auth/github/callback", s.githubCallback)
@@ -135,6 +149,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/hosts/{id}/revoke-credentials", s.revokeHostCredentials)
 	m.HandleFunc("PATCH /api/v1/hosts/{id}", s.updateHost)
 	m.HandleFunc("PUT /api/v1/hosts/{id}/scheduling", s.setHostScheduling)
+	m.HandleFunc("PUT /api/v1/hosts/{id}/cpu-overcommit", s.setHostCPUOvercommit)
 	m.HandleFunc("POST /api/v1/hosts/{id}/port-preflight", s.hostPortPreflight)
 	m.HandleFunc("POST /api/v1/hosts/drain", s.bulkDrain)
 	m.HandleFunc("GET /api/v1/hosts/shared-machines", s.sharedMachines)
@@ -148,6 +163,8 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/runtime-health", s.runtimeHealth)
 	m.HandleFunc("GET /api/v1/fleet-alerts", s.fleetAlerts)
 	m.HandleFunc("POST /api/v1/fleet-alerts/{id}/{action}", s.updateFleetAlert)
+	m.HandleFunc("GET /api/v1/fleet-alert-delivery", s.fleetAlertDelivery)
+	m.HandleFunc("POST /api/v1/fleet-alert-delivery/test", s.testFleetAlertDelivery)
 	m.HandleFunc("GET /api/v1/pools/recommendations", s.poolRecommendationsAll)
 	m.HandleFunc("GET /api/v1/pools/{id}/recommendation", s.poolRecommendation)
 	m.HandleFunc("POST /api/v1/pools/{id}/learning/reset", s.resetPoolLearning)
@@ -166,7 +183,9 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/pools/{id}/scale-admission", s.scaleAdmission)
 	m.HandleFunc("POST /api/v1/scale-events", s.scaleEvent)
 	m.HandleFunc("GET /api/v1/audit", s.audit)
+	m.HandleFunc("GET /api/v1/stuck-jobs", s.stuckJobs)
 	m.HandleFunc("GET /api/v1/metrics", s.metrics)
+	m.HandleFunc("GET /api/v1/metrics/prometheus", s.prometheusMetrics)
 	m.HandleFunc("GET /api/v1/fleet/versions", s.versions)
 	m.HandleFunc("POST /api/v1/cost/estimate", s.costEstimate)
 	m.HandleFunc("PUT /api/v1/cache", s.cachePut)

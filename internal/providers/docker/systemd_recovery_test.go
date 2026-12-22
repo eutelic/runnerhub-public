@@ -192,7 +192,7 @@ func TestWorkerSystemdGroupHandoffPreservesActiveGroup(t *testing.T) {
 	}
 	p, r := newSystemdRecoveryTest(t, stateWorker)
 	workerDir := filepath.Join(r.cfg.StateDir, "workers", stateWorker)
-	group, err := p.prepareWorkerSystemdGroup(context.Background(), stateWorker, workerDir, systemdTestResources)
+	group, err := p.prepareWorkerSystemdGroup(context.Background(), stateWorker, workerDir, systemdTestResources, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestWorkerSystemdGroupHandoffPreservesActiveGroup(t *testing.T) {
 	if got, err := readAggregateMarker(workerDir); err != nil || got != group {
 		t.Fatalf("worker marker = %+v, %v", got, err)
 	}
-	for _, want := range []string{"CPUQuota=250%", "MemoryMax=2147483648", "MemorySwapMax=2147483648"} {
+	for _, want := range []string{"CPUQuota=250%", "MemoryMax=2147483648", "MemorySwapMax=2147483648", "CPUWeight=50"} {
 		if !slices.Contains(r.limitArgs, want) {
 			t.Fatalf("set-property args %v missing %q", r.limitArgs, want)
 		}
@@ -257,7 +257,7 @@ func TestWorkerSystemdGroupFailureRetainsRecoveryRecord(t *testing.T) {
 			p, r := newSystemdRecoveryTest(t, systemdTestWorker)
 			r.stage, r.failStops = stage, true
 			workerDir := p.workerStateDir(systemdTestWorker)
-			_, err := p.prepareWorkerSystemdGroup(context.Background(), systemdTestWorker, workerDir, systemdTestResources)
+			_, err := p.prepareWorkerSystemdGroup(context.Background(), systemdTestWorker, workerDir, systemdTestResources, 0)
 			if !errors.Is(err, errSystemdCleanupPending) || strings.Count(err.Error(), "systemd stop failed") != 2 {
 				t.Fatalf("both rollback failures must survive setup failure: %v", err)
 			}
@@ -449,7 +449,7 @@ func TestSystemdPreparationRequiresWritableJournal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.cfg.StateDir, systemdRecoveryDir), []byte("blocked"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.prepareWorkerSystemdGroup(context.Background(), systemdTestWorker, p.workerStateDir(systemdTestWorker), systemdTestResources); err == nil {
+	if _, err := p.prepareWorkerSystemdGroup(context.Background(), systemdTestWorker, p.workerStateDir(systemdTestWorker), systemdTestResources, 0); err == nil {
 		t.Fatal("preparation succeeded without a writable journal")
 	}
 	if len(r.commands) != 0 {

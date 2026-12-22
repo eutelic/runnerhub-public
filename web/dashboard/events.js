@@ -162,6 +162,9 @@ document.getElementById('fleet-alerts')?.addEventListener('click',event=>{
     return;
   }
 });
+document.getElementById('alert-delivery')?.addEventListener('click',event=>{
+  if(event.target.closest('button[data-alert-delivery-test]'))void sendAlertDeliveryTest();
+});
 bind('verify-smoke-job','click',verifySmokeJob);
 bind('run-onboarding-preflight','click',()=>{void runOnboardingPreflight()});
 bind('apply-preflight-pool','click',()=>{void applyOnboardingPreflightPool()});
@@ -218,9 +221,13 @@ els.hosts.addEventListener('click',e=>{
   const archive=e.target.closest('button[data-host-archive]');
   if(archive){archiveOldHost(archive);return}
   const save=e.target.closest('button[data-host-tags]');
-  if(save)saveHostTags(save);
+  if(save){saveHostTags(save);return}
+  const overcommit=e.target.closest('button[data-host-cpu-overcommit]');
+  if(overcommit)saveHostCPUOvercommit(overcommit);
 });
 els.hosts.addEventListener('input',e=>{
+  const overcommit=e.target.closest('[data-host-cpu-overcommit-input]');
+  if(overcommit){hostCPUOvercommitDrafts.set(overcommit.dataset.hostCpuOvercommitInput,overcommit.value);return}
   const field=e.target.closest('[data-host-priority-input],[data-host-tag-input],[data-host-placement-domain-input]');
   if(!field)return;
   const id=field.dataset.hostPriorityInput||field.dataset.hostTagInput||field.dataset.hostPlacementDomainInput;

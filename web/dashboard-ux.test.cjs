@@ -1428,6 +1428,47 @@ test('host cards render scheduler accounting including retained cleanup reservat
  assert.match(element('hosts').innerHTML,/unknown \/ 99 cores/);
 });
 
+test('host cards separate physical, effective and reserved CPU',()=>{
+ const {ctx,element}=createDashboard();
+ const card=(host,accounting)=>{
+   ctx.overcommitHosts=[{id:'h',name:'compute',state:'online',...host,accounting:{capacity:{cpuMillis:32000,memoryBytes:2**30},
+     reserved:{cpuMillis:35000,memoryBytes:0},...accounting}}];
+   vm.runInContext('renderHosts(overcommitHosts)',ctx);
+   return element('hosts').innerHTML;
+ };
+ let html=card({cpuOvercommitPercent:125,cpuBusyPercent:0},{cpuOvercommitPercent:125,effectiveCpuMillis:40000,cpuOvercommitState:'active'});
+ assert.match(html,/35 \/ 32 cores · Effective CPU: 40 cores \(1\.25× overcommit, active\) · Machine CPU use: 0%/);
+ assert.match(html,/data-host-cpu-overcommit-input="h"[^>]*value="1\.25"/);
+ html=card({cpuOvercommitPercent:125},{cpuOvercommitPercent:125,effectiveCpuMillis:32000,cpuOvercommitState:'saturated'});
+ assert.match(html,/Effective CPU: 32 cores \(1\.25× overcommit, paused: the machine is busy/);
+ html=card({cpuOvercommitPercent:125},{cpuOvercommitPercent:125,effectiveCpuMillis:32000,cpuOvercommitState:'no_telemetry'});
+ assert.match(html,/not reporting CPU use/);
+ html=card({cpuOvercommitPercent:125},{cpuOvercommitPercent:100,effectiveCpuMillis:32000,cpuOvercommitState:'off'});
+ assert.match(html,/1\.25× has no effect: another agent/);
+ html=card({},{});
+ assert.doesNotMatch(html,/Effective CPU|has no effect/);
+ assert.match(html,/data-host-cpu-overcommit-input="h"[^>]*value="1"/);
+ assert.equal(vm.runInContext('reservedCPU({reserved:{cpuMillis:35000},capacity:{cpuMillis:32000},effectiveCpuMillis:40000})',ctx),'35 / 32 cores (40 with overcommit)');
+ assert.equal(vm.runInContext('reservedCPU({reserved:{cpuMillis:5000},capacity:{cpuMillis:32000},effectiveCpuMillis:32000})',ctx),'5 / 32 cores');
+});
+
+test('saving CPU overcommit sends a percentage and refuses values outside 1 to 2',async()=>{
+ const {ctx,element,requestOptions}=createDashboard();
+ const route='/api/v1/hosts/h1/cpu-overcommit';
+ vm.runInContext('refresh=async()=>{};hostCPUOvercommitDrafts.set("h1","1.15")',ctx);
+ let value='';
+ element('hosts').querySelector=()=>({value});
+ for(value of ['2.5','0.9','abc']){
+   await vm.runInContext(`saveHostCPUOvercommit({dataset:{hostCpuOvercommit:'h1'},disabled:false})`,ctx);
+   assert.equal(requestOptions.has(route),false,value);
+ }
+ value='1.15';
+ await vm.runInContext(`saveHostCPUOvercommit({dataset:{hostCpuOvercommit:'h1'},disabled:false})`,ctx);
+ assert.equal(requestOptions.get(route).method,'PUT');
+ assert.deepEqual(JSON.parse(requestOptions.get(route).body),{cpuOvercommitPercent:115});
+ assert.equal(vm.runInContext('hostCPUOvercommitDrafts.size',ctx),0);
+});
+
 test('worker reservation labels use backend resources and preserve unknown data',()=>{
  const {ctx,element}=createDashboard();
  ctx.accountedWorker={id:'w',state:'busy',resources:{cpuMillis:2000,memoryBytes:2**30},reservedResources:{cpuMillis:3000,memoryBytes:3*2**30}};
@@ -2534,6 +2575,49 @@ test('a failure the server actually applied is dropped once the pool list shows 
   dash.run('snapshot.pools=[applied];renderConnectAll()');
   assert.equal(dash.element('connect-all-results').innerHTML,'');
   assert.equal(dash.hidden('connect-all'),true);
+});
+
+test('alert delivery shows its state and last result, and offers the test only to admins',()=>{
+  const {ctx,element}=createDashboard();
+  const box=element('alert-delivery');
+  const render=status=>{ctx.status=status;vm.runInContext('renderAlertDelivery(status)',ctx);return box.innerHTML};
+  assert.match(render({configured:false,canTest:false}),/notifications are off/);
+  const base={configured:true,format:'ntfy',minSeverity:'critical',delaySeconds:300};
+  let html=render({...base,canTest:false});
+  assert.match(html,/Notifications on.*ntfy format · critical only · after 5 min · nothing sent yet/);
+  assert.doesNotMatch(html,/data-alert-delivery-test/);
+  html=render({...base,canTest:true,endpoint:'https://ntfy.example',last:{event:'open',title:'<b>Host</b>',state:'pending',attempts:2,error:'HTTP 503',lastAttemptAt:'2026-12-22T10:00:00Z'}});
+  assert.match(html,/https:\/\/ntfy\.example/);
+  assert.match(html,/&lt;b&gt;Host&lt;\/b&gt; attempt 2 failed \(HTTP 503\), retrying/);
+  assert.match(html,/badge warn/);
+  assert.match(html,/data-alert-delivery-test/);
+  assert.equal(render(null),'');
+});
+
+test('send test notification posts once with CSRF and reports the result',async()=>{
+  const path='/api/v1/fleet-alert-delivery/test';
+  let release;
+  const {ctx,element,calls,requestOptions}=createDashboard({[path]:()=>new Promise(resolve=>{release=()=>resolve({state:'failed',error:'HTTP 403'})})});
+  await vm.runInContext('loadAuth()',ctx);
+  vm.runInContext("refresh=async()=>{};renderAlertDelivery({configured:true,canTest:true})",ctx);
+  const click=()=>element('alert-delivery').handlers.click({target:{closest:s=>s==='button[data-alert-delivery-test]'?{}:null}});
+  click();click();
+  await new Promise(r=>setTimeout(r,5));
+  assert.match(element('alert-delivery').innerHTML,/disabled>Sending…/);
+  release();
+  await new Promise(r=>setTimeout(r,5));
+  assert.equal(calls.filter(x=>x===path).length,1);
+  assert.equal(requestOptions.get(path).method,'POST');
+  assert.equal(requestOptions.get(path).headers['X-RunnerHub-CSRF'],'csrf');
+  assert.match(element('msg').textContent,/Test notification failed: HTTP 403/);
+  assert.match(element('alert-delivery').innerHTML,/>Send test notification</);
+});
+
+test('a severity rise after acknowledgement offers Acknowledge again',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.al=[{id:'a1',title:'Listeners',state:'active',severity:'critical',acknowledgedAt:'2026-12-22T10:00:00Z',acknowledgedSeverity:'warning'}];
+  vm.runInContext('renderPersistentFleetAlerts(al)',ctx);
+  assert.match(element('fleet-alerts').innerHTML,/data-fleet-alert-server-action="acknowledge"/);
 });
 
 test('the footer source link matches the running version and never trusts an unexpected one',()=>{

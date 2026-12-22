@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 	"testing"
 	"time"
 )
@@ -20,6 +21,7 @@ func TestProvisionTimeoutDefaultsToTenMinutes(t *testing.T) {
 	if err := st.UpsertWorker(ctx, w); err != nil {
 		t.Fatal(err)
 	}
+	storetest.Listened(t, st, now, time.Hour)
 	r := &Reconciler{Store: st, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)
@@ -46,6 +48,7 @@ func TestProvisionTimeoutCanBeTightened(t *testing.T) {
 	defer st.Close()
 	now := time.Now().UTC()
 	_ = st.UpsertWorker(ctx, core.Worker{ID: "w", State: core.WorkerProvisioning, UpdatedAt: now.Add(-2 * time.Minute)})
+	storetest.Listened(t, st, now, time.Hour)
 	r := &Reconciler{Store: st, ProvisionTimeout: time.Minute, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)

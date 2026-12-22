@@ -17,6 +17,9 @@ bash -n "$prepare"
 # Listener recovery must survive container recreation without sharing the
 # agent state or the control database.
 for manifest in "$script_dir/compose.yaml" "$repo_root/deploy/docker/compose.yaml" "$repo_root/deploy/docker/compose.release.yaml"; do
+  grep -Fxq '      RUNNERHUB_ADMISSION_FAIRNESS: ${RUNNERHUB_ADMISSION_FAIRNESS:-false}' "$manifest"
+  # Readiness depends on the database, so it must never drive restarts.
+  if grep -Fq '/readyz' "$manifest"; then exit 1; fi
   grep -Fxq '  scaleset-state: {}' "$manifest"
   grep -Fxq '      - scaleset-state:/var/lib/runnerhub-scaleset' "$manifest"
 done

@@ -97,7 +97,7 @@ func budgetContainerName(workerName string) string { return workerName + budgetC
 // prepareBudgetGroup starts the per-worker budget container and returns the
 // group once Docker's limits and the keeper's controller delegation are in
 // place. name is the worker (or probe) container base name.
-func (p *Provider) prepareBudgetGroup(ctx context.Context, name, workerID, poolID string, resources core.Resources, markerDir string) (aggregateGroup, error) {
+func (p *Provider) prepareBudgetGroup(ctx context.Context, name, workerID, poolID string, resources core.Resources, weight int, markerDir string) (aggregateGroup, error) {
 	group := aggregateGroup{Driver: budgetContainerDriver, Container: budgetContainerName(name), Worker: workerID}
 	if markerDir != "" {
 		recorded, err := readAggregateMarker(markerDir)
@@ -121,7 +121,7 @@ func (p *Provider) prepareBudgetGroup(ctx context.Context, name, workerID, poolI
 	}
 
 	recordedID := group.budgetID()
-	id, recovered, err := p.startBudgetContainer(ctx, group.budgetRef(), workerID, poolID, resources)
+	id, recovered, err := p.startBudgetContainer(ctx, group.budgetRef(), workerID, poolID, resources, weight)
 	group.recovered = recovered || recordedID != ""
 	if err != nil {
 		return group, err
@@ -167,7 +167,7 @@ func (g aggregateGroup) budgetRef() string {
 
 // startBudgetContainer reuses a running owned keeper for a replay. A
 // recorded ID fixes the keeper identity for the lifetime of the worker.
-func (p *Provider) startBudgetContainer(ctx context.Context, ref, workerID, poolID string, resources core.Resources) (id string, recovered bool, err error) {
+func (p *Provider) startBudgetContainer(ctx context.Context, ref, workerID, poolID string, resources core.Resources, weight int) (id string, recovered bool, err error) {
 	existing, found, err := p.inspectBudgetContainer(ctx, ref, workerID)
 	switch {
 	case err != nil:
@@ -180,7 +180,7 @@ func (p *Provider) startBudgetContainer(ctx context.Context, ref, workerID, pool
 		return "", found, &aggregateParentError{stage: "recover budget container", err: errors.New("budget container is missing or stopped")}
 	}
 
-	out, err := p.run.Run(ctx, p.cfg.DockerBinary, p.budgetRunArgs(ref, workerID, poolID, resources)...)
+	out, err := p.run.Run(ctx, p.cfg.DockerBinary, p.budgetRunArgs(ref, workerID, poolID, resources, weight)...)
 	if err != nil {
 		return "", false, &aggregateParentError{stage: "start budget container", err: err}
 	}
@@ -191,7 +191,7 @@ func (p *Provider) startBudgetContainer(ctx context.Context, ref, workerID, pool
 	return id, false, nil
 }
 
-func (p *Provider) budgetRunArgs(container, workerID, poolID string, resources core.Resources) []string {
+func (p *Provider) budgetRunArgs(container, workerID, poolID string, resources core.Resources, weight int) []string {
 	args := []string{
 		"run", "-d",
 		"--pull", p.cfg.PullPolicy,
@@ -222,6 +222,7 @@ func (p *Provider) budgetRunArgs(container, workerID, poolID string, resources c
 		// memory limit, matching the host-cgroup and systemd modes.
 		args = append(args, "--memory", strconv.FormatInt(resources.MemoryBytes, 10))
 	}
+	args = append(args, cpuSharesArgs(weight)...)
 	return append(args, "--entrypoint", "/bin/sh", p.cfg.DinDImage, "-c", budgetKeeperScript)
 }
 

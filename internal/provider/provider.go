@@ -28,8 +28,12 @@ type WorkerSpec struct {
 	Isolation          core.IsolationMode `json:"isolation"`
 	Resources          core.Resources     `json:"resources"`
 	AggregateResources bool               `json:"aggregateResources,omitempty"`
-	Image              string             `json:"image,omitempty"`
-	Metadata           map[string]string  `json:"metadata,omitempty"`
+	// CPUWeight is the job's cgroup v2 weight (1-100, where 100 is every other
+	// process's default) on a host with CPU overcommit. Zero keeps the
+	// default. The CPU limit in Resources applies either way.
+	CPUWeight int               `json:"cpuWeight,omitempty"`
+	Image     string            `json:"image,omitempty"`
+	Metadata  map[string]string `json:"metadata,omitempty"`
 }
 
 // NewWorkerSpec builds both direct and scale-set commands from the admitted

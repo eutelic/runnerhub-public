@@ -250,20 +250,20 @@ func (p *Provider) reconcileSystemdGroup(ctx context.Context, dir *os.File, reco
 	return p.cleanupPendingSystemdGroup(ctx, dir, record)
 }
 
-func (p *Provider) prepareSystemdGroup(ctx context.Context, dir *os.File, worker string, resources core.Resources) (pendingSystemdGroup, error) {
+func (p *Provider) prepareSystemdGroup(ctx context.Context, dir *os.File, worker string, resources core.Resources, weight int) (pendingSystemdGroup, error) {
 	var token [16]byte
 	rand.Read(token[:])
 	record := pendingSystemdGroup{Token: fmt.Sprintf("%x", token), Worker: worker}
 	if err := publishSystemdState(dir.Name(), record.filename(), record); err != nil {
 		return pendingSystemdGroup{}, &aggregateParentError{stage: "record systemd slice", err: err}
 	}
-	if err := p.createSystemdGroup(ctx, record, resources); err != nil {
+	if err := p.createSystemdGroup(ctx, record, resources, weight); err != nil {
 		return pendingSystemdGroup{}, systemdRollbackError(err, p.cleanupPendingSystemdGroup(context.Background(), dir, record))
 	}
 	return record, nil
 }
 
-func (p *Provider) prepareWorkerSystemdGroup(ctx context.Context, stateWorker, workerDir string, resources core.Resources) (aggregateGroup, error) {
+func (p *Provider) prepareWorkerSystemdGroup(ctx context.Context, stateWorker, workerDir string, resources core.Resources, weight int) (aggregateGroup, error) {
 	dir, err := p.openSystemdRecovery(ctx, true)
 	if err != nil {
 		return aggregateGroup{}, &aggregateParentError{stage: "open systemd recovery state", err: err}
@@ -279,7 +279,7 @@ func (p *Provider) prepareWorkerSystemdGroup(ctx context.Context, stateWorker, w
 		}
 		return aggregateGroup{}, errors.New("worker already has an incompatible aggregate marker")
 	}
-	record, err := p.prepareSystemdGroup(ctx, dir, stateWorker, resources)
+	record, err := p.prepareSystemdGroup(ctx, dir, stateWorker, resources, weight)
 	if err != nil {
 		return aggregateGroup{}, err
 	}

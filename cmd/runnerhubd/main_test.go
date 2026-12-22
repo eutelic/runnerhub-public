@@ -2,14 +2,23 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/githubappsetup"
 	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/mcpaccess"
 	"github.com/eutelic/runnerhub/internal/store"
@@ -150,4 +159,100 @@ func TestStartOIDCProxyUnixListener(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status=%d, want 204", resp.StatusCode)
 	}
+}
+
+func TestLoadAPIKeysRefusesReusedCredentials(t *testing.T) {
+	const viewer = "0123456789abcdef0123456789abcdef"
+	deployerDir := t.TempDir()
+	env := func(overrides map[string]string) func(string) string {
+		values := map[string]string{"RUNNERHUB_API_KEYS": "admin:admin:a", "RUNNERHUB_VIEWER_KEY": viewer}
+		maps.Copy(values, overrides)
+		return func(name string) string { return values[name] }
+	}
+	keys, err := loadAPIKeys(env(nil), "", deployerDir)
+	if err != nil || keys[viewer].Role != auth.RoleViewer || keys["admin"].Role != auth.RoleAdmin {
+		t.Fatalf("keys=%d err=%v", len(keys), err)
+	}
+	for _, name := range []string{"RUNNERHUB_ENROLLMENT_TOKEN", "RUNNERHUB_AGENT_SECRET", "RUNNERHUB_ADMIN_KEY", "RUNNERHUB_SCALESET_KEY", "RUNNERHUB_GITHUB_CLIENT_SECRET", "RUNNERHUB_ALERT_WEBHOOK_TOKEN", "RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET"} {
+		_, err := loadAPIKeys(env(map[string]string{name: viewer}), "", deployerDir)
+		if err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), viewer) {
+			t.Errorf("%s: err=%v", name, err)
+		}
+		// Without a viewer key, any combination keeps starting.
+		if _, err := loadAPIKeys(env(map[string]string{name: viewer, "RUNNERHUB_VIEWER_KEY": ""}), viewer, deployerDir); err != nil {
+			t.Errorf("%s without a viewer key: %v", name, err)
+		}
+	}
+	// A saved key that cannot be read stops startup only when it has to be compared.
+	unreadable := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(unreadable, "secrets", "truenas-api-key"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAPIKeys(env(nil), "", unreadable); err == nil {
+		t.Error("an unreadable saved key was ignored")
+	}
+	if _, err := loadAPIKeys(env(map[string]string{"RUNNERHUB_VIEWER_KEY": " "}), "", unreadable); err != nil {
+		t.Errorf("without a viewer key: %v", err)
+	}
+}
+
+// TestStartupProcess is the server process for the test below.
+func TestStartupProcess(t *testing.T) {
+	if os.Getenv("RUNNERHUB_TEST_STARTUP") == "" {
+		t.Skip("helper process")
+	}
+	os.Args = os.Args[:1]
+	main()
+}
+
+// Credentials saved by the dashboard are not in the environment, so the whole
+// startup has to be exercised.
+func TestStartupRefusesViewerKeyMatchingSavedSecret(t *testing.T) {
+	const viewer = "0123456789abcdef0123456789abcdef"
+	private, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := githubappsetup.Credentials{AppID: 1, Slug: "runnerhub-test", ClientID: "client", ClientSecret: " " + viewer + "\n",
+		PrivateKey: pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(private)})}
+	for name, tc := range map[string]struct {
+		save func(dir string) error
+		want string
+	}{
+		"GitHub App": {func(dir string) error { return githubappsetup.Save(filepath.Join(dir, "app"), app) },
+			"must differ from the client secret of the GitHub App saved in RUNNERHUB_GITHUB_APP_DIR"},
+		"TrueNAS API key": {func(dir string) error { return saveDeployerSecret(dir, "truenas-api-key", viewer) },
+			"must differ from the TrueNAS API key saved for the deployer"},
+		"maintenance key": {func(dir string) error { return saveDeployerSecret(dir, "runnerhub-maintenance-key", viewer) },
+			"must differ from the maintenance key saved for the deployer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if err := tc.save(dir); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupProcess$")
+			cmd.Env = []string{"RUNNERHUB_TEST_STARTUP=1", "RUNNERHUB_DB=" + filepath.Join(dir, "runnerhub.db"),
+				"RUNNERHUB_ENROLLMENT_TOKEN=enrollment-0123456789", "RUNNERHUB_AGENT_SECRET=agent-secret-0123456789-0123456789",
+				"RUNNERHUB_API_KEYS=admin:admin:a", "RUNNERHUB_VIEWER_KEY=" + viewer, "RUNNERHUB_GITHUB_CLIENT_SECRET=",
+				"RUNNERHUB_GITHUB_APP_DIR=" + filepath.Join(dir, "app"), "RUNNERHUB_PUBLIC_URL=http://127.0.0.1",
+				"RUNNERHUB_GITHUB_API_URL=http://127.0.0.1:1", "RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT=" + filepath.Join(dir, "deployer"),
+				"RUNNERHUB_HTTP_ADDR=127.0.0.1:0", "RUNNERHUB_ALLOW_INSECURE_HTTP=true"}
+			out, err := cmd.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "RUNNERHUB_VIEWER_KEY "+tc.want) || strings.Contains(string(out), viewer) {
+				t.Fatalf("err=%v output=%s", err, strings.ReplaceAll(string(out), viewer, "<viewer key>"))
+			}
+		})
+	}
+}
+
+func saveDeployerSecret(dir, name, value string) error {
+	secrets := filepath.Join(dir, "deployer", "secrets")
+	if err := os.MkdirAll(secrets, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(secrets, name), []byte(value+"\n"), 0o600)
 }

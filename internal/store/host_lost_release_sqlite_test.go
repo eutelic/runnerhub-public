@@ -9,6 +9,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func lostReleaseFixture(t *testing.T) (*SQLite, LostWorkerRelease) {
@@ -30,6 +31,7 @@ func lostReleaseFixture(t *testing.T) (*SQLite, LostWorkerRelease) {
 	if err := st.EnqueueCommand(ctx, "A", agent.Command{ID: "c1", WorkerID: "w", Type: agent.CommandInspect, CreatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
+	storetest.Listened(t, st, now, 4*time.Hour)
 	return st, LostWorkerRelease{
 		Before: w, Now: now, LostBefore: now.Add(-2 * time.Hour),
 	}
@@ -85,5 +87,58 @@ func TestQuarantineSurvivesReopenAndStaleUpsert(t *testing.T) {
 	h, _ := st.GetHost(ctx, "A")
 	if len(h.PendingLostCleanup) != 1 || h.PendingLostCleanup[0].ProviderHandle != "104" {
 		t.Fatalf("stale upsert lost the quarantine: %+v", h.PendingLostCleanup)
+	}
+}
+
+// The release checks the listening time itself: the control plane can be
+// suspended between the reconciler's check and the commit.
+func TestReleaseNeedsTheControlPlaneToHaveListened(t *testing.T) {
+	st, rel := lostReleaseFixture(t)
+	for name, listened := range map[string]func(){
+		"no record":        func() { _, _ = st.db.Exec(`DELETE FROM control_plane_listening`) },
+		"just resumed":     func() { storetest.Listened(t, st, rel.Now, 0) },
+		"not long enough":  func() { storetest.Listened(t, st, rel.Now, 119*time.Minute) },
+		"stopped long ago": func() { storetest.Listened(t, st, rel.Now.Add(-time.Hour), 24*time.Hour) },
+	} {
+		_, _ = st.db.Exec(`DELETE FROM control_plane_listening`)
+		listened()
+		if res, err := st.ReleaseLostHostWorker(t.Context(), rel); err != nil || res.Saved || res.CommandsExpired != 0 {
+			t.Errorf("%s: %+v err=%v", name, res, err)
+		}
+	}
+	storetest.Listened(t, st, rel.Now, 2*time.Hour)
+	if res, err := st.ReleaseLostHostWorker(t.Context(), rel); err != nil || !res.Saved {
+		t.Errorf("after two hours: %+v err=%v", res, err)
+	}
+}
+
+// Nothing is released while the record is malformed, and the next note replaces
+// it, so that a dead host is still released later.
+func TestMalformedListeningRecordIsReplaced(t *testing.T) {
+	st, rel := lostReleaseFixture(t)
+	for _, raw := range []string{"{", `{"since":"2020-01-01T00:00:00Z","last":5}`} {
+		if _, err := st.db.Exec(`INSERT INTO control_plane_listening(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, []byte(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ListeningSince(t.Context(), rel.Now); err == nil {
+			t.Errorf("%s: read without an error", raw)
+		}
+		if res, err := st.ReleaseLostHostWorker(t.Context(), rel); err == nil || res.Saved {
+			t.Errorf("%s: released: %+v err=%v", raw, res, err)
+		}
+		if err := st.NoteListening(t.Context(), rel.Now); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if since, err := st.ListeningSince(t.Context(), rel.Now); err != nil || !since.Equal(rel.Now) {
+			t.Errorf("%s: since=%v err=%v, want a new period", raw, since, err)
+		}
+	}
+	storetest.Listened(t, st, rel.Now, 2*time.Hour)
+	if res, err := st.ReleaseLostHostWorker(t.Context(), rel); err != nil || !res.Saved {
+		t.Errorf("after two hours: %+v err=%v", res, err)
+	}
+	_ = st.Close()
+	if err := st.NoteListening(t.Context(), rel.Now); err == nil {
+		t.Error("a database error was hidden")
 	}
 }

@@ -48,7 +48,14 @@ expected = """scaleset.x.healthcheck.set_custom_test(["CMD-SHELL", 'grep -azFxq 
 if expected not in Path(sys.argv[1]).read_text():
     raise SystemExit("missing scaleset process liveness healthcheck")
 PY
+grep -Fq 'RUNNERHUB_ADMISSION_FAIRNESS", values.runnerhub.admission_fairness' "$template"
+grep -A8 -F 'variable: admission_fairness' "$app/questions.yaml" | grep -Fq 'default: false'
 grep -Fq 'private: true' "$app/questions.yaml"
+# The metrics key is a secret, and blank must leave the control plane unchanged.
+metrics_key="$(sed -n '/variable: metrics_key/,/valid_chars_error/p' "$app/questions.yaml")"
+grep -Fq 'private: true' <<<"$metrics_key"
+grep -Fq 'default: ""' <<<"$metrics_key"
+grep -A1 -F '{% if values.runnerhub.metrics_key %}' "$template" | grep -Fq 'RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key'
 grep -Fq 'host_path: /var/run/docker.sock' "$app/app.yaml"
 grep -Fq 'lib_version: 2.3.22' "$app/app.yaml"
 

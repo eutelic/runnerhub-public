@@ -14,6 +14,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 // Pause a real callback just after cleanup_pending commits. It will resume
@@ -168,6 +169,7 @@ func TestAttemptedCreatesRemainReservedAndQuarantinedWithoutResult(t *testing.T)
 				r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }}
 				if timeoutFirst {
 					now = now.Add(11 * time.Minute)
+					storetest.Listened(t, st, now, time.Hour)
 					// Fail provisioning, logically delete, then let the lease
 					// grace period sweep scrub the secret before host loss.
 					for range 3 {
@@ -184,6 +186,7 @@ func TestAttemptedCreatesRemainReservedAndQuarantinedWithoutResult(t *testing.T)
 					}
 				}
 				now = now.Add(DefaultHostLostAfter)
+				storetest.Listened(t, st, now, 4*time.Hour)
 				for range 2 {
 					if err := r.Once(ctx); err != nil {
 						t.Fatal(err)

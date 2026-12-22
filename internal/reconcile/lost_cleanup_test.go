@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 // The release is fenced on the host still being lost: a host that reconnected
@@ -74,6 +75,7 @@ func lostHostFixture(t *testing.T, provider_, handle string) (*store.SQLite, *Re
 		t.Fatal(err)
 	}
 	pool := core.RunnerPool{ID: "p", Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 2000, MemoryBytes: 2 << 30}, MaxConcurrency: 4}
+	storetest.Listened(t, st, now, 4*time.Hour)
 	return st, &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }}, now, pool
 }
 

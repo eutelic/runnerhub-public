@@ -405,6 +405,8 @@ pre{white-space:pre-wrap;margin:12px 0 0;color:var(--muted)}
   border-radius:9px;padding:10px 12px;background:rgba(210,153,34,.055)}
 .fleet-alert-item>div:first-child{min-width:0;overflow-wrap:anywhere}
 .fleet-alert-item .actions{flex:0 0 auto}
+.alert-delivery{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;overflow-wrap:anywhere}
+.alert-delivery:empty{display:none}
 @media(max-width:700px){.fleet-alert-item{align-items:flex-start;flex-direction:column}.fleet-alert-item .actions{width:100%}}
 
 .deployer-managed{margin:16px 0;padding:14px;border:1px solid var(--border);border-radius:9px}

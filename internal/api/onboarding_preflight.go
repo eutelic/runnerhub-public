@@ -872,7 +872,7 @@ func evaluateOnboardingHosts(hosts []core.Host, workers []core.Worker, pool core
 			eligible++
 		}
 		acc := accounting[h.ID]
-		avail := remainingHostResources(acc.Capacity, acc.Reserved)
+		avail := remainingHostResources(acc.SchedulableCapacity(), acc.Reserved)
 		checks = append(checks, onboardingHostCapabilityCheck{
 			HostID:            h.ID,
 			HostName:          safeMCPText(firstNonEmpty(h.Name, h.ID), 100),

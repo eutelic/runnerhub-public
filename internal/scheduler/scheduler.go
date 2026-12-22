@@ -20,19 +20,23 @@ type Decision struct {
 	Host   core.Host      `json:"host"`
 	Reason string         `json:"reason"`
 	Used   core.Resources `json:"used"`
+	// cpuOvercommitPercent is the factor of the host's placement domain.
+	cpuOvercommitPercent int
 }
 
 type CapacitySummary struct {
 	CompatibleHosts  int `json:"compatibleHosts"`
 	PlacementDomains int `json:"placementDomains"`
 	PoolWorkerCounts
-	Requested         core.Resources `json:"requested"`
-	Capacity          core.Resources `json:"capacity"`
-	Reserved          core.Resources `json:"reserved"`
-	AdditionalWorkers int            `json:"additionalWorkers"`
-	CapacityLimit     int            `json:"capacityLimit"`
-	Bottleneck        string         `json:"bottleneck"`
-	Reason            string         `json:"reason,omitempty"`
+	Requested core.Resources `json:"requested"`
+	Capacity  core.Resources `json:"capacity"`
+	Reserved  core.Resources `json:"reserved"`
+	// EffectiveCPUMillis includes active CPU overcommit; Capacity is physical.
+	EffectiveCPUMillis int64  `json:"effectiveCpuMillis"`
+	AdditionalWorkers  int    `json:"additionalWorkers"`
+	CapacityLimit      int    `json:"capacityLimit"`
+	Bottleneck         string `json:"bottleneck"`
+	Reason             string `json:"reason,omitempty"`
 }
 
 type Scheduler struct{ Store store.Store }
@@ -113,21 +117,27 @@ func (s placementSnapshot) rank(pool core.RunnerPool) ([]Decision, error) {
 	}
 	type candidate struct {
 		h        core.Host
+		physical bool
 		used     core.Resources
 		priority int
 		score    int64
+		percent  int
 	}
 	var candidates []candidate
 	var rejects []string
 	for _, h := range s.hosts {
 		key := placementDomainKey(h)
 		domain := s.domains[key]
-		cap, u := domain.Capacity, domain.Reserved
-		if reason := hostRejectionReasonWithCapacity(h, pool, u, cap); reason != "" {
+		if reason := domain.RejectionReason(h, pool); reason != "" {
 			rejects = append(rejects, h.Name+": "+reason)
 			continue
 		}
 		req := EffectivePoolResources(h, pool)
+		cap, u := domain.Capacity, domain.Reserved
+		physical := nonnegativeHeadroom(cap.CPUMillis, u.CPUMillis) >= req.CPUMillis
+		if !physical {
+			cap.CPUMillis = domain.EffectiveCPUMillis
+		}
 		// A feasible candidate can still have enormous residual capacity.
 		// Subtract only after checking bounds, and saturate the combined score
 		// rather than allowing a large host to wrap into a negative ranking.
@@ -142,7 +152,7 @@ func (s placementSnapshot) rank(pool core.RunnerPool) ([]Decision, error) {
 		} else {
 			score += memScore
 		}
-		candidates = append(candidates, candidate{h: h, used: u, priority: h.Priority, score: score})
+		candidates = append(candidates, candidate{h: h, physical: physical, used: u, priority: h.Priority, score: score, percent: domain.CPUOvercommitPercent})
 	}
 	if len(candidates) == 0 {
 		if len(rejects) == 0 {
@@ -152,6 +162,10 @@ func (s placementSnapshot) rank(pool core.RunnerPool) ([]Decision, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNoCapacity, strings.Join(rejects, "; "))
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
+		// Overcommit is a last resort: use free physical CPU anywhere first.
+		if candidates[i].physical != candidates[j].physical {
+			return candidates[i].physical
+		}
 		if candidates[i].priority != candidates[j].priority {
 			return candidates[i].priority > candidates[j].priority
 		}
@@ -163,21 +177,13 @@ func (s placementSnapshot) rank(pool core.RunnerPool) ([]Decision, error) {
 	})
 	decisions := make([]Decision, 0, len(candidates))
 	for _, c := range candidates {
-		decisions = append(decisions, Decision{Host: c.h, Used: c.used, Reason: fmt.Sprintf("best compatible host: priority=%d, residual-capacity-score=%d", c.priority, c.score)})
+		decisions = append(decisions, Decision{Host: c.h, Used: c.used, cpuOvercommitPercent: c.percent, Reason: fmt.Sprintf("best compatible host: priority=%d, residual-capacity-score=%d", c.priority, c.score)})
 	}
 	return decisions, nil
 }
 
 func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.Worker) CapacitySummary {
 	_, ledger := placementAccounting(hosts, workers)
-	domainCapacity := make(map[string]core.Resources, len(ledger))
-	for key, row := range ledger {
-		domainCapacity[key] = row.Capacity
-	}
-	used := make(map[string]core.Resources, len(ledger))
-	for key, row := range ledger {
-		used[key] = row.Reserved
-	}
 	summary := CapacitySummary{Requested: pool.Resources, PoolWorkerCounts: CountPoolWorkers(pool.ID, workers)}
 
 	// Invalid reservations must not produce misleading schedulable capacity.
@@ -204,10 +210,10 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 
 	var capacityReasons []string
 	type eligibleDomain struct {
-		capacity, used core.Resources
-		slots          int
-		reason         string
-		initialized    bool
+		HostAccounting
+		slots       int
+		reason      string
+		initialized bool
 	}
 	domains := map[string]*eligibleDomain{}
 	for _, h := range hosts {
@@ -218,7 +224,7 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 		summary.CompatibleHosts++
 		d, ok := domains[key]
 		if !ok {
-			d = &eligibleDomain{capacity: domainCapacity[key], used: used[key]}
+			d = &eligibleDomain{HostAccounting: ledger[key]}
 			domains[key] = d
 		}
 		// Mirror SelectHost: a disk-only pool on a trusted tmpfs host has
@@ -227,10 +233,11 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 		if req.CPUMillis == 0 && req.MemoryBytes == 0 && req.DiskBytes == 0 && req.GPUs == 0 {
 			continue
 		}
-		slots := resourceFitCount(d.capacity, d.used, req)
+		capacity := d.capacityFor(req)
+		slots := resourceFitCount(capacity, d.Reserved, req)
 		if !d.initialized || slots > d.slots {
 			d.slots = slots
-			d.reason = resourceExhaustionReason(d.capacity, d.used, EffectivePoolResources(h, pool))
+			d.reason = resourceExhaustionReason(capacity, d.Reserved, req)
 			d.initialized = true
 		}
 	}
@@ -238,8 +245,9 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 		summary.PlacementDomains++
 		// Domain totals are diagnostic, but must not wrap into negative values
 		// when multiple large hosts or reservations are aggregated.
-		summary.Capacity = addReservationsSaturating(summary.Capacity, d.capacity)
-		summary.Reserved = addReservationsSaturating(summary.Reserved, d.used)
+		summary.Capacity = addReservationsSaturating(summary.Capacity, d.Capacity)
+		summary.Reserved = addReservationsSaturating(summary.Reserved, d.Reserved)
+		summary.EffectiveCPUMillis = addReservationsSaturating(core.Resources{CPUMillis: summary.EffectiveCPUMillis}, core.Resources{CPUMillis: d.EffectiveCPUMillis}).CPUMillis
 		// Saturate aggregate slots: multiple very large placement domains must
 		// never wrap the admission limit negative or below active workers.
 		maxInt := int(^uint(0) >> 1)
@@ -281,8 +289,7 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 		summary.Reason = "no compatible online hosts"
 		var rejections []string
 		for _, host := range hosts {
-			key := placementDomainKey(host)
-			if reason := HostRejectionReasonWithCapacity(host, pool, used[key], domainCapacity[key]); reason != "" {
+			if reason := ledger[placementDomainKey(host)].RejectionReason(host, pool); reason != "" {
 				rejections = append(rejections, host.Name+": "+reason)
 			}
 		}
@@ -415,7 +422,7 @@ func EvaluateHosts(hosts []core.Host, workers []core.Worker, pool core.RunnerPoo
 	decisions := make([]Decision, 0, len(hosts))
 	for _, host := range hosts {
 		domain := domains[placementDomainKey(host)]
-		reason := hostRejectionReasonWithCapacity(host, pool, domain.Reserved, domain.Capacity)
+		reason := domain.RejectionReason(host, pool)
 		decisions = append(decisions, Decision{Host: host, Used: domain.Reserved, Reason: reason})
 	}
 	sort.SliceStable(decisions, func(i, j int) bool {
@@ -639,7 +646,9 @@ func supportsIsolation(h core.Host, mode core.IsolationMode) bool {
 // conservative DinD x2 reservation on hosts without verified aggregate
 // resource groups, and the pool's RAM/disk/GPU requests: when another
 // resource limits a domain to fewer workers than the configured concurrency,
-// CPU may grow to fill that smaller number of slots. known is false when no
+// CPU may grow to fill that smaller number of slots. It deliberately ignores
+// CPU overcommit: requests that grew into it would use up the extra slots and
+// leave as few jobs running as before, under more contention. known is false when no
 // compatible domain can hold even one worker, in which case no ceiling applies.
 func AutoSizeCPUCeiling(hosts []core.Host, pool core.RunnerPool) (ceiling int64, known bool) {
 	domainCapacity := make(map[string]core.Resources)

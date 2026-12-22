@@ -51,7 +51,7 @@ func (s *SQLite) ReleaseLostHostWorker(_ context.Context, r LostWorkerRelease) (
 	if !ok || !reflect.DeepEqual(s.workers[r.Before.ID], r.Before) {
 		return LostWorkerReleaseResult{}, nil
 	}
-	plan, ok := r.plan(&host, s.attemptedCreatesLocked()[r.Before.ID])
+	plan, ok := r.plan(&host, s.listening, s.attemptedCreatesLocked()[r.Before.ID])
 	if !ok {
 		return LostWorkerReleaseResult{}, nil
 	}

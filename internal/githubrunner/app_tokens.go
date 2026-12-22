@@ -93,6 +93,16 @@ func (s *GitHubAppTokenSource) ActionsReadToken(ctx context.Context, scope core.
 	return s.token(ctx, scope, true)
 }
 
+// ActionsWriteToken returns a token limited to Actions: write on one repository.
+// Actions: write is an optional permission: GitHub refuses to issue the token
+// when the installation was not granted it (see ActionsWriteDenied).
+func (s *GitHubAppTokenSource) ActionsWriteToken(ctx context.Context, scope core.GitHubScope) (string, error) {
+	if err := validateRepositoryScope(scope); err != nil {
+		return "", err
+	}
+	return s.cachedToken(ctx, scope, scopeCacheKey(scope)+":actions-write", 0, "write")
+}
+
 // ActionsReadTokenForInstallation creates a repository-scoped Actions:read
 // token for a specific configured installation. It is used by diagnostics to
 // verify the installation ID stored on a RunnerHub pool.
@@ -103,7 +113,7 @@ func (s *GitHubAppTokenSource) ActionsReadTokenForInstallation(ctx context.Conte
 	if installationID <= 0 {
 		return "", errors.New("github installation id must be positive")
 	}
-	token, _, err := s.createInstallationToken(ctx, scope, installationID, 0, true)
+	token, _, err := s.createInstallationToken(ctx, scope, installationID, 0, "read")
 	return token, s.classifyInstallationTokenError(ctx, installationID, err)
 }
 
@@ -113,7 +123,7 @@ func (s *GitHubAppTokenSource) RepositoryActionsReadToken(ctx context.Context, i
 	if installationID <= 0 || repositoryID <= 0 {
 		return "", errors.New("github installation and repository ids must be positive")
 	}
-	token, _, err := s.createInstallationToken(ctx, core.GitHubScope{}, installationID, repositoryID, true)
+	token, _, err := s.createInstallationToken(ctx, core.GitHubScope{}, installationID, repositoryID, "read")
 	return token, s.classifyInstallationTokenError(ctx, installationID, err)
 }
 
@@ -149,14 +159,16 @@ func (s *GitHubAppTokenSource) token(ctx context.Context, scope core.GitHubScope
 	if err := core.ValidateGitHubScope(scope); err != nil {
 		return "", err
 	}
-	key := scopeCacheKey(scope)
+	key, actions := scopeCacheKey(scope), ""
 	if actionsRead {
-		key += ":actions-read"
+		key, actions = key+":actions-read", "read"
 	}
-	return s.cachedToken(ctx, scope, key, 0, actionsRead)
+	return s.cachedToken(ctx, scope, key, 0, actions)
 }
 
-func (s *GitHubAppTokenSource) cachedToken(ctx context.Context, scope core.GitHubScope, key string, explicitInstallation int64, actionsRead bool) (string, error) {
+// cachedToken limits the token to the given Actions access ("read" or "write"),
+// or leaves it with all of the App's permissions when actions is empty.
+func (s *GitHubAppTokenSource) cachedToken(ctx context.Context, scope core.GitHubScope, key string, explicitInstallation int64, actions string) (string, error) {
 	s.mu.Lock()
 	cached, ok := s.tokens[key]
 	s.mu.Unlock()
@@ -171,7 +183,7 @@ func (s *GitHubAppTokenSource) cachedToken(ctx context.Context, scope core.GitHu
 		if err != nil {
 			return "", err
 		}
-		token, expiresAt, err := s.createInstallationToken(ctx, scope, installationID, 0, actionsRead)
+		token, expiresAt, err := s.createInstallationToken(ctx, scope, installationID, 0, actions)
 		s.mu.Lock()
 		current := s.installationGen[scopeCacheKey(scope)] == generation
 		if current && err == nil {
@@ -224,14 +236,14 @@ func (s *GitHubAppTokenSource) installationID(ctx context.Context, scope core.Gi
 	return response.ID, s.installationGen[key], nil
 }
 
-func (s *GitHubAppTokenSource) createInstallationToken(ctx context.Context, scope core.GitHubScope, installationID, repositoryID int64, actionsRead bool) (string, time.Time, error) {
+func (s *GitHubAppTokenSource) createInstallationToken(ctx context.Context, scope core.GitHubScope, installationID, repositoryID int64, actions string) (string, time.Time, error) {
 	jwt, err := s.appJWT(ctx)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	body := map[string]any{}
-	if actionsRead {
-		body["permissions"] = map[string]string{"actions": "read"}
+	if actions != "" {
+		body["permissions"] = map[string]string{"actions": actions}
 	}
 	if repositoryID > 0 {
 		body["repository_ids"] = []int64{repositoryID}

@@ -52,7 +52,8 @@ printf 'package internal\nfunc  broken( ) {}\n' > internal/unrelated.go
 # Both direct and nested scale-set sources must be checked, not merely selected.
 for target in scaleset/root.go scaleset/nested/deep.go scaleset/nested/deeper/deepest.go "scaleset/with spaces/spaced file.go"; do
   printf 'package main\nfunc  broken( ) {}\n' > "$target"
-  if ! gofmt -l "${files[@]}" | grep -Fxq "$target"; then
+  unformatted="$(gofmt -l "${files[@]}")" # Captured first: grep -q may stop reading too early.
+  if ! grep -Fxq "$target" <<<"$unformatted"; then
     printf 'Formatting defect was not detected in %s\n' "$target" >&2
     exit 1
   fi

@@ -49,7 +49,11 @@ func (s *SQLite) ReleaseLostHostWorker(ctx context.Context, r LostWorkerRelease)
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_commands WHERE host_id=? AND worker_id=? AND command_type='create' AND attempts>0 AND acked_at IS NULL)`, host.ID, r.Before.ID).Scan(&attempted); err != nil {
 		return res, err
 	}
-	plan, ok := r.plan(&host, attempted)
+	listening, err := readListening(ctx, tx)
+	if err != nil {
+		return res, err
+	}
+	plan, ok := r.plan(&host, listening, attempted)
 	if !ok {
 		return res, nil
 	}

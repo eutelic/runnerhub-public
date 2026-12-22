@@ -75,7 +75,7 @@ type LostWorkerRelease struct {
 	// host. It must never expire other commands or abandon live workers.
 	QuarantineOnly bool
 	// LostBefore fences the release: the host must still be non-online and
-	// unseen since then.
+	// unseen since then, and the control plane listening since then.
 	LostBefore, Now time.Time
 }
 
@@ -129,7 +129,7 @@ func validateMergeTarget(old, target core.Host, now time.Time) error {
 // A full quarantine leaves the evidence on the worker itself, with no
 // deliverable commands. Once an admin makes room, only the transfer of that
 // existing reservation is allowed on a reconnected host.
-func (r LostWorkerRelease) plan(h *core.Host, attemptedOnHost bool) (LostWorkerReleaseResult, bool) {
+func (r LostWorkerRelease) plan(h *core.Host, listening core.Listening, attemptedOnHost bool) (LostWorkerReleaseResult, bool) {
 	w := r.Before
 	attempted := attemptedOnHost || w.UnconfirmedCreate
 	deferred := w.State != core.WorkerDeleted && !w.HostLostAt.IsZero()
@@ -144,7 +144,7 @@ func (r LostWorkerRelease) plan(h *core.Host, attemptedOnHost bool) (LostWorkerR
 		if h.LostCleanupFull() {
 			return LostWorkerReleaseResult{}, false
 		}
-	} else if h.State == core.HostOnline || h.LastSeenAt.IsZero() || h.LastSeenAt.After(r.LostBefore) {
+	} else if h.State == core.HostOnline || h.LastSeenAt.IsZero() || h.LastSeenAt.After(r.LostBefore) || listening.SinceAt(r.Now).After(r.LostBefore) {
 		return LostWorkerReleaseResult{}, false
 	}
 	after, quarantine := abandonWorker(w, attempted, r.Now)

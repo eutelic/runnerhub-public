@@ -21,6 +21,8 @@ type maintenanceSnapshot struct {
 	Generation    string `json:"generation"`
 	ActiveWorkers int    `json:"activeWorkers"`
 	Phase         string `json:"phase"`
+	// ReadinessSupported is absent, so false, before /readyz existed.
+	ReadinessSupported bool `json:"readinessSupported"`
 }
 
 // GitHub workflow clients never receive this trusted maintenance credential.
@@ -269,18 +271,29 @@ func (s *Service) runSelfRedeploy(parent context.Context, t Target, rec deployme
 		resumeBeforeRedeploy(err)
 		return
 	}
-	if err == nil && t.HealthURL != "" {
-		record("verifying", "Waiting for the updated RunnerHub health endpoint")
-		healthCtx, stopHealth := context.WithTimeout(ctx, t.Timeout())
-		err = s.waitForHealth(healthCtx, t.HealthURL)
-		stopHealth()
+	// Every check of the new control plane shares one t.Timeout(), as reserved
+	// by selfRedeployBudget.
+	verifyCtx, stopVerify := context.WithTimeout(ctx, t.Timeout())
+	defer stopVerify()
+	var proof readinessProof
+	if err == nil {
+		err = s.verifySelfRedeploy(verifyCtx, t, generation, &proof, record)
 	}
 	if err != nil {
 		record("recovery_required", "TrueNAS redeploy or health verification failed; admission remains paused: "+safeDetail(err))
 		return
 	}
-	record("resuming", "RunnerHub is healthy; checking maintenance generation before resuming admissions")
+	record("resuming", "RunnerHub is verified; checking maintenance generation before resuming admissions")
 	state, err := s.maintenanceCall(ctx, t, http.MethodGet, "/api/v1/maintenance", nil)
+	if err == nil && state.ReadinessSupported && !proof.ready {
+		// An older container answered until now; the new one must prove itself.
+		proof.supported = true
+		if err := s.waitForReadiness(verifyCtx, t, generation, &proof); err != nil {
+			record("recovery_required", "RunnerHub readiness verification failed; admission remains paused: "+safeDetail(err))
+			return
+		}
+		state, err = s.maintenanceCall(ctx, t, http.MethodGet, "/api/v1/maintenance", nil)
+	}
 	if err != nil || !state.Paused || state.Generation != generation || state.ActiveWorkers != 0 {
 		record("recovery_required", "Post-redeploy maintenance state is unverified; manual review required")
 		return
@@ -297,6 +310,121 @@ func (s *Service) runSelfRedeploy(parent context.Context, t Target, rec deployme
 		detail += "; deployed " + deployed + " instead of requested " + rec.Image
 	}
 	record("success", detail)
+}
+
+// readinessProof is what the control plane has shown since the update.
+type readinessProof struct {
+	supported bool // Something showed that it serves /readyz. Never cleared.
+	ready     bool // /readyz said ready.
+}
+
+// verifySelfRedeploy waits for the restarted control plane to be live, then ready.
+func (s *Service) verifySelfRedeploy(ctx context.Context, t Target, generation string, proof *readinessProof, record func(string, string)) error {
+	record("verifying", "Waiting for the updated RunnerHub to become healthy and ready")
+	if t.HealthURL != "" {
+		if err := s.waitForHealth(ctx, t.HealthURL); err != nil {
+			return err
+		}
+	}
+	return s.waitForReadiness(ctx, t, generation, proof)
+}
+
+// waitForReadiness polls until the control plane itself says it is ready. A
+// proxy's error, redirect or sign-in page is never taken as an answer.
+//
+// A control plane older than /readyz passes on its health check alone, but only
+// while nothing since the update has shown readiness support: its authenticated
+// maintenance answer lacks the capability and /readyz gives its plain 404. One
+// answer is not enough, as the old container may still be the one replying.
+func (s *Service) waitForReadiness(ctx context.Context, t Target, generation string, proof *readinessProof) error {
+	last := "/readyz did not answer; check the control container"
+	for {
+		state, stateErr := s.maintenanceCall(ctx, t, http.MethodGet, "/api/v1/maintenance", nil)
+		known := stateErr == nil && state.Paused && state.Generation == generation
+		proof.supported = proof.supported || (stateErr == nil && state.ReadinessSupported)
+		answer, err := s.readReadiness(ctx, t.MaintenanceURL+"/readyz")
+		proof.supported = proof.supported || (err == nil && answer.fromReadinessEndpoint())
+		switch {
+		case ctx.Err() != nil: // Keep the last real answer for the error.
+		case !known:
+			last = "its maintenance state could not be read (a different maintenance generation or none); check the control container log and any proxy"
+			if stateErr != nil {
+				last = "its maintenance state could not be read (" + safeDetail(stateErr) + "); check the control container log and any proxy"
+			}
+		case err != nil:
+		case answer.ready():
+			proof.ready = true
+			return nil
+		case answer.fromReadinessEndpoint():
+			last = "/readyz reports " + answer.status + "; see the readiness line in the control container log"
+		case answer.plain404 && !proof.supported:
+			log.Printf("self-redeploy: the control plane predates /readyz; relying on its health check")
+			return nil
+		case answer.plain404:
+			last = "/readyz returned HTTP 404 after RunnerHub showed that it supports readiness"
+		default:
+			last = fmt.Sprintf("/readyz returned HTTP %d that is not from RunnerHub; let a proxy pass /readyz without sign-in or redirects", answer.code)
+		}
+		if !sleepContext(ctx, 2*time.Second) {
+			return errors.New("RunnerHub is live but not confirmed ready: " + last)
+		}
+	}
+}
+
+type readinessAnswer struct {
+	code     int
+	status   string // Empty when the body is not a readiness answer.
+	plain404 bool   // What a RunnerHub without /readyz answers.
+}
+
+func (a readinessAnswer) ready() bool {
+	return a.code == http.StatusOK && a.status == "ready"
+}
+
+func (a readinessAnswer) fromReadinessEndpoint() bool {
+	return a.ready() || (a.code == http.StatusServiceUnavailable && (a.status == "starting" || a.status == "unready"))
+}
+
+func (s *Service) readReadiness(ctx context.Context, readyURL string) (readinessAnswer, error) {
+	client := http.Client{Timeout: 5 * time.Second}
+	if s.HTTPClient != nil {
+		client = *s.HTTPClient
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, readyURL, nil)
+	if err != nil {
+		return readinessAnswer{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return readinessAnswer{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return readinessAnswer{}, err
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(raw, &body) != nil {
+		body.Status = ""
+	}
+	return readinessAnswer{code: resp.StatusCode, status: body.Status,
+		// Go's own 404 with the header RunnerHub sets on every response. A
+		// proxy written in Go answers with the same text but not the header.
+		plain404: resp.StatusCode == http.StatusNotFound && strings.TrimSpace(string(raw)) == "404 page not found" &&
+			resp.Header.Get("X-Frame-Options") == "DENY"}, nil
+}
+
+// sleepContext reports false when ctx ended first.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 func (s *Service) drainSelfRedeploy(ctx context.Context, t Target, generation string, record func(string, string), resumeBeforeRedeploy func(error)) bool {

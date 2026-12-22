@@ -150,6 +150,22 @@ docker run --rm "${common_env[@]}" --entrypoint /bin/sh "$image" -c '
   exit 1
 }
 
+# The entrypoint must leave a configured snapshot directory alone, whether or
+# not it is suitable: only runnerhubd decides that.
+docker run --rm "${common_env[@]}" -e RUNNERHUB_BACKUP_ENABLED=false --entrypoint /bin/sh "$image" -c '
+  set -eu
+  printf "#!/bin/sh\n" > /usr/local/bin/runnerhubd
+  chmod 0755 /usr/local/bin/runnerhubd /data
+  mkdir -m 0755 /foreign && touch /foreign/file
+  for dir in /foreign /foreign/. /data/. /; do
+    RUNNERHUB_BACKUP_DIR="$dir" /usr/local/bin/runnerhub-control-entrypoint
+  done
+  [ "$(stat -c "%u %a" /foreign /foreign/file /data / | xargs)" = "0 755 0 644 10001 755 0 755" ]
+' || {
+  echo 'control entrypoint changed a configured snapshot directory' >&2
+  exit 1
+}
+
 # A private data directory must work with the App directory nested inside it, on
 # first start and restart, and must be handed back when a check stops startup.
 # Cover Docker's default capabilities and the reduced TrueNAS catalog set.

@@ -1,7 +1,10 @@
 runnerhub:
   enable_scaleset: true
   diagnostics_enabled: true
+  admission_fairness: true
+  database_snapshots: true
   stuck_job_watchdog: dry-run
+  metrics_key: catalog-ci-metrics-key-0123456789
 
 github:
   enabled: true
@@ -42,6 +45,16 @@ github:
     LMg5o92fYhR1solp+kzDSSaV
     -----END PRIVATE KEY-----
   public_url: http://127.0.0.1:30551
+
+alerts:
+  enabled: true
+  webhook_url: https://alerts.invalid/catalog-ci
+  format: json
+  token: catalog-ci-token
+  signing_secret: catalog-ci-signing-secret
+  min_severity: critical
+  delay_minutes: 10
+  allow_http: false
 
 network:
   web_port:

@@ -31,6 +31,9 @@ type Reconciler struct {
 	DeleteResultRetention time.Duration
 	DeleteResultMaxRows   int
 	Now                   func() time.Time
+	// Progress, if set, is called after each completed step of a tick, so a
+	// slow GitHub does not look like a stalled loop.
+	Progress func()
 
 	githubPollMu          sync.Mutex
 	githubLastPoll        map[string]time.Time
@@ -180,6 +183,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	}
 }
 
+func (r *Reconciler) progressed() {
+	if r.Progress != nil {
+		r.Progress()
+	}
+}
+
 func (r *Reconciler) Once(ctx context.Context) error {
 	if r.Now == nil {
 		r.Now = time.Now
@@ -210,6 +219,7 @@ func (r *Reconciler) Once(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.progressed()
 	r.pruneGitHubPoll(r.Now())
 	if err := r.releaseLostHostWorkers(ctx, workers); err != nil {
 		log.Printf("reconcile: release lost-host workers: %v", err)
@@ -232,6 +242,7 @@ func (r *Reconciler) Once(ctx context.Context) error {
 				})
 			}
 		}
+		r.progressed()
 	}
 	r.pruneWorkerReconcileErrors(workers)
 	return r.reconcileDeletedGitHubRunners(ctx)
@@ -254,7 +265,7 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 		registrationGrace = time.Minute
 	}
 
-	if w.State == core.WorkerProvisioning && w.ProviderHandle == "" && now.Sub(w.UpdatedAt) > provisionTimeout {
+	if w.State == core.WorkerProvisioning && w.ProviderHandle == "" && now.Sub(w.UpdatedAt) > provisionTimeout && r.heardFor(ctx, w.UpdatedAt, now) > provisionTimeout {
 		return r.failProvisioningTimeoutIfUnchanged(ctx, w, now)
 	}
 
@@ -410,8 +421,28 @@ func cleanupRetryDue(w *core.Worker, now time.Time) bool {
 	return w.CleanupRetry == nil || !now.Before(w.CleanupRetry.NextAttemptAt)
 }
 
+// createReader is an optional store extension.
+type createReader interface {
+	CreatePending(ctx context.Context, hostID, workerID string) (bool, error)
+}
+
 func (r *Reconciler) finishProviderCleanup(ctx context.Context, w *core.Worker, now time.Time) error {
-	if w.ProviderHandle == "" && core.CanTransitionWorker(w.State, core.WorkerDeleted) {
+	remove := w.ProviderHandle == "" && core.CanTransitionWorker(w.State, core.WorkerDeleted)
+	if remove && w.JobID != "" && r.heardFor(ctx, w.UpdatedAt, now) < r.hostLostAfter() {
+		// GitHub reported a job on this worker, so its container exists even if
+		// the host has not reported creating it. A deleted worker's create is
+		// never delivered again, which would leave the container behind. The
+		// outstanding create keeps the capacity reserved meanwhile. If no result
+		// arrives, deletion lets the create expire into the host's quarantine.
+		if creates, ok := r.Store.(createReader); ok {
+			pending, err := creates.CreatePending(ctx, w.HostID, w.ID)
+			if err != nil {
+				return err
+			}
+			remove = !pending
+		}
+	}
+	if remove {
 		deleted := *w
 		deleted.ConfirmProviderRemoval()
 		deleted.UpdatedAt = now.UTC()
