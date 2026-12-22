@@ -1,0 +1,88 @@
+runnerhub:
+  enable_scaleset: true
+  diagnostics_enabled: true
+  stuck_job_watchdog: dry-run
+
+github:
+  enabled: true
+  setup_method: existing
+  app_id: 123456789
+  client_id: Iv1.catalog-ci
+  app_slug: runnerhub-catalog-ci
+  client_secret: catalog-ci-client-secret
+  # Generated solely for catalog CI. This key has never been registered with
+  # GitHub and is intentionally public test material, not a credential.
+  private_key: |
+    -----BEGIN PRIVATE KEY-----
+    MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQChXel7BpMJjl4y
+    W1ijkgS/vlsNFTK88iJWkqFSyq5VwSUHeXcw/MCNPCsQrh6kb6Ho3z7Tb7EAvxpX
+    ZbWWP57xCL8aSRdpvpX58zrag1qPnGL/X/czeB/xwhUKeSufbBwQVIUzC566spd0
+    1iaoUKT1n2ZMq9YjLABt9fGOAgo9V/0E+cuZUlz19OFE2/VOclga/8nUJQsd3tKx
+    1kvbIhyQmZd6LL7YIczPZpfDNLKW4lIGybefAYL2nNmLRTHEvomfB22RA57vp0uG
+    P8KVyl3dUgKxh8AbvgyN1dEvFBa0jM+2w8yDd7w7dxKjPyrMh5QV/r7e2t5SSzlX
+    9/61foDlAgMBAAECggEAFgiBK1Oz+v+N/Bk96qOy8012GDy3P1Zeeuyti2TyVfI3
+    8KPUswMn9YDsLmxf8bruZCIrbWpYRE5TtfBE0Z2hQa8cjOXDBSTJTKY5+IEr+eT0
+    HYOIeOYjknqaLeJqout7j31C7Lve8gYVqRXelGfihkk8CicCZ64H5vvIfkfoBwUH
+    cEPczjQ9C5t1PqItroxn3cYsHl94fUvH0F//f0CxDM1PnwSIdskseHWzUp4dLkj6
+    wyvEXK6daQ1fnqEHPIgAUiFkjTuudBVwFUplAy3yTvPHFNwv8jlef3aV4NiQ8SPY
+    gX+MzTjvcUCFMdqePGarANAwo69mt7CgTkH5DgrGEQKBgQDcKCb79jFC0Tm0WRA9
+    9RkSOJTQnTWRXjXeNZ0ZLhJq0ArYsPnpqab5i/em29Po9rjMVCf/XSXthlTmUysg
+    MuWCzBG1kF3Xm/90/z+JsjteEOI69eeRTgw+1iXYX4kgKpO66ATB6XRyoz/056QD
+    p/DEGAdJEvuYAmDmJYgRlbAc7QKBgQC7o3hHUUe3St2fuRNiiJ8Fp21AO6c6ye/X
+    xcQbxJ1eFnxz2g8ED6o1EiL6cyjHU1hAlyrEIY9P0N5LlvKqLZzA5uhs0RRxo0Zz
+    erqGK/Pi3UUjiFLYo2cWSXGKBxKkq7yVzmMWFHo/7xlsIxZLSezs/KjRVOsXtPa6
+    C+/eBMps2QKBgAa5q0czJBoYbhzWQ6rA2/00gUdGJibEq/yXwq7MO3/LzykDbv72
+    UcV5wxzzxittrgN/5qDkZY419k366GxZYa13MmtLd7Job4tRaM16Blo/RcnrTSGh
+    MrqQrCNJ99RluJGTGOIbkZUW65M9qEL8VFyJJ1/SFqF0ISWmq9ttqS2ZAoGBAImf
+    iGSmlPc3Df5MfI9UrW40Msld93YDDssv3nqPZuzPiVBfq4vLAYgTWVxggpRP6PbW
+    6SMZikd8Zs8CU9HFyqchtW+6mkgO/WlNpukp66OFr2Q0ZK9Iih+qloAqV943qAYo
+    bjyPoGqsL/VEduGZwxC+8AM5SYUF0cD7aF9rHB1hAoGBAJA5BFmtZfO4s1I0Y0OP
+    CGwY0IhUW9Y2tXlWcNLTvSbCdHttEEtOtyUFNAGfSvEXMc02bpwE91E4xm0ljYX1
+    JKTtR+mZ+OhoW2ew9vXsee0RSaSx1Mr4hmbTnjbQVuxc/ghkbDN1+vEPFP2EdvXx
+    LMg5o92fYhR1solp+kzDSSaV
+    -----END PRIVATE KEY-----
+  public_url: http://127.0.0.1:30551
+
+network:
+  web_port:
+    bind_mode: published
+    port_number: 30551
+    host_ips:
+      - 127.0.0.1
+
+storage:
+  data:
+    type: host_path
+    host_path_config:
+      acl_enable: false
+      create_host_path: true
+      path: /opt/tests/mnt/runnerhub/data
+  agent_state:
+    type: host_path
+    host_path_config:
+      acl_enable: false
+      create_host_path: true
+      path: /opt/tests/mnt/runnerhub/agent-state
+  scaleset_state:
+    type: host_path
+    host_path_config:
+      acl_enable: false
+      create_host_path: true
+      path: /opt/tests/mnt/runnerhub/scaleset-state
+  secrets:
+    type: host_path
+    host_path_config:
+      acl_enable: false
+      create_host_path: true
+      path: /opt/tests/mnt/runnerhub/secrets
+  github_app:
+    type: host_path
+    host_path_config:
+      acl_enable: false
+      create_host_path: true
+      path: /opt/tests/mnt/runnerhub/github-app
+
+resources:
+  limits:
+    cpus: 2
+    memory: 2048

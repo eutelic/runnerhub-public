@@ -1,0 +1,210 @@
+package stuckjobs
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/store"
+)
+
+var t0 = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+const brokerID = "11111111-2222-3333-4444-555555555555"
+
+func testPool() core.RunnerPool {
+	return core.RunnerPool{
+		ID: "p1", Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: "o", Repository: "r"},
+		ScaleSetName: "linux-small", Labels: []string{"linux-small"}, MaxConcurrency: 2,
+		Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30},
+	}
+}
+
+func testHost() core.Host {
+	return core.Host{
+		ID: "h1", Name: "h1", Provider: "docker", State: core.HostOnline, OS: "linux", LastSeenAt: t0,
+		Capacity: core.Resources{CPUMillis: 8000, MemoryBytes: 16 << 30, DiskBytes: 100 << 30},
+	}
+}
+
+func idleWorker() core.Worker {
+	return core.Worker{ID: "w", PoolID: "p1", State: core.WorkerReady, GitHubRunnerID: 5, RegistrationObserved: true,
+		RegisteredAt: t0.Add(-time.Hour), CreatedAt: t0.Add(-time.Hour)}
+}
+
+func TestCheckAssignment(t *testing.T) {
+	job := Job{RunID: 7, Attempt: 2, JobID: 42, Name: "build"}
+	busy := func(mod func(*core.Worker)) []core.Worker {
+		w := core.Worker{ID: "w", PoolID: "p1", State: core.WorkerBusy, JobID: brokerID, WorkflowRunID: 7, WorkflowRunAttempt: 2, Repository: "O/R", JobName: "Build"}
+		mod(&w)
+		return []core.Worker{w}
+	}
+	cases := []struct {
+		name    string
+		workers []core.Worker
+		spare   bool
+		want    bool
+	}{
+		{"no workers", nil, true, false},
+		{"no spare capacity", nil, false, true},
+		{"bound by name", busy(func(*core.Worker) {}), true, true},
+		{"bound, attempt unknown", busy(func(w *core.Worker) { w.WorkflowRunAttempt = 0 }), true, true},
+		{"bound to older attempt", busy(func(w *core.Worker) { w.WorkflowRunAttempt = 1 }), true, false},
+		{"bound to other run", busy(func(w *core.Worker) { w.WorkflowRunID = 8 }), true, false},
+		{"bound by job ID", busy(func(w *core.Worker) { w.GitHubJobID = "42"; w.JobName = "x" }), true, true},
+		{"same name, other job ID", busy(func(w *core.Worker) { w.GitHubJobID = "43" }), true, false},
+		{"terminal worker", busy(func(w *core.Worker) { w.State = core.WorkerFailed }), true, false},
+		{"fresh starter", []core.Worker{{ID: "w", PoolID: "p1", State: core.WorkerStarting, CreatedAt: t0.Add(-time.Minute)}}, true, true},
+		{"other pool starter", []core.Worker{{ID: "w", PoolID: "p2", State: core.WorkerStarting, CreatedAt: t0}}, true, false},
+		{"slow starter fills pool", []core.Worker{{ID: "w", PoolID: "p1", State: core.WorkerProvisioning, CreatedAt: t0.Add(-6 * time.Minute)}}, false, true},
+		{"stale idle runner fills pool", []core.Worker{idleWorker()}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CheckAssignment(job, "o/r", testPool(), tc.workers, tc.spare, t0, 5*time.Minute); got.Assigned != tc.want {
+				t.Fatalf("assigned=%v (%s), want %v", got.Assigned, got.Reason, tc.want)
+			}
+		})
+	}
+}
+
+type fakeStore struct {
+	pools    []core.RunnerPool
+	hosts    []core.Host
+	workers  []core.Worker
+	paused   bool
+	audit    []core.AuditEvent
+	auditErr error
+}
+
+func (f *fakeStore) ListPools(context.Context) ([]core.RunnerPool, error) { return f.pools, nil }
+func (f *fakeStore) PlacementSnapshot(context.Context) ([]core.Host, []core.Worker, error) {
+	return f.hosts, f.workers, nil
+}
+func (f *fakeStore) GetMaintenance(context.Context) (store.MaintenanceState, error) {
+	return store.MaintenanceState{Paused: f.paused}, nil
+}
+func (f *fakeStore) AppendAudit(_ context.Context, e core.AuditEvent) error {
+	if f.auditErr != nil {
+		return f.auditErr
+	}
+	f.audit = append(f.audit, e)
+	return nil
+}
+
+type fakeGitHub struct {
+	jobs    []githubrunner.QueuedWorkflowJob
+	err     error
+	calls   int
+	offsets []int
+	during  func()
+}
+
+func (f *fakeGitHub) ListQueuedWorkflowJobs(_ context.Context, _ core.GitHubScope, _ time.Time, offset int) ([]githubrunner.QueuedWorkflowJob, int, error) {
+	f.calls++
+	f.offsets = append(f.offsets, offset)
+	if f.during != nil {
+		f.during()
+	}
+	return f.jobs, offset + 10, f.err
+}
+
+func queued(id int64, age time.Duration, labels ...string) githubrunner.QueuedWorkflowJob {
+	return githubrunner.QueuedWorkflowJob{
+		WorkflowJob: githubrunner.WorkflowJob{ID: id, Name: "build", Status: "queued", Labels: labels, CreatedAt: t0.Add(-age)},
+		RunID:       7, RunAttempt: 1,
+	}
+}
+
+func newWatchdog() (*Watchdog, *fakeStore, *fakeGitHub) {
+	st := &fakeStore{pools: []core.RunnerPool{testPool()}, hosts: []core.Host{testHost()}}
+	gh := &fakeGitHub{jobs: []githubrunner.QueuedWorkflowJob{queued(1, 10*time.Minute, "linux-small")}}
+	return &Watchdog{Store: st, GitHub: gh, Now: func() time.Time { return t0 }}, st, gh
+}
+
+func TestWatchdogAuditsStuckJobOnce(t *testing.T) {
+	w, st, gh := newWatchdog()
+	gh.jobs = append(gh.jobs, queued(2, time.Minute, "linux-small"), queued(3, time.Hour, "gpu"))
+	for range 2 {
+		found, err := w.Once(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(found) != 1 || found[0].Job.JobID != 1 {
+			t.Fatalf("want only job 1, got %+v", found)
+		}
+	}
+	if len(st.audit) != 1 || st.audit[0].Result != "dry_run_retrigger" || st.audit[0].ResourceID != "o/r#1" {
+		t.Fatalf("want one audit event, got %+v", st.audit)
+	}
+	if gh.offsets[0] != 0 || gh.offsets[1] != 10 {
+		t.Fatalf("offset not carried between scans: %v", gh.offsets)
+	}
+}
+
+func TestWatchdogDoesNotFlagJobsItShouldNot(t *testing.T) {
+	cases := map[string]func(*fakeStore, *fakeGitHub){
+		"no online host":      func(st *fakeStore, _ *fakeGitHub) { st.hosts = nil },
+		"host full":           func(st *fakeStore, _ *fakeGitHub) { st.hosts[0].Capacity.CPUMillis = 500 },
+		"maintenance":         func(st *fakeStore, _ *fakeGitHub) { st.paused = true },
+		"pool disabled":       func(st *fakeStore, _ *fakeGitHub) { st.pools[0].ScaleSetDisabled = true },
+		"workflow restricted": func(st *fakeStore, _ *fakeGitHub) { st.pools[0].AllowedWorkflows = []string{"x"} },
+		"worker created during GitHub read": func(st *fakeStore, gh *fakeGitHub) {
+			gh.during = func() {
+				st.workers = []core.Worker{{ID: "w", PoolID: "p1", State: core.WorkerRequested, CreatedAt: t0}}
+			}
+		},
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			w, st, gh := newWatchdog()
+			setup(st, gh)
+			if found, err := w.Once(context.Background()); err != nil || len(found) != 0 {
+				t.Fatalf("found=%+v err=%v, want none", found, err)
+			}
+		})
+	}
+}
+
+func TestWatchdogRetriesFailedAudit(t *testing.T) {
+	w, st, _ := newWatchdog()
+	st.auditErr = errors.New("disk full")
+	if _, err := w.Once(context.Background()); !errors.Is(err, st.auditErr) {
+		t.Fatalf("audit failure not surfaced: %v", err)
+	}
+	st.auditErr = nil
+	if _, err := w.Once(context.Background()); err != nil || len(st.audit) != 1 {
+		t.Fatalf("audit not retried: err=%v audit=%+v", err, st.audit)
+	}
+}
+
+func TestWatchdogHonorsRateLimit(t *testing.T) {
+	w, _, gh := newWatchdog()
+	now := t0
+	w.Now = func() time.Time { return now }
+	gh.err = &githubrunner.QueueFailure{Code: "github-rate-limited", RetryAt: t0.Add(10 * time.Minute)}
+	if _, err := w.Once(context.Background()); err == nil {
+		t.Fatal("rate limit not reported")
+	}
+	gh.err = nil
+	_, _ = w.Once(context.Background())
+	if gh.calls != 1 {
+		t.Fatalf("scanned while rate limited: %d calls", gh.calls)
+	}
+	now = t0.Add(11 * time.Minute)
+	_, _ = w.Once(context.Background())
+	if gh.calls != 2 {
+		t.Fatalf("did not resume after retry time: %d calls", gh.calls)
+	}
+}
+
+func TestOrgPoolScansOnlyAllowlistedRepos(t *testing.T) {
+	org := core.GitHubScope{Kind: core.ScopeOrganization, Owner: "o"}
+	got := poolsByRepo([]core.RunnerPool{{ID: "org", Scope: org, AllowedRepositories: []string{"o/A"}}, {ID: "all", Scope: org}})
+	if len(got) != 1 || len(got["o/a"]) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+}

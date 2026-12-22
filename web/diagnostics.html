@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RunnerHub Diagnostics</title>
+  <link rel="icon" type="image/png" href="/runnerhub-logo.png">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand-lockup">
+      <img class="brand-mark" src="/runnerhub-logo.png" alt="" aria-hidden="true">
+      <div>
+        <h1>RunnerHub Diagnostics</h1>
+        <div class="muted">Redacted state and startup evidence for troubleshooting</div>
+      </div>
+    </div>
+    <div class="actions">
+      <a class="button secondary" href="/">Dashboard</a>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <h2>Why are jobs waiting?</h2>
+      <p class="muted">Read-only readiness hints from RunnerHub's listener and host status.
+      This is not a GitHub queue count or a guarantee that a runner can accept a particular job.
+      A healthy scale-set container means its manager process is alive; check the per-pool statuses below for listener readiness.
+      Refresh the support bundle to update these results.</p>
+      <div id="queue-readiness" aria-live="polite">Checking runner pools…</div>
+      <h3>Repository onboarding audit</h3>
+      <p class="muted">Shows installed repositories with missing standard pools, listener problems, or host blockers. This inventory cannot detect jobs queued for unsupported labels; use each repository’s Actions link to inspect job-specific requests. No repositories are connected automatically.</p>
+      <div id="repository-audit" aria-live="polite">Checking installed repositories…</div>
+      <h3>Cleanup evidence</h3>
+      <p class="muted">Process-local cleanup metrics reset when the controller restarts. Durable provider-delete reports show authenticated agent responses, not independent proof that Docker storage was reclaimed.</p>
+      <div id="cleanup-evidence" aria-live="polite">Checking cleanup evidence…</div>
+    </section>
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Investigate a workflow run</h2>
+          <div class="muted">Search recorded workers by repository, GitHub run URL or ID, runner label or name, workflow ref, or failure reason. Queued GitHub jobs without a created RunnerHub worker may not appear.</div>
+        </div>
+      </div>
+      <div class="repo-toolbar">
+        <label class="repo-search-label"><span class="muted small">Repository, run ID, or error</span>
+          <input type="search" id="incident-search" autocomplete="off" placeholder="repository, run URL/ID, runner label, or error">
+        </label>
+        <button type="button" id="incident-clear" class="secondary compact">Clear</button>
+      </div>
+      <div id="incident-results" aria-live="polite" class="incident-results"><div class="empty">Collecting worker evidence…</div></div>
+      <form id="job-trace-form" class="repo-toolbar">
+        <label class="repo-search-label"><span class="muted small">Trace a GitHub job ID (server-recorded lifecycle)</span>
+          <input type="search" id="job-trace-id" autocomplete="off" inputmode="numeric" placeholder="GitHub job ID">
+        </label>
+        <button type="submit" class="secondary compact">Trace job</button>
+      </form>
+      <div id="job-trace-results" aria-live="polite"></div>
+    </section>
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>Support bundle</h2>
+          <div class="muted">Collects RunnerHub API state, recent audit events, runtime/listener status, and retained startup diagnostics. Secrets and job output are not intentionally included.</div>
+        </div>
+        <div class="actions">
+          <button id="refresh-bundle">Refresh bundle</button>
+          <button id="copy-bundle" class="secondary">Copy bundle</button>
+        </div>
+      </div>
+      <p class="muted">For clean pre-job container exits, set <code>RUNNERHUB_DIAGNOSTICS_ENABLED=true</code> on the agent service so the last 200 startup log lines are captured, redacted, and retained with the failed worker.</p>
+      <pre id="diag-status"></pre>
+      <textarea id="support-bundle" class="support-bundle" spellcheck="false" aria-label="RunnerHub support bundle"></textarea>
+    </section>
+  </main>
+  <script src="/queue-diagnostics.js" defer></script>
+  <script src="/incident-workbench.js" defer></script>
+  <script src="/job-timeline.js" defer></script>
+  <script src="/diagnostics.js" defer></script>
+</body>
+</html>

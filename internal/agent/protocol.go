@@ -1,0 +1,138 @@
+package agent
+
+import (
+	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/provider"
+	"time"
+)
+
+type EnrollRequest struct {
+	Name              string                `json:"name"`
+	Provider          string                `json:"provider"`
+	Capabilities      provider.Capabilities `json:"capabilities"`
+	AgentVersion      string                `json:"agentVersion"`
+	PlacementDomainID string                `json:"placementDomainId,omitempty"`
+}
+type EnrollResponse struct {
+	HostID              string `json:"hostId"`
+	AgentToken          string `json:"agentToken"`
+	PollIntervalSeconds int    `json:"pollIntervalSeconds"`
+}
+
+const ResourceAuditHeader = "X-RunnerHub-Host-Resource-Audit"
+
+// MachineFingerprintHeader is set on heartbeat responses by controllers that
+// accept Heartbeat.MachineFingerprints. Older controllers reject unknown
+// fields, so agents send fingerprints only after seeing it.
+const MachineFingerprintHeader = "X-RunnerHub-Machine-Fingerprint"
+
+// CommandConcurrencyHeader is set on heartbeat responses by controllers that
+// support batched command polling (limit and inspect_only query parameters)
+// and prioritized command leasing. Older controllers omit it.
+const CommandConcurrencyHeader = "X-RunnerHub-Command-Concurrency"
+
+type Heartbeat struct {
+	HostID        string                          `json:"hostId"`
+	At            time.Time                       `json:"at"`
+	AgentVersion  string                          `json:"agentVersion,omitempty"`
+	Capabilities  provider.Capabilities           `json:"capabilities"`
+	ResourceAudit *core.HostResourceAudit         `json:"resourceAudit,omitempty"`
+	Active        map[string]provider.WorkerState `json:"active,omitempty"`
+	// MachineFingerprints carries namespaced digests only, never raw IDs. It
+	// replaces the host's stored evidence on each heartbeat; an empty list
+	// means no trustworthy source (or the controller has not advertised
+	// MachineFingerprintHeader yet).
+	MachineFingerprints []core.MachineFingerprint `json:"machineFingerprints,omitempty"`
+}
+type CommandType string
+
+const (
+	CommandCreate          CommandType = "create"
+	CommandInspect         CommandType = "inspect"
+	CommandStop            CommandType = "stop"
+	CommandDelete          CommandType = "delete"
+	CommandUpdateAgent     CommandType = "update-agent"
+	CommandHostPortProbe   CommandType = "host-port-probe"
+	CommandHostDiagnostics CommandType = "host-diagnostics"
+)
+
+// AgentUpdateSpec is never an arbitrary Docker execution request. It is
+// generated only from a durable operation targeting the current host ID.
+// The host launcher must independently verify both pinned official images.
+type AgentUpdateSpec struct {
+	HostID         string `json:"hostId"`
+	OperationID    string `json:"operationId"`
+	TargetImage    string `json:"targetImage"`
+	TargetRevision string `json:"targetRevision"`
+	HelperImage    string `json:"helperImage"`
+}
+
+// HostPortProbeSpec asks the enrolled Docker host to check a single TCP
+// host-port mapping. It contains no shell command, image reference, or host
+// path supplied by the caller.
+type HostPortProbeSpec struct {
+	HostID string `json:"hostId"`
+	Port   int    `json:"port"`
+}
+
+type HostPortProbeResult struct {
+	Port   int    `json:"port"`
+	Status string `json:"status"`
+}
+
+// HostDiagnosticsSpec requests a fixed, read-only host capability and network
+// probe. It cannot select commands, images, paths, or network destinations.
+type HostDiagnosticsSpec struct {
+	HostID string `json:"hostId"`
+}
+
+type HostNetworkProbeResult struct {
+	Target         string `json:"target"`
+	Status         string `json:"status"`
+	DurationMillis int64  `json:"durationMillis"`
+}
+
+type HostDiagnosticsResult struct {
+	HostID       string                   `json:"hostId"`
+	ObservedAt   time.Time                `json:"observedAt"`
+	Capabilities provider.Capabilities    `json:"capabilities"`
+	Network      []HostNetworkProbeResult `json:"network"`
+}
+
+type Command struct {
+	LeaseAttempt    int                    `json:"leaseAttempt,omitempty"`
+	ID              string                 `json:"id"`
+	Type            CommandType            `json:"type"`
+	WorkerID        string                 `json:"workerId"`
+	Provider        string                 `json:"provider"`
+	Spec            *provider.WorkerSpec   `json:"spec,omitempty"`
+	Handle          *provider.WorkerHandle `json:"handle,omitempty"`
+	AgentUpdate     *AgentUpdateSpec       `json:"agentUpdate,omitempty"`
+	HostPortProbe   *HostPortProbeSpec     `json:"hostPortProbe,omitempty"`
+	HostDiagnostics *HostDiagnosticsSpec   `json:"hostDiagnostics,omitempty"`
+	CreatedAt       time.Time              `json:"createdAt"`
+}
+type CommandLeaseRenewal struct {
+	HostID    string `json:"hostId"`
+	CommandID string `json:"commandId"`
+	Attempt   int    `json:"attempt"`
+}
+
+type CommandResult struct {
+	CommandID string                 `json:"commandId"`
+	WorkerID  string                 `json:"workerId"`
+	OK        bool                   `json:"ok"`
+	Handle    *provider.WorkerHandle `json:"handle,omitempty"`
+	State     *provider.WorkerState  `json:"state,omitempty"`
+	// ProviderDeleteDurationNanos measures the agent-side provider Delete call only.
+	// Zero means unavailable (for example, an older agent); it does not imply success.
+	ProviderDeleteDurationNanos int64                  `json:"providerDeleteDurationNanos,omitempty"`
+	SafeError                   string                 `json:"safeError,omitempty"`
+	HostPortProbe               *HostPortProbeResult   `json:"hostPortProbe,omitempty"`
+	HostDiagnostics             *HostDiagnosticsResult `json:"hostDiagnostics,omitempty"`
+	At                          time.Time              `json:"at"`
+}
+type HostView struct {
+	Host         core.Host             `json:"host"`
+	Capabilities provider.Capabilities `json:"capabilities"`
+}

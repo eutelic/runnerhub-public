@@ -1,0 +1,1138 @@
+package githubauth
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eutelic/runnerhub/internal/auth"
+	"github.com/eutelic/runnerhub/internal/ownerclaim"
+)
+
+const (
+	sessionCookieName = "runnerhub_session"
+	sessionsFileName  = "github-sessions.json"
+	// OwnerFileName records the GitHub login that owns this RunnerHub. The
+	// dashboard GitHub App setup pre-creates it for the setup administrator.
+	OwnerFileName             = "github-owner"
+	apiVersion                = "2026-03-10"
+	persistentSessionLifetime = 90 * 24 * time.Hour
+	tokenRefreshSkew          = 5 * time.Minute
+	discoveryCacheTTL         = 60 * time.Second
+	discoveryFetchTimeout     = 30 * time.Second
+	tokenRefreshTimeout       = 30 * time.Second
+	tokenRefreshBackoff       = 30 * time.Second
+	// maxDiscoveryPages bounds pagination (100 items/page) per discovery list.
+	maxDiscoveryPages = 50
+	// repositoriesPage is the dashboard view listing connected repositories.
+	repositoriesPage = "/#repositories-section"
+)
+
+type Config struct {
+	ClientID     string
+	ClientSecret string
+	AppSlug      string
+	PublicURL    string
+	APIURL       string
+	StateDir     string
+	HTTPClient   *http.Client
+	QueueTokens  QueueTokenSource
+	// BindingDir holds the owner binding written with a dashboard-created
+	// App's credentials (see package ownerclaim). RequireBinding makes a
+	// missing binding fail closed: set it only for such Apps. Operator-
+	// configured Apps leave it false, which keeps first-sign-in ownership an
+	// explicit property of that configuration.
+	BindingDir     string
+	RequireBinding bool
+}
+
+type Manager struct {
+	clientID     string
+	clientSecret string
+	appSlug      string
+	publicURL    *url.URL
+	apiURL       *url.URL
+	stateDir     string
+	http         *http.Client
+	queueTokens  QueueTokenSource
+
+	ownershipMu    sync.Mutex // serializes owner, binding and claim file transactions
+	bindingDir     string
+	requireBinding bool
+	authorizeAdmin func(string) bool
+
+	mu       sync.Mutex
+	states   map[string]loginState
+	confirms map[string]ownerConfirmation
+	sessions map[string]session
+	// refreshing dedupes concurrent token refreshes per session id;
+	// refreshBackoff suppresses retries after a failed refresh;
+	// persistDirty means the on-disk sessions file is behind memory.
+	refreshing     map[string]*refreshFlight
+	refreshBackoff map[string]time.Time
+	persistDirty   bool
+
+	discoveryMu          sync.Mutex
+	installationsCache   map[string]installationCacheEntry
+	repositoriesCache    map[string]repositoryCacheEntry
+	installationsPending map[string]*installationFlight
+	repositoriesPending  map[string]*repositoryFlight
+	// discoveryGen fences in-flight discovery: invalidateDiscovery bumps it so
+	// flights started earlier are neither joined nor cached.
+	discoveryGen map[string]uint64
+}
+
+type refreshFlight struct {
+	done chan struct{}
+}
+
+// SetAdminAuthorizer enables admin-key claim reissue: ok reports whether a
+// presented key is a RunnerHub admin key. Without it reissue is disabled.
+func (m *Manager) SetAdminAuthorizer(ok func(adminKey string) bool) {
+	m.mu.Lock()
+	m.authorizeAdmin = ok
+	m.mu.Unlock()
+}
+
+type session struct {
+	Login            string    `json:"login"`
+	Token            string    `json:"token"`
+	RefreshToken     string    `json:"refreshToken,omitempty"`
+	CSRF             string    `json:"csrf"`
+	ExpiresAt        time.Time `json:"expiresAt"`
+	TokenExpiresAt   time.Time `json:"tokenExpiresAt,omitempty"`
+	RefreshExpiresAt time.Time `json:"refreshExpiresAt,omitempty"`
+}
+
+type persistedSessions struct {
+	Version  int                `json:"version"`
+	Sessions map[string]session `json:"sessions"`
+}
+
+type oauthTokens struct {
+	AccessToken      string
+	RefreshToken     string
+	AccessExpiresAt  time.Time
+	RefreshExpiresAt time.Time
+}
+
+type oauthTokenResponse struct {
+	AccessToken           string `json:"access_token"`
+	ExpiresIn             int64  `json:"expires_in"`
+	RefreshToken          string `json:"refresh_token"`
+	RefreshTokenExpiresIn int64  `json:"refresh_token_expires_in"`
+	Error                 string `json:"error"`
+	Description           string `json:"error_description"`
+}
+
+type Installation struct {
+	ID                int64  `json:"id"`
+	Account           string `json:"account"`
+	AccountType       string `json:"accountType,omitempty"`
+	ActionsPermission string `json:"actionsPermission,omitempty"`
+	PermissionsKnown  bool   `json:"permissionsKnown,omitempty"`
+}
+
+type ConnectedRepository struct {
+	ID                int64  `json:"id"`
+	FullName          string `json:"fullName"`
+	Private           bool   `json:"private"`
+	DefaultBranch     string `json:"defaultBranch"`
+	InstallationID    int64  `json:"installationId"`
+	Account           string `json:"account"`
+	AccountType       string `json:"accountType,omitempty"`
+	ActionsPermission string `json:"actionsPermission,omitempty"`
+	PermissionsKnown  bool   `json:"permissionsKnown,omitempty"`
+}
+
+type installationCacheEntry struct {
+	Items     []Installation
+	ExpiresAt time.Time
+}
+
+type repositoryCacheEntry struct {
+	Items     []ConnectedRepository
+	ExpiresAt time.Time
+}
+
+type installationFlight struct {
+	gen   uint64
+	done  chan struct{}
+	items []Installation
+	err   error
+}
+
+type repositoryFlight struct {
+	gen   uint64
+	done  chan struct{}
+	items []ConnectedRepository
+	err   error
+}
+
+type Status struct {
+	Enabled       bool   `json:"enabled"`
+	Authenticated bool   `json:"authenticated"`
+	User          string `json:"user,omitempty"`
+	CSRF          string `json:"csrf,omitempty"`
+	InstallURL    string `json:"installUrl,omitempty"`
+}
+
+func New(c Config) (*Manager, error) {
+	if strings.TrimSpace(c.ClientID) == "" {
+		return nil, errors.New("github auth client id is required")
+	}
+	if strings.TrimSpace(c.ClientSecret) == "" {
+		return nil, errors.New("github auth client secret is required")
+	}
+	if strings.TrimSpace(c.AppSlug) == "" {
+		return nil, errors.New("github app slug is required")
+	}
+	publicURL, err := url.Parse(strings.TrimRight(c.PublicURL, "/"))
+	if err != nil || publicURL.Scheme == "" || publicURL.Host == "" {
+		return nil, errors.New("runnerhub public URL is invalid")
+	}
+	apiRaw := strings.TrimSpace(c.APIURL)
+	if apiRaw == "" {
+		apiRaw = "https://api.github.com"
+	}
+	apiURL, err := url.Parse(strings.TrimRight(apiRaw, "/"))
+	if err != nil || apiURL.Scheme == "" || apiURL.Host == "" {
+		return nil, errors.New("github API URL is invalid")
+	}
+	stateDir := strings.TrimSpace(c.StateDir)
+	if stateDir == "" {
+		stateDir = "."
+	}
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	m := &Manager{
+		clientID:             strings.TrimSpace(c.ClientID),
+		clientSecret:         strings.TrimSpace(c.ClientSecret),
+		appSlug:              strings.TrimSpace(c.AppSlug),
+		publicURL:            publicURL,
+		apiURL:               apiURL,
+		stateDir:             stateDir,
+		http:                 client,
+		queueTokens:          c.QueueTokens,
+		bindingDir:           strings.TrimSpace(c.BindingDir),
+		requireBinding:       c.RequireBinding,
+		states:               map[string]loginState{},
+		confirms:             map[string]ownerConfirmation{},
+		sessions:             map[string]session{},
+		installationsCache:   map[string]installationCacheEntry{},
+		repositoriesCache:    map[string]repositoryCacheEntry{},
+		installationsPending: map[string]*installationFlight{},
+		repositoriesPending:  map[string]*repositoryFlight{},
+		discoveryGen:         map[string]uint64{},
+		refreshing:           map[string]*refreshFlight{},
+		refreshBackoff:       map[string]time.Time{},
+	}
+	if err := m.loadSessions(); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+type loginState struct {
+	expiresAt      time.Time
+	mcpRequest     string
+	workerApproval string
+	// setupReturn marks a sign-in begun by Setup, so it ends on the
+	// dashboard's repositories. It selects a fixed destination only and is
+	// never derived from the request's query.
+	setupReturn bool
+	// binding ties the OAuth transaction to the browser that began it: the
+	// same value is set in an HttpOnly cookie and must come back on the
+	// callback, so a state or code planted in another browser is rejected.
+	binding string
+}
+
+func (m *Manager) BeginLogin(w http.ResponseWriter, r *http.Request) {
+	requestID := r.URL.Query().Get("mcp_request")
+	if decoded, err := base64.RawURLEncoding.DecodeString(requestID); err != nil || len(decoded) != 24 {
+		requestID = ""
+	}
+	workerApprovalID := ""
+	if requestID == "" {
+		if id := r.URL.Query().Get("worker_approval"); auth.ValidWorkerApprovalID(id) {
+			workerApprovalID = id
+		}
+	}
+	m.startLogin(w, r, loginState{mcpRequest: requestID, workerApproval: workerApprovalID})
+}
+
+// startLogin begins an OAuth transaction bound to this browser. pending says
+// where the sign-in ends; its expiry and binding are set here.
+func (m *Manager) startLogin(w http.ResponseWriter, r *http.Request, pending loginState) {
+	state, err := randomToken(32)
+	if err != nil {
+		http.Error(w, "could not start github login", http.StatusInternalServerError)
+		return
+	}
+	binding, err := randomToken(32)
+	if err != nil {
+		http.Error(w, "could not start github login", http.StatusInternalServerError)
+		return
+	}
+	m.mu.Lock()
+	now := time.Now()
+	for id, old := range m.states {
+		if !now.Before(old.expiresAt) {
+			delete(m.states, id)
+		}
+	}
+	pending.expiresAt, pending.binding = now.Add(10*time.Minute), binding
+	m.states[state] = pending
+	m.mu.Unlock()
+	m.setScopedCookie(w, oauthBindingCookie, binding, int((10 * time.Minute).Seconds()), http.SameSiteLaxMode)
+
+	q := url.Values{}
+	q.Set("client_id", m.clientID)
+	q.Set("redirect_uri", m.callbackURL())
+	q.Set("state", state)
+	q.Set("prompt", "select_account")
+	http.Redirect(w, r, "https://github.com/login/oauth/authorize?"+q.Encode(), http.StatusFound)
+}
+
+func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
+	state := strings.TrimSpace(r.URL.Query().Get("state"))
+	code := strings.TrimSpace(r.URL.Query().Get("code"))
+	pending, valid := m.consumeState(state)
+	bound := m.bindingMatches(r, pending)
+	m.clearScopedCookie(w, oauthBindingCookie)
+	if state == "" || code == "" || !valid || !bound {
+		http.Error(w, "invalid or expired github login state", http.StatusBadRequest)
+		return
+	}
+	tokens, err := m.exchangeCode(r, code)
+	if err != nil {
+		http.Error(w, "github login failed", http.StatusBadGateway)
+		return
+	}
+	login, err := m.githubLogin(r, tokens.AccessToken)
+	if err != nil {
+		http.Error(w, "github identity lookup failed", http.StatusBadGateway)
+		return
+	}
+	claimToken := m.claimCookie(r)
+	grant, err := m.ownershipFor(login, claimToken)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	if grant {
+		// Becoming owner is irreversible and the GitHub account may not be
+		// the one the operator expects: show it and require a CSRF-protected
+		// confirmation before anything is recorded or any session issued.
+		m.askOwnerConfirmation(w, login, tokens, pending)
+		return
+	}
+	m.finishLogin(w, r, login, tokens, pending)
+}
+
+// finishLogin creates the browser session for an authorized login.
+func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login string, tokens oauthTokens, pending loginState) {
+	if m.claimCookie(r) != "" {
+		// The claim is single-use; never leave the token in the browser.
+		m.clearScopedCookie(w, ownerclaim.CookieName)
+	}
+	sid, err := randomToken(32)
+	if err != nil {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	csrf, err := randomToken(24)
+	if err != nil {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	expiresAt := time.Now().Add(persistentSessionLifetime)
+	if !tokens.RefreshExpiresAt.IsZero() && tokens.RefreshExpiresAt.Before(expiresAt) {
+		expiresAt = tokens.RefreshExpiresAt
+	} else if tokens.RefreshToken == "" && !tokens.AccessExpiresAt.IsZero() && tokens.AccessExpiresAt.Before(expiresAt) {
+		expiresAt = tokens.AccessExpiresAt
+	}
+	s := session{
+		Login: login, Token: tokens.AccessToken, RefreshToken: tokens.RefreshToken, CSRF: csrf,
+		ExpiresAt: expiresAt, TokenExpiresAt: tokens.AccessExpiresAt, RefreshExpiresAt: tokens.RefreshExpiresAt,
+	}
+	m.mu.Lock()
+	m.sessions[sid] = s
+	persistErr := m.persistSessionsLocked()
+	if persistErr != nil {
+		delete(m.sessions, sid)
+	}
+	m.mu.Unlock()
+	if persistErr != nil {
+		http.Error(w, "could not persist github session", http.StatusInternalServerError)
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sid,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   strings.EqualFold(m.publicURL.Scheme, "https"),
+		SameSite: http.SameSiteLaxMode,
+		Expires:  expiresAt,
+		MaxAge:   int(time.Until(expiresAt).Seconds()),
+	})
+	destination := "/"
+	switch {
+	case pending.mcpRequest != "":
+		destination = "/mcp/connections?request=" + url.QueryEscape(pending.mcpRequest)
+	case pending.workerApproval != "":
+		destination = "/mcp/connections?worker_approval=" + url.QueryEscape(pending.workerApproval)
+	case pending.setupReturn:
+		// Another browser signed in as this account may have cached the
+		// installations from before this one was added.
+		m.invalidateDiscovery(login)
+		destination = repositoriesPage
+	}
+	http.Redirect(w, r, destination, http.StatusFound)
+}
+
+func (m *Manager) Install(w http.ResponseWriter, r *http.Request) {
+	if _, ok := m.sessionFor(r, false); !ok {
+		http.Redirect(w, r, "/auth/github/login", http.StatusFound)
+		return
+	}
+	target := "https://github.com/apps/" + url.PathEscape(m.appSlug) + "/installations/new"
+	http.Redirect(w, r, target, http.StatusFound)
+}
+
+// Setup is the App's Setup URL: GitHub sends the browser here after the App is
+// installed or its repository selection changes. Without a session it begins
+// the ordinary sign-in, ignoring every query parameter; the sign-in then lists
+// what the account can really access. Sign-in never returns here, so a browser
+// that loses its session cannot loop between RunnerHub and GitHub.
+func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
+	s, ok := m.sessionFor(r, false)
+	if !ok {
+		m.startLogin(w, r, loginState{setupReturn: true})
+		return
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("installation_id")), 10, 64)
+	if err != nil || id <= 0 {
+		http.Error(w, "invalid github installation id", http.StatusBadRequest)
+		return
+	}
+	m.invalidateDiscovery(s.Login)
+	installations, err := m.cachedInstallations(r.Context(), s)
+	var apiErr *githubAPIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+		// GitHub no longer accepts this session's token, for example because
+		// it belongs to a previous App: sign in again.
+		m.startLogin(w, r, loginState{setupReturn: true})
+		return
+	}
+	if err != nil {
+		http.Error(w, "could not verify github installation", http.StatusBadGateway)
+		return
+	}
+	found := false
+	for _, installation := range installations {
+		if installation.ID == id {
+			found = true
+			break
+		}
+	}
+	if !found {
+		http.Error(w, "github installation is not accessible to the signed-in user", http.StatusForbidden)
+		return
+	}
+	http.Redirect(w, r, repositoriesPage, http.StatusFound)
+}
+
+func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) {
+	s, ok := m.sessionFor(r, true)
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	_ = s
+	cookie, _ := r.Cookie(sessionCookieName)
+	var persistErr error
+	if cookie != nil {
+		m.mu.Lock()
+		delete(m.sessions, cookie.Value)
+		delete(m.refreshBackoff, cookie.Value)
+		persistErr = m.persistSessionsLocked()
+		m.mu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   strings.EqualFold(m.publicURL.Scheme, "https"),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+	if persistErr != nil {
+		http.Error(w, "could not persist github logout", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Manager) Authenticate(r *http.Request) (auth.Principal, bool) {
+	s, ok := m.sessionFor(r, r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions)
+	if !ok {
+		return auth.Principal{}, false
+	}
+	return auth.Principal{Name: "github:" + s.Login, Role: auth.RoleAdmin}, true
+}
+
+func (m *Manager) Status(r *http.Request) Status {
+	out := Status{Enabled: true, InstallURL: "/auth/github/install"}
+	if s, ok := m.sessionFor(r, false); ok {
+		out.Authenticated = true
+		out.User = s.Login
+		out.CSRF = s.CSRF
+	}
+	return out
+}
+
+func cloneInstallations(items []Installation) []Installation {
+	return append([]Installation(nil), items...)
+}
+
+func cloneRepositories(items []ConnectedRepository) []ConnectedRepository {
+	return append([]ConnectedRepository(nil), items...)
+}
+
+func discoveryKey(s session) string {
+	return strings.ToLower(strings.TrimSpace(s.Login))
+}
+
+func (m *Manager) invalidateDiscovery(login string) {
+	key := strings.ToLower(strings.TrimSpace(login))
+	m.discoveryMu.Lock()
+	m.discoveryGen[key]++
+	delete(m.installationsCache, key)
+	delete(m.repositoriesCache, key)
+	// Drop pending flights so new callers start a fresh one; the old leaders
+	// still finish for their existing waiters but can no longer cache.
+	delete(m.installationsPending, key)
+	delete(m.repositoriesPending, key)
+	m.discoveryMu.Unlock()
+}
+
+// detachedContext returns a context that survives ctx's cancellation (so one
+// client disconnecting cannot poison shared waiters) but is bounded. Call it
+// synchronously, before handing work to a goroutine.
+func detachedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), discoveryFetchTimeout)
+}
+
+func (m *Manager) cachedInstallations(ctx context.Context, s session) ([]Installation, error) {
+	key := discoveryKey(s)
+	now := time.Now()
+	m.discoveryMu.Lock()
+	if entry, ok := m.installationsCache[key]; ok && entry.ExpiresAt.After(now) {
+		items := cloneInstallations(entry.Items)
+		m.discoveryMu.Unlock()
+		return items, nil
+	}
+	pending, joined := m.installationsPending[key]
+	if !joined {
+		pending = &installationFlight{gen: m.discoveryGen[key], done: make(chan struct{})}
+		m.installationsPending[key] = pending
+		dctx, cancel := detachedContext(ctx)
+		go m.runInstallationFlight(dctx, cancel, key, s.Token, pending)
+	}
+	m.discoveryMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-pending.done:
+	}
+	return cloneInstallations(pending.items), pending.err
+}
+
+func (m *Manager) runInstallationFlight(ctx context.Context, cancel context.CancelFunc, key, token string, f *installationFlight) {
+	defer cancel()
+	items, err := m.installations(ctx, token)
+	m.discoveryMu.Lock()
+	f.items = cloneInstallations(items)
+	f.err = err
+	if m.installationsPending[key] == f {
+		delete(m.installationsPending, key)
+	}
+	if err == nil && m.discoveryGen[key] == f.gen {
+		m.installationsCache[key] = installationCacheEntry{Items: cloneInstallations(items), ExpiresAt: time.Now().Add(discoveryCacheTTL)}
+	}
+	close(f.done)
+	m.discoveryMu.Unlock()
+}
+
+func (m *Manager) cachedRepositories(ctx context.Context, s session) ([]ConnectedRepository, error) {
+	key := discoveryKey(s)
+	now := time.Now()
+	m.discoveryMu.Lock()
+	if entry, ok := m.repositoriesCache[key]; ok && entry.ExpiresAt.After(now) {
+		items := cloneRepositories(entry.Items)
+		m.discoveryMu.Unlock()
+		return items, nil
+	}
+	pending, joined := m.repositoriesPending[key]
+	if !joined {
+		pending = &repositoryFlight{gen: m.discoveryGen[key], done: make(chan struct{})}
+		m.repositoriesPending[key] = pending
+		dctx, cancel := detachedContext(ctx)
+		go m.runRepositoryFlight(dctx, cancel, key, s, pending)
+	}
+	m.discoveryMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-pending.done:
+	}
+	return cloneRepositories(pending.items), pending.err
+}
+
+func (m *Manager) runRepositoryFlight(ctx context.Context, cancel context.CancelFunc, key string, s session, f *repositoryFlight) {
+	defer cancel()
+	installations, err := m.cachedInstallations(ctx, s)
+	var items []ConnectedRepository
+	if err == nil {
+		for _, installation := range installations {
+			var repos []ConnectedRepository
+			repos, err = m.repositoriesForInstallation(ctx, s.Token, installation)
+			if err != nil {
+				break
+			}
+			items = append(items, repos...)
+		}
+	}
+	m.discoveryMu.Lock()
+	f.items = cloneRepositories(items)
+	f.err = err
+	if m.repositoriesPending[key] == f {
+		delete(m.repositoriesPending, key)
+	}
+	if err == nil && m.discoveryGen[key] == f.gen {
+		m.repositoriesCache[key] = repositoryCacheEntry{Items: cloneRepositories(items), ExpiresAt: time.Now().Add(discoveryCacheTTL)}
+	}
+	close(f.done)
+	m.discoveryMu.Unlock()
+}
+
+func (m *Manager) AccessibleInstallations(r *http.Request) ([]Installation, error) {
+	s, ok := m.sessionFor(r, false)
+	if !ok {
+		return nil, errors.New("github login required")
+	}
+	return m.cachedInstallations(r.Context(), s)
+}
+
+func (m *Manager) ConnectedRepositories(r *http.Request) ([]ConnectedRepository, error) {
+	s, ok := m.sessionFor(r, false)
+	if !ok {
+		return nil, errors.New("github login required")
+	}
+	return m.cachedRepositories(r.Context(), s)
+}
+
+func (m *Manager) ValidateRepository(r *http.Request, installationID int64, fullName string) (ConnectedRepository, error) {
+	repos, err := m.ConnectedRepositories(r)
+	if err != nil {
+		return ConnectedRepository{}, err
+	}
+	for _, repo := range repos {
+		if repo.InstallationID == installationID && strings.EqualFold(repo.FullName, strings.TrimSpace(fullName)) {
+			return repo, nil
+		}
+	}
+	return ConnectedRepository{}, errors.New("repository is not accessible through the selected github app installation")
+}
+
+func (m *Manager) callbackURL() string {
+	u := *m.publicURL
+	u.Path = strings.TrimRight(u.Path, "/") + "/auth/github/callback"
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func (m *Manager) sessionFor(r *http.Request, requireCSRF bool) (session, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return session{}, false
+	}
+	sid := cookie.Value
+	var s session
+	for {
+		var wait *refreshFlight
+		var ok, done bool
+		s, ok, wait, done = m.sessionStep(r, sid)
+		if !ok {
+			return session{}, false
+		}
+		if done {
+			break
+		}
+		select {
+		case <-r.Context().Done():
+			return session{}, false
+		case <-wait.done:
+		}
+	}
+	if requireCSRF {
+		csrf := r.Header.Get("X-RunnerHub-CSRF")
+		if s.CSRF == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(s.CSRF)) != 1 {
+			return session{}, false
+		}
+	}
+	return s, true
+}
+
+// sessionStep evaluates the session under m.mu without holding it across any
+// network call. done=true means s is usable; otherwise wait is another
+// request's in-flight refresh to wait for before re-evaluating.
+func (m *Manager) sessionStep(r *http.Request, sid string) (s session, ok bool, wait *refreshFlight, done bool) {
+	now := time.Now()
+	m.mu.Lock()
+	if m.persistDirty {
+		// A previous persist failed; retry so rotated tokens reach disk.
+		if err := m.persistSessionsLocked(); err != nil {
+			log.Printf("githubauth: retry persisting sessions failed: %v", err)
+		}
+	}
+	s, ok = m.sessions[sid]
+	if ok && now.After(s.ExpiresAt) {
+		m.dropSessionLocked(sid)
+		m.mu.Unlock()
+		return session{}, false, nil, true
+	}
+	if !ok {
+		m.mu.Unlock()
+		return session{}, false, nil, true
+	}
+	if s.TokenExpiresAt.IsZero() || !now.Add(tokenRefreshSkew).After(s.TokenExpiresAt) {
+		m.mu.Unlock()
+		return s, true, nil, true
+	}
+	canRefresh := s.RefreshToken != "" && (s.RefreshExpiresAt.IsZero() || now.Before(s.RefreshExpiresAt))
+	// Backoff only defers refresh while the access token is still valid; once it
+	// has expired, a refresh is the only way to keep the session.
+	tokenExpired := now.After(s.TokenExpiresAt)
+	if !canRefresh || (now.Before(m.refreshBackoff[sid]) && !tokenExpired) {
+		// Cannot (or should not yet) refresh: keep serving the old token only
+		// while it is still valid.
+		if tokenExpired {
+			m.dropSessionLocked(sid)
+			m.mu.Unlock()
+			return session{}, false, nil, true
+		}
+		m.mu.Unlock()
+		return s, true, nil, true
+	}
+	if flight, running := m.refreshing[sid]; running {
+		m.mu.Unlock()
+		return session{}, true, flight, false
+	}
+	flight := &refreshFlight{done: make(chan struct{})}
+	m.refreshing[sid] = flight
+	refreshToken := s.RefreshToken
+	m.mu.Unlock()
+
+	// Detached from this request: the refresh token rotates server-side, so a
+	// client disconnect must not abandon the response carrying the new one.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tokenRefreshTimeout)
+	tokens, refreshErr := m.refreshAccessToken(ctx, refreshToken)
+	cancel()
+
+	m.mu.Lock()
+	delete(m.refreshing, sid)
+	var result session
+	resultOK := false
+	if cur, exists := m.sessions[sid]; exists {
+		if refreshErr == nil {
+			cur.Token = tokens.AccessToken
+			if tokens.RefreshToken != "" {
+				cur.RefreshToken = tokens.RefreshToken
+			}
+			cur.TokenExpiresAt = tokens.AccessExpiresAt
+			if !tokens.RefreshExpiresAt.IsZero() {
+				cur.RefreshExpiresAt = tokens.RefreshExpiresAt
+			}
+			m.sessions[sid] = cur
+			delete(m.refreshBackoff, sid)
+			if !time.Now().Add(tokenRefreshSkew).Before(cur.TokenExpiresAt) {
+				// Short-lived token (expires_in <= skew): don't refresh again
+				// immediately; wait until half its lifetime has elapsed.
+				m.refreshBackoff[sid] = time.Now().Add(time.Until(cur.TokenExpiresAt) / 2)
+			}
+			result, resultOK = cur, true
+			if err := m.persistSessionsLocked(); err != nil {
+				// Memory has the rotated tokens; the next request retries.
+				log.Printf("githubauth: persisting refreshed session failed (will retry): %v", err)
+			}
+		} else {
+			m.refreshBackoff[sid] = time.Now().Add(tokenRefreshBackoff)
+			if time.Now().After(cur.TokenExpiresAt) {
+				// Refresh failed and the access token is dead: drop the session.
+				m.dropSessionLocked(sid)
+			} else {
+				result, resultOK = cur, true
+			}
+		}
+	}
+	close(flight.done)
+	m.mu.Unlock()
+	// Return the outcome directly rather than re-evaluating, so a short-lived
+	// token can never spin the refresh loop.
+	return result, resultOK, nil, true
+}
+
+// dropSessionLocked removes a session and its refresh bookkeeping.
+func (m *Manager) dropSessionLocked(sid string) {
+	delete(m.sessions, sid)
+	delete(m.refreshBackoff, sid)
+	if err := m.persistSessionsLocked(); err != nil {
+		log.Printf("githubauth: persisting session removal failed: %v", err)
+	}
+}
+
+func (m *Manager) consumeState(state string) (loginState, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	pending, ok := m.states[state]
+	delete(m.states, state)
+	return pending, ok && time.Now().Before(pending.expiresAt)
+}
+
+func (m *Manager) exchangeCode(r *http.Request, code string) (oauthTokens, error) {
+	body, _ := json.Marshal(map[string]string{
+		"client_id":     m.clientID,
+		"client_secret": m.clientSecret,
+		"code":          code,
+		"redirect_uri":  m.callbackURL(),
+	})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://github.com/login/oauth/access_token", bytes.NewReader(body))
+	if err != nil {
+		return oauthTokens{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	return m.doOAuthTokenRequest(req, "exchange")
+}
+
+func (m *Manager) refreshAccessToken(ctx context.Context, refreshToken string) (oauthTokens, error) {
+	form := url.Values{}
+	form.Set("client_id", m.clientID)
+	form.Set("client_secret", m.clientSecret)
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", refreshToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://github.com/login/oauth/access_token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return oauthTokens{}, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	return m.doOAuthTokenRequest(req, "refresh")
+}
+
+func (m *Manager) doOAuthTokenRequest(req *http.Request, operation string) (oauthTokens, error) {
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return oauthTokens{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return oauthTokens{}, fmt.Errorf("github oauth %s returned %d: %s", operation, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	var out oauthTokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return oauthTokens{}, err
+	}
+	if out.Error != "" {
+		return oauthTokens{}, fmt.Errorf("github oauth: %s: %s", out.Error, out.Description)
+	}
+	if strings.TrimSpace(out.AccessToken) == "" {
+		return oauthTokens{}, errors.New("github oauth returned an empty access token")
+	}
+	now := time.Now()
+	tokens := oauthTokens{AccessToken: strings.TrimSpace(out.AccessToken), RefreshToken: strings.TrimSpace(out.RefreshToken)}
+	if out.ExpiresIn > 0 {
+		tokens.AccessExpiresAt = now.Add(time.Duration(out.ExpiresIn) * time.Second)
+	}
+	if out.RefreshTokenExpiresIn > 0 {
+		tokens.RefreshExpiresAt = now.Add(time.Duration(out.RefreshTokenExpiresIn) * time.Second)
+	}
+	return tokens, nil
+}
+
+func (m *Manager) githubLogin(r *http.Request, token string) (string, error) {
+	var out struct {
+		Login string `json:"login"`
+	}
+	if err := m.apiGET(r, token, "/user", &out); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out.Login) == "" {
+		return "", errors.New("github returned an empty login")
+	}
+	return strings.TrimSpace(out.Login), nil
+}
+
+func (m *Manager) installations(ctx context.Context, token string) ([]Installation, error) {
+	var installations []Installation
+	for page := 1; ; page++ {
+		if page > maxDiscoveryPages {
+			return nil, fmt.Errorf("github installations exceed %d pages", maxDiscoveryPages)
+		}
+		var out struct {
+			Installations []struct {
+				ID          int64             `json:"id"`
+				Permissions map[string]string `json:"permissions"`
+				Account     struct {
+					Login string `json:"login"`
+					Type  string `json:"type"`
+				} `json:"account"`
+			} `json:"installations"`
+		}
+		if err := m.apiGETCtx(ctx, token, fmt.Sprintf("/user/installations?per_page=100&page=%d", page), &out); err != nil {
+			return nil, err
+		}
+		for _, item := range out.Installations {
+			if item.ID > 0 {
+				installations = append(installations, Installation{
+					ID:                item.ID,
+					Account:           item.Account.Login,
+					AccountType:       item.Account.Type,
+					ActionsPermission: item.Permissions["actions"],
+					PermissionsKnown:  item.Permissions != nil,
+				})
+			}
+		}
+		if len(out.Installations) < 100 {
+			break
+		}
+	}
+	return installations, nil
+}
+
+func (m *Manager) repositoriesForInstallation(ctx context.Context, token string, installation Installation) ([]ConnectedRepository, error) {
+	var all []ConnectedRepository
+	for page := 1; ; page++ {
+		if page > maxDiscoveryPages {
+			return nil, fmt.Errorf("github repositories for installation %d exceed %d pages", installation.ID, maxDiscoveryPages)
+		}
+		var out struct {
+			Repositories []struct {
+				ID            int64  `json:"id"`
+				FullName      string `json:"full_name"`
+				Private       bool   `json:"private"`
+				DefaultBranch string `json:"default_branch"`
+			} `json:"repositories"`
+		}
+		path := fmt.Sprintf("/user/installations/%d/repositories?per_page=100&page=%d", installation.ID, page)
+		if err := m.apiGETCtx(ctx, token, path, &out); err != nil {
+			return nil, err
+		}
+		for _, repo := range out.Repositories {
+			all = append(all, ConnectedRepository{
+				ID:                repo.ID,
+				FullName:          repo.FullName,
+				Private:           repo.Private,
+				DefaultBranch:     repo.DefaultBranch,
+				InstallationID:    installation.ID,
+				Account:           installation.Account,
+				AccountType:       installation.AccountType,
+				ActionsPermission: installation.ActionsPermission,
+				PermissionsKnown:  installation.PermissionsKnown,
+			})
+		}
+		if len(out.Repositories) < 100 {
+			break
+		}
+	}
+	return all, nil
+}
+
+// githubAPIError preserves safe API failure metadata for queue diagnostics.
+// Never persist Authorization or raw response bodies in this error.
+type githubAPIError struct {
+	StatusCode          int
+	Message             string
+	RequestID           string
+	AcceptedPermissions string
+	RateRemaining       string
+	RateReset           string
+	RetryAfter          string
+}
+
+func (e *githubAPIError) Error() string {
+	return fmt.Sprintf("github api returned %d: %s", e.StatusCode, e.Message)
+}
+
+// Keep only bounded, printable permission names and levels. This header is
+// diagnostic evidence from an upstream API, never an authorization grant.
+func safeAcceptedGitHubPermissions(raw string) string {
+	value := strings.TrimSpace(raw)
+	if len(value) > 160 {
+		return ""
+	}
+	for _, ch := range value {
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' ||
+			ch >= '0' && ch <= '9' || strings.ContainsRune("_-=,; .", ch) {
+			continue
+		}
+		return ""
+	}
+	return value
+}
+
+func (m *Manager) apiGET(r *http.Request, token, path string, out any) error {
+	return m.apiGETCtx(r.Context(), token, path, out)
+}
+
+func (m *Manager) apiGETCtx(ctx context.Context, token, path string, out any) error {
+	u := *m.apiURL
+	u.Path = strings.TrimRight(u.Path, "/") + strings.SplitN(path, "?", 2)[0]
+	if parts := strings.SplitN(path, "?", 2); len(parts) == 2 {
+		u.RawQuery = parts[1]
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-GitHub-Api-Version", apiVersion)
+	resp, err := m.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		var payload struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		message := strings.TrimSpace(payload.Message)
+		if message == "" {
+			message = http.StatusText(resp.StatusCode)
+		}
+		// GitHub's error message is untrusted: bound its length, never return the
+		// raw body (which may contain documentation URLs or other arbitrary data).
+		if len(message) > 240 {
+			message = message[:240]
+		}
+		requestID := strings.TrimSpace(resp.Header.Get("X-GitHub-Request-Id"))
+		if len(requestID) > 80 {
+			requestID = ""
+		}
+		return &githubAPIError{
+			StatusCode:          resp.StatusCode,
+			Message:             message,
+			RequestID:           requestID,
+			AcceptedPermissions: safeAcceptedGitHubPermissions(resp.Header.Get("X-Accepted-GitHub-Permissions")),
+			RateRemaining:       resp.Header.Get("X-RateLimit-Remaining"),
+			RateReset:           resp.Header.Get("X-RateLimit-Reset"),
+			RetryAfter:          resp.Header.Get("Retry-After"),
+		}
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (m *Manager) loadSessions() error {
+	path := filepath.Join(m.stateDir, sessionsFileName)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read github sessions: %w", err)
+	}
+	var persisted persistedSessions
+	if err := json.Unmarshal(data, &persisted); err != nil {
+		return fmt.Errorf("decode github sessions: %w", err)
+	}
+	now := time.Now()
+	for sid, s := range persisted.Sessions {
+		if strings.TrimSpace(sid) == "" || strings.TrimSpace(s.Login) == "" || strings.TrimSpace(s.Token) == "" || strings.TrimSpace(s.CSRF) == "" || !now.Before(s.ExpiresAt) {
+			continue
+		}
+		m.sessions[sid] = s
+	}
+	return nil
+}
+
+// persistSessionsLocked writes all sessions and records whether the file is
+// now behind memory so later requests can retry.
+func (m *Manager) persistSessionsLocked() error {
+	err := m.writeSessionsLocked()
+	m.persistDirty = err != nil
+	return err
+}
+
+func (m *Manager) writeSessionsLocked() error {
+	if err := os.MkdirAll(m.stateDir, 0o700); err != nil {
+		return fmt.Errorf("prepare github auth state: %w", err)
+	}
+	payload, err := json.Marshal(persistedSessions{Version: 1, Sessions: m.sessions})
+	if err != nil {
+		return fmt.Errorf("encode github sessions: %w", err)
+	}
+	tmp, err := os.CreateTemp(m.stateDir, ".github-sessions-*")
+	if err != nil {
+		return fmt.Errorf("create github sessions temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("secure github sessions temp file: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write github sessions: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync github sessions: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close github sessions: %w", err)
+	}
+	path := filepath.Join(m.stateDir, sessionsFileName)
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("replace github sessions: %w", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return fmt.Errorf("secure github sessions file: %w", err)
+	}
+	return nil
+}
+
+func randomToken(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}

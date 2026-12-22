@@ -1,0 +1,13 @@
+{
+  "targets": [
+    {
+      "id": "sample-app",
+      "repository": "eutelic/sample-app",
+      "app": "sample-app",
+      "image": "ghcr.io/eutelic/sample-app:latest",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "health_url": "http://TRUENAS_HOST:3001/health",
+      "timeout_seconds": 120
+    }
+  ]
+}

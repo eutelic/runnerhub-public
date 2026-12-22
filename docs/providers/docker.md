@@ -1,0 +1,241 @@
+# Docker provider
+
+The Docker provider is the default execution backend for trusted private repositories. It exposes two explicit isolation modes with different compatibility and security tradeoffs.
+
+## `container-trusted` — default
+
+This is the default and preferred mode when workflows do not require Docker container actions, service containers, or `container:` jobs.
+
+It uses exact container IDs, an image allowlist, resource limits, a tmpfs work directory, `no-new-privileges`, no published ports, and **no Docker socket inside the workflow runner**. JIT configuration is stored under a host-private `0700` worker directory. Before the worker starts, RunnerHub explicitly assigns the JIT file to the official runner identity (`1001:1001`) and makes it owner-read-only (`0400`) instead of relying on file-creation mode bits surviving host ACL inheritance. This is required on TrueNAS/ZFS datasets where inherited ACLs can narrow a requested mode such as `0444` to `0440`. The file is still bind-mounted read-only and `run.sh --jitconfig` consumes it inside the isolated worker container.
+
+The pool's `diskBytes` value is the **maximum tmpfs workdir size** in this mode. It is not charged against host filesystem capacity by the scheduler because Docker backs tmpfs with memory/swap and the runner container's memory cgroup remains the hard memory envelope. Disk-backed isolation modes continue to reserve host disk normally.
+
+Because the workflow runner has no Docker daemon, shell, JavaScript, and composite actions work but GitHub workflow features that require Docker do not.
+
+## `container-dind` — explicit trusted-workload opt-in
+
+GitHub self-hosted runners need Docker for Docker container actions, service containers, and containerized jobs. RunnerHub supports those features without mounting the TrueNAS/host Docker socket into workflow jobs by creating a **private Docker-in-Docker sidecar for each worker**.
+
+Enable it only for trusted workflows:
+
+```dotenv
+RUNNERHUB_POOL_ISOLATION=container-dind
+RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true
+```
+
+Both settings are required. The control plane rejects a DinD pool when privileged workers are disabled, and the Docker agent independently refuses and does not advertise `container-dind` unless the same privileged-worker flag is enabled on that host. This keeps a misconfigured control plane from silently turning a default Docker host into a privileged execution host.
+
+The private DinD daemon is started with Google's documented `mirror.gcr.io` Docker Hub cache as a registry mirror. Cached public Docker Hub pulls avoid Docker Hub pull-rate quota, while uncached images can fall back to Docker Hub.
+
+For every DinD worker, RunnerHub creates:
+
+- the normal ephemeral Actions runner container;
+- a separate `docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0` sidecar dedicated to that worker;
+- a private shared Unix-socket directory exposed to the runner as `DOCKER_HOST=unix:///var/run/docker.sock`;
+- shared work and runner-externals paths so the inner Docker daemon can launch GitHub container actions correctly;
+- a shared **runner network namespace** (`--network container:<runner-id>`) so service-container ports published by the inner Docker daemon are reachable from normal runner steps at the expected host-style addresses.
+
+The host's `/var/run/docker.sock` is still **not** mounted into the workflow runner or into nested workload containers.
+
+The sidecar is labeled with the exact RunnerHub worker/pool identity and its parent runner container ID. RunnerHub can therefore recover the sidecar for inspection/cleanup even if local worker-state files are missing. Because the DinD sidecar joins the runner's network namespace, cleanup stops/removes the sidecar **before** the runner container that owns that namespace.
+
+The DinD sidecar itself uses Docker `--privileged`. Docker treats privileged containers as highly elevated, so this is a materially weaker host-isolation boundary than `container-trusted`; it is not equivalent to a VM or microVM sandbox.
+
+The infrastructure image is configurable:
+
+```dotenv
+RUNNERHUB_DIND_IMAGE=docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
+```
+
+For reproducible installations, pin this to a tested Docker DinD version/digest rather than relying indefinitely on the moving tag.
+
+### Aggregate DinD resource budgets
+
+For `container-dind` workers, `RunnerPool.Resources` is the intended **total logical-worker CPU/RAM budget** when the Docker host passes RunnerHub's aggregate-cgroup capability probe.
+
+On a verified cgroup-v2 host using Docker's `systemd` or `cgroupfs` driver, RunnerHub:
+
+- creates a bounded parent cgroup or transient systemd slice for the logical worker, limiting CPU, memory and swap (swap is capped at the memory limit, matching Docker's per-container default; an unbounded swap limit fails verification);
+- launches both the Actions runner and privileged DinD sidecar with the same Docker `--cgroup-parent`;
+- verifies both outer containers use that parent;
+- launches a disposable nested container through the private DinD daemon during capability probing and requires it to remain below the bounded hierarchy (the sidecar, whose PID namespace contains the nested container, reports that container's actual cgroup and its inode; the agent requires the same cgroup, matched by inode, below the bounded parent in the host hierarchy. Namespace-relative paths can climb out with `/../`, so they are never trusted on their own);
+- samples aggregate CPU/RAM, memory peak, and cgroup OOM evidence from the logical-worker parent;
+- reserves one configured CPU/RAM envelope in scheduler capacity.
+
+For example, a publisher configured for 2.5 CPU and 8 GiB reserves 2.5 CPU / 8 GiB for one active verified worker and 5 CPU / 16 GiB for two active verified workers.
+
+When the probe fails, the Docker agent publishes a sanitized `docker.aggregate-fallback-reason` system tag. The dashboard shows it beside `legacy x2` after the agent reports its capabilities. A parent creation failure includes the failing stage and, when available, the cgroup control filename and kernel errno. For example, `parent_creation_failed (enable root controllers cgroup.subtree_control: errno 30, read-only file system)` identifies the controller write before the first worker cgroup is created.
+
+The capability is fail-closed. If RunnerHub cannot prove the supported cgroup-v2 hierarchy, cannot create/read the bounded parent, or cannot verify nested-container containment, the host does **not** advertise aggregate resource groups. DinD remains available there, but the scheduler keeps the legacy conservative two-envelope reservation. If an aggregate-marked running worker later loses access to its aggregate cgroup, RunnerHub fails that worker rather than silently falling back to unverified x1 accounting.
+
+Historical/fallback DinD jobs used independent per-container envelopes. RunnerHub therefore excludes those samples from the new DinD resource-learning cohort instead of attempting to reinterpret them as total-worker measurements.
+
+The Docker agent is trusted/root-equivalent infrastructure because it controls the host Docker socket. **Image-based deployments do not grant host-cgroup administration by default.** On `cgroupfs`-driver hosts an agent that cannot write the host hierarchy can opt in with `RUNNERHUB_DOCKER_BUDGET_CONTAINER=true`, so that Docker creates the bounded parent through a per-worker budget container (see below). The opt-in is off by default. An agent that is explicitly given a writable host cgroup-v2 hierarchy at `RUNNERHUB_CGROUP_ROOT`, the host cgroup namespace and the required host-cgroup privileges manages `/runnerhub/worker-*` itself instead. On `systemd`-driver hosts only a read-only host cgroup view is needed (see below). Without that setup, the probe must fail and the scheduler must keep the conservative two-envelope reservation. Do not enable a writable host-cgroup mount or `SYS_ADMIN` solely to make dashboard reservations look smaller; evaluate the added host privilege and verify the containment probe first. Workflow containers do not receive the host Docker socket or host cgroup mount.
+
+#### Systemd-driver hosts
+
+When Docker uses the `systemd` cgroup driver, the agent never writes cgroup files itself: a short-lived helper container chroots into the host root and runs `systemd-run` / `systemctl`, and PID 1 creates and limits the per-worker slice. The helper runs with `--pid host`: `systemctl`/`systemd-run` validate the private-bus peer with `SO_PEERCRED`, and from a private PID namespace PID 1 is invisible, so the call fails with `Failed to connect to system scope bus via local transport: No data available`, which surfaces as `parent_creation_failed (create systemd slice)`. Sharing the host PID namespace also lets this short-lived, network-less helper see host processes and signal them through Docker's default `CAP_KILL`; the trusted agent already holds equivalent host authority through the Docker socket and the helper's chroot into the host root.
+
+The agent still has to *read* the slice (`cpu.max`, `memory.max`, `memory.current`, `cpu.stat`, `memory.events`). With Docker's default private cgroup namespace it only sees its own subtree, so the probe then fails at `locate systemd slice`. On systemd hosts the minimum extra agent configuration is the host cgroup namespace with Docker's default **read-only** `/sys/fs/cgroup` mount (`cgroup: host` in Compose, `--cgroupns=host` for `docker run`); no writable cgroup mount or `SYS_ADMIN` is needed. Treat this as the explicit opt-in described above and verify the containment probe before relying on x1 accounting. A successful probe shows up as the `feature.aggregateResourceGroups` host feature and the `docker.aggregate-fallback-reason` tag disappears. The standalone agent updater preserves this configuration (host cgroup namespace, no added capabilities, no extra cgroup mount) when it recreates the agent.
+
+#### Cgroupfs-driver hosts: budget containers
+
+The stock TrueNAS Compose agent gets the Docker socket and a private, read-only cgroup namespace (Docker's default for an unprivileged container). It cannot create `/runnerhub/worker-*`; the first write fails with `parent_creation_failed (enable root controllers cgroup.subtree_control: errno 30, read-only file system)`.
+
+**Budget containers are an explicit opt-in.** Set `RUNNERHUB_DOCKER_BUDGET_CONTAINER=true` in the agent's environment. When the variable is unset or false, the agent behaves as before budget containers existed: it starts no budget container and keeps legacy x2 accounting with the host-cgroup fallback reason above. Enable it on a host only after recording the security decision and completing the acceptance checklist below on that host.
+
+With the opt-in set, the probe lets the Docker daemon, which already owns the host hierarchy, create the bounded parent instead:
+
+1. A per-worker **budget container** (`runnerhub-<worker>-budget`, label `io.runnerhub.role=budget`) is started from the pinned DinD image with `--cgroup-parent /runnerhub`, the worker's `--cpus` and `--memory`, `--network none`, `--read-only`, no mounts and `--oom-score-adj -1000`. Docker writes `cpu.max`, `memory.max` and `memory.swap.max` (equal to the memory limit, Docker's default) on its cgroup `/runnerhub/<budget container ID>`.
+2. Its only process moves itself into a `keeper` child cgroup, enables all available controllers in `cgroup.subtree_control` and sets `memory.oom.group=1`. Cgroup v2's no-internal-processes rule requires the limited cgroup to hold no processes before other cgroups can nest below it with controllers; the `docker:dind` entrypoint does the same inside every DinD sidecar. Writing its own cgroup namespace root needs Docker's writable cgroup mount, which Docker gives only to `--privileged` containers. The budget container is the only extra privileged container, and it has no network, no mounts and runs nothing but `sleep`.
+3. The runner and DinD sidecar are started with `--cgroup-parent /runnerhub/<budget container ID>`. The sidecar also gets an explicit `--cgroupns private`, never the daemon default, so its writable cgroup view and its nested containers stay below the budget cgroup. The kernel charges them and everything nested in the sidecar to, and caps them at, the budget container's limits. Each keeps its own per-container ceiling as a defensive bound.
+4. The agent reads the limits, usage and OOM counters with `docker exec` into the budget container, whose `/sys/fs/cgroup` is exactly the bounded parent. Before starting the runner it requires `cpu.max`, `memory.max` and `memory.swap.max` to be bounded by the requested envelope. After starting both containers it requires their cgroups to be populated directly below the budget cgroup. The capability probe additionally requires the nested sleeper's cgroup, matched by inode, to be `<sidecar ID>/<nested path>` below the budget cgroup.
+5. Deletion removes the sidecar, then the runner, then the budget container. Removing the budget container first would leave its still-limited cgroup directory behind until its children exit. Once started, the budget container is addressed only by the container ID recorded in the worker's marker, for every exec, inspect and removal; a different container that later takes the name never stands in for it. It is removed only after `docker inspect` confirms its `io.runnerhub.role=budget` and `io.runnerhub.worker` labels; a missing or foreign container is left alone. If removal fails, Delete returns an error and keeps the worker's local state for the retry. For a runner ID handle on a `cgroupfs` host, Delete can look up `runnerhub-<worker>-budget` by name when the worker marker is missing. With the opt-in off and no budget marker, Delete skips writing the handle-to-worker mapping and treats the lookup as best effort. It logs lookup errors and continues. It takes the worker ID from the sidecar's label when the runner and local state are gone. The Docker resource audit reports running budget containers without a live runner, ignoring ones younger than 10 minutes, as `orphanBudgetContainers`.
+
+The agent needs no writable cgroup mount, no `SYS_ADMIN`, no host cgroup namespace and no Compose change. Workflow processes cannot see or change the budget cgroup's limit files: the sidecar's cgroup namespace root is one level below it. Like the rest of `container-dind`, this is a resource budget for trusted workloads, not a sandbox. A privileged DinD sidecar can already escape to the host.
+
+After an agent crash, a replayed Create can reuse the running budget container with the recorded ID and ownership labels, along with the existing runner and sidecar. Before an ID has been recorded, the pending marker allows recovery by name and ownership labels. If the recorded keeper is missing or stopped, or if verification fails, the agent reports a failed Create with a deterministic cleanup handle and preserves the containers and marker for Delete. The controller queues Delete before acknowledging the failed Create. Delete uses the worker identity to find the owned runner and sidecar and uses the marker to release the keeper. A same-named replacement for a recorded keeper is left alone.
+
+On an aggregate OOM the group kill stops the runner, the sidecar and nested containers while the keeper survives, so the worker fails with OOM evidence. Usage is telemetry, so a failed budget read never fails a running worker by itself. Inspect checks the runner's state before treating a failed budget read as lost containment:
+
+- If the runner is not running, for example after a Docker daemon restart stopped all three containers, the runner's exit status decides the outcome and the host keeps advertising aggregate groups.
+- If Docker confirms the budget container is missing, stopped or not RunnerHub's, Inspect re-checks the runner. Only if the runner is still running does the worker fail, and the host stops advertising aggregate groups until the agent restarts.
+- Otherwise, including when Docker cannot answer, the limits are presumed in force. Inspect reports the worker as running with usage marked unavailable ("aggregate usage sample unavailable, retrying"). After 5 minutes of failed reads the detail becomes degraded ("aggregate usage unavailable for over 5m, budget container limits still enforced"); the worker is still not failed.
+
+Every budget `docker exec` times out after 15 seconds and each removal after 1 minute. A verified host shows `feature.aggregateResourceGroups` and the `docker.aggregate-mode=budget-container` tag. When both modes fail, the fallback reason lists both, for example `parent_creation_failed (...); budget_container_failed (delegate budget controllers)`.
+
+An even split of the envelope between the runner and the sidecar, with no shared parent, was rejected. It would make the 1x reservation honest only by halving the CPU and memory that a Docker build in the sidecar or the runner's own steps can use, and it would OOM jobs that previously fit.
+
+#### Diagnosing agent-managed `cgroupfs` parents
+
+The probe first reads `cgroup.controllers` in the agent's namespace and tries to enable `cpu` and `memory` in `cgroup.subtree_control` before creating `/runnerhub/worker-*`. These cgroup file operations run directly in the agent's mount and cgroup namespaces; the Docker socket only gives the agent access to Docker API operations. [Docker's default OCI mounts](https://github.com/moby/moby/blob/master/daemon/pkg/oci/defaults.go)
+
+Collect the deployed agent revision, namespace mode, explicit mounts and daemon settings with `scripts/collect-host-evidence.sh OUTPUT_DIRECTORY EXACT_AGENT_CONTAINER_NAME` on the physical host. Compare the cgroup mount and mount root visible to the agent in `/proc/self/mountinfo` with the daemon's host hierarchy. Use the detailed fallback from a fresh agent process to identify the failing operation. The older `parent_creation_failed` tag alone leaves the following cases unresolved.
+
+- **`EROFS` (read-only file system), `EACCES` or `EPERM`.** Expected for the stock agent; the opt-in budget-container mode above applies. If it is enabled and also fails, its `budget_container_failed (<stage>)` suffix names the stage. Otherwise check the agent's cgroup mount, host namespace alignment and permissions. An approved agent-managed `cgroupfs` deployment needs a trusted agent with permission to enable controllers at `RUNNERHUB_CGROUP_ROOT` and manage its `runnerhub` subtree. That subtree must resolve to the same host `/runnerhub` passed to Docker as part of `--cgroup-parent`.
+- **`EBUSY` on `cgroup.subtree_control`.** Check the target's `cgroup.procs`. A non-root domain cgroup needs an empty `cgroup.procs` before it can distribute domain controllers. Place the agent and other processes in separate leaf groups through the host's cgroup manager. The agent's private namespace root can correspond to a populated, non-root host cgroup.
+- **Missing CPU or memory controllers.** Check `cgroup.controllers` and ancestor `cgroup.subtree_control` files. The host's cgroup manager must distribute both controllers down to the RunnerHub parent. [Linux cgroup v2 controller rules](https://docs.kernel.org/admin-guide/cgroup-v2.html#controlling-controllers)
+
+Keep legacy x2 admission until a staging setup verifies the shared CPU and memory limit for the runner, DinD sidecar and nested workloads through load, cancellation, restart and cleanup. For budget containers this was exercised against a `cgroupfs` Docker 29 daemon from an agent with a read-only private cgroup namespace: the probe advertised the feature, four busy loops split across the runner and a nested container used 996 mCPU of a 1 CPU budget, a memory overrun triggered a group OOM kill with memory peaking at the 512 MiB budget and the keeper surviving, and deletion left no containers or cgroup directories. That run did not cover the TrueNAS daemon itself, real jobs, cancellation or daemon restart.
+
+Budget-container acceptance checklist, per host, before setting `RUNNERHUB_DOCKER_BUDGET_CONTAINER=true` in production:
+
+- [ ] The security decision accepting one extra privileged, network-less budget container per DinD worker is recorded.
+- [ ] Read-only evidence is captured with `scripts/collect-host-evidence.sh`: cgroup v2, the `cgroupfs` driver, the daemon's `cgroup-parent` and `default-cgroupns-mode`, no rootless mode or userns-remap, and the deployed agent image digest.
+- [ ] In staging with the opt-in set, the dashboard shows `aggregate (budget container)` and no `docker.aggregate-fallback-reason`.
+- [ ] CPU pressure split across the runner and nested containers stays at the single configured CPU budget.
+- [ ] A memory overrun produces a group OOM at the memory budget; the worker fails with OOM evidence and the budget container survives until Delete.
+- [ ] A real Docker build, service containers and a private-repository job succeed under the shared budget.
+- [ ] Cancelling a job, then restarting the agent and the Docker daemon, leaves no failed-closed flapping to x2 and no running `runnerhub-*-budget` containers or `/runnerhub/<id>` cgroup directories after cleanup. The resource audit's `orphanBudgetContainers` is 0.
+- [ ] Rollback is tested: unsetting the variable and restarting the agent returns the host to legacy x2 with the host-cgroup reason.
+
+DinD work and daemon storage remain bind-backed and are reserved against host disk capacity; hard aggregate per-worker disk quotas are not part of this CPU/RAM change. This remains a trusted-workload compatibility mode, not an untrusted-code sandbox.
+
+## Publisher runners
+
+RunnerHub can expose a second, repository-scoped runner class for Docker/image work without changing the normal `runnerhub` pool. In the dashboard, connect the repository normally, then enable **Publisher runner**. Publisher jobs use:
+
+```yaml
+runs-on: runnerhub-publisher
+```
+
+The publisher pool is always created with `container-dind`, a private Docker daemon, and a default concurrency of one. The normal `runnerhub` pool remains `container-trusted`.
+
+A registered idle publisher still occupies its full host reservation while it waits for an assignment. The scale-set listener queues excess idle runners for cleanup when GitHub demand and the pool's warm target allow it. On job completion or provider exit, a terminal worker leaves the pool concurrency count. Its host reservation lasts until the agent confirms provider deletion, including DinD sidecar cleanup. A failed GitHub deregistration is recorded by reconciliation and the provider cleanup can still proceed.
+
+Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support:
+
+```yaml
+x-runnerhub-config:
+  allow-privileged-workers: "true"
+```
+
+This setting permits creation of publisher pools; it does not make ordinary `runnerhub` workers privileged. Disabling a publisher pool removes it from dynamic scale-set configuration, stops its listener, and leaves the standard repository runner unchanged.
+
+Use publisher runners only for trusted private repositories. The DinD sidecar is privileged and remains a weaker isolation boundary than the standard pool.
+
+## Live DinD acceptance fixture
+
+`tests/fixtures/runner-dind-smoke.yml` is intended for the real GitHub/TrueNAS acceptance pass. It verifies:
+
+- the runner sees only the private Docker Unix socket;
+- the private Docker daemon is operational;
+- a GitHub Redis service container is actually reachable from a normal runner step on `127.0.0.1:6379`;
+- a `docker://` container action executes successfully.
+
+That live fixture complements provider unit tests for host gating, socket non-exposure, sidecar failure, orphan recovery, shared networking, and cleanup order.
+
+## Runner image refresh
+
+Ephemeral Docker workers use `docker run --pull always` by default, but the default runner reference is an **immutable digest pin**. Pulling `always` therefore refreshes the local cache without changing the selected runner identity. RunnerHub release validation advances that digest deliberately only after a real JIT acceptance run succeeds.
+
+Override the pull behavior only when image lifecycle is managed separately:
+
+```dotenv
+RUNNERHUB_DOCKER_PULL_POLICY=always   # default
+# RUNNERHUB_DOCKER_PULL_POLICY=missing
+# RUNNERHUB_DOCKER_PULL_POLICY=never
+```
+
+Production policy requires a digest-pinned runner image. Do not replace the default with a moving tag such as `:latest`; advance the tested digest and validate a real job before rolling it out.
+
+## Single-host Docker Compose
+
+The Compose stack under `deploy/docker/` starts the RunnerHub control plane, a trusted Docker host agent, and—under the `autoscale` profile—the outbound GitHub scale-set listener.
+
+From the repository root:
+
+```bash
+bash scripts/init-docker-env.sh
+```
+
+Fill in the GitHub App client ID, installation ID, absolute PEM path, and repository URL in `deploy/docker/.env`, then run:
+
+```bash
+bash scripts/start-docker.sh
+```
+
+The bootstrap starts control + agent, waits for the Docker host to become online, creates the repository-scoped pool, and then starts the scale-set listener. The control plane listens only on host loopback (`127.0.0.1:8080`) in this single-machine profile, so GitHub does not need inbound access to RunnerHub.
+
+The agent container mounts `/var/run/docker.sock` because the agent is trusted infrastructure that creates and deletes ephemeral worker containers. **The workflow worker containers do not receive the host Docker socket.** The agent also bind-mounts `/var/lib/runnerhub` at the same absolute path inside and outside the container; this is required because the host Docker daemon must resolve JIT/DinD bind paths created by the agent.
+
+Check the complete stack:
+
+```bash
+docker compose \
+  --env-file deploy/docker/.env \
+  -f deploy/docker/compose.yaml \
+  --profile autoscale ps
+```
+
+To stop it without deleting the persistent control-plane volume:
+
+```bash
+docker compose \
+  --env-file deploy/docker/.env \
+  -f deploy/docker/compose.yaml \
+  --profile autoscale down
+```
+
+See [`../QUICKSTART.md`](../QUICKSTART.md) for GitHub App permissions and the first automatic workflow.
+
+## Running the Docker agent under a dedicated systemd account
+
+For native agents serving trusted Docker workers, install the optional
+systemd drop-in at
+/etc/systemd/system/runnerhub-agent.service.d/docker-only.conf. Create the
+runnerhub-agent system account first and keep /etc/runnerhub/agent.env owned
+by root with mode 0600.
+
+    sudo useradd --system --no-create-home --shell /usr/sbin/nologin --user-group runnerhub-agent
+    sudo install -D -m 0644 deploy/systemd/runnerhub-agent.service.d/docker-only.conf /etc/systemd/system/runnerhub-agent.service.d/docker-only.conf
+
+For an existing service, drain its workers before restarting to apply the
+drop-in. systemd manages ownership of the service state directory.
+
+    sudo systemctl daemon-reload
+    sudo systemctl restart runnerhub-agent
+
+Keep the base unit for Docker-in-Docker and configurations that require the
+agent to write to the host cgroup hierarchy. The docker group grants
+root-equivalent access through the Docker socket.

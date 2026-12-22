@@ -1,0 +1,497 @@
+//go:build !localtest
+
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/eutelic/runnerhub/internal/agent"
+	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/migrations"
+	"log"
+	_ "modernc.org/sqlite"
+	"time"
+)
+
+type SQLite struct{ db *sql.DB }
+
+func OpenSQLite(path string) (*SQLite, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &SQLite{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(migrations.PoolTrustUp); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate pool trust: %w", err)
+	}
+	if err := s.migrateCommandTimestamps(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateOperations(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateAgentUpdateLeases(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateJobTimeline(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateUnmatchedScaleEvents(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateLifecycleRetention(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateUnconfirmedCreates(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+func (s *SQLite) Close() error { return s.db.Close() }
+func (s *SQLite) migrate(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;
+CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pools(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fleet_alerts(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_workers_updated_history ON workers(updated_at DESC,id DESC);
+-- Live control-plane paths must never scan historical deleted workers.
+CREATE INDEX IF NOT EXISTS idx_workers_non_deleted ON workers(updated_at DESC,id DESC) WHERE COALESCE(json_extract(data,'$.state'),'') != 'deleted';
+CREATE INDEX IF NOT EXISTS idx_workers_deregister_due ON workers(julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')),id) WHERE json_extract(data,'$.state') = 'deleted' AND json_type(data,'$.githubDeregistrationRetry') = 'object';
+-- Include deleted rows so an old GitHub JIT runner cannot be created twice after restart.
+CREATE INDEX IF NOT EXISTS idx_workers_scale_identity ON workers(json_extract(data,'$.poolId'),json_extract(data,'$.runnerName')) WHERE COALESCE(json_extract(data,'$.runnerName'),'') != '';
+CREATE INDEX IF NOT EXISTS idx_workers_ci_candidates ON workers(julianday(CASE WHEN COALESCE(json_extract(data,'$.completedAt'),'') NOT IN ('','0001-01-01T00:00:00Z') THEN json_extract(data,'$.completedAt') ELSE json_extract(data,'$.failedAt') END)) WHERE COALESCE(json_extract(data,'$.repository'),'') != '' AND CAST(COALESCE(json_extract(data,'$.workflowRunId'),0) AS INTEGER)>0 AND COALESCE(json_extract(data,'$.startedAt'),'') != '' AND (CASE WHEN COALESCE(json_extract(data,'$.completedAt'),'') NOT IN ('','0001-01-01T00:00:00Z') THEN json_extract(data,'$.completedAt') ELSE json_extract(data,'$.failedAt') END) != '';
+CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, result TEXT NOT NULL, safe_detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+-- Retain command IDs for durable, exactly-once result observation across retries/restarts.
+CREATE TABLE IF NOT EXISTS provider_delete_results(command_id TEXT PRIMARY KEY, observed_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_provider_delete ON audit_events(id) WHERE action='provider_delete_result';
+CREATE INDEX IF NOT EXISTS idx_worker_delete_reports ON audit_events(resource_id,actor,id DESC) WHERE action='provider_delete_result';
+CREATE TABLE IF NOT EXISTS agent_commands(id TEXT PRIMARY KEY, host_id TEXT NOT NULL, worker_id TEXT NOT NULL, command_type TEXT NOT NULL, payload BLOB NOT NULL, created_at TEXT NOT NULL, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, acked_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_commands_active_semantic ON agent_commands(host_id, worker_id, command_type) WHERE acked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agent_commands_delivery ON agent_commands(host_id, acked_at, lease_until, created_at);
+CREATE INDEX IF NOT EXISTS idx_undelivered_creates ON agent_commands(created_at) WHERE command_type='create' AND attempts=0 AND acked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_worker_command_history ON agent_commands(worker_id,host_id,command_type);
+-- The global admission gate persists across self-redeployment.
+CREATE TABLE IF NOT EXISTS deployment_maintenance(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);`)
+	return err
+}
+func marshal(v any) ([]byte, error)     { return json.Marshal(v) }
+func decode[T any](b []byte) (T, error) { var v T; err := json.Unmarshal(b, &v); return v, err }
+func upsert(ctx context.Context, db *sql.DB, table, id string, v any) error {
+	b, err := marshal(v)
+	if err != nil {
+		return err
+	}
+	q := fmt.Sprintf("INSERT INTO %s(id,data,updated_at) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at", table)
+	_, err = db.ExecContext(ctx, q, id, b, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+func get[T any](ctx context.Context, db workerDB, table, id string) (T, error) {
+	var b []byte
+	q := fmt.Sprintf("SELECT data FROM %s WHERE id=?", table)
+	err := db.QueryRowContext(ctx, q, id).Scan(&b)
+	if errors.Is(err, sql.ErrNoRows) {
+		var z T
+		return z, ErrNotFound
+	}
+	if err != nil {
+		var z T
+		return z, err
+	}
+	return decode[T](b)
+}
+func list[T any](ctx context.Context, db *sql.DB, table string) ([]T, error) {
+	q := fmt.Sprintf("SELECT data FROM %s ORDER BY updated_at DESC", table)
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []T{}
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		v, err := decode[T](b)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// UpsertHost preserves the stored placement domain so a heartbeat's stale
+// read-modify-write cannot revert an operator assignment.
+func (s *SQLite) UpsertHost(ctx context.Context, v core.Host) error {
+	return s.upsertHost(ctx, v, false)
+}
+
+// UpsertHostWithPlacementDomain writes v including its placement domain in
+// one statement, for operator edits that change the domain with other fields.
+func (s *SQLite) UpsertHostWithPlacementDomain(ctx context.Context, v core.Host) error {
+	return s.upsertHost(ctx, v, true)
+}
+
+func (s *SQLite) upsertHost(ctx context.Context, v core.Host, setDomain bool) error {
+	b, err := encodeHost(v)
+	if err != nil {
+		return err
+	}
+	keepDomain := 1
+	if setDomain {
+		keepDomain = 0
+	}
+	res, err := s.db.ExecContext(ctx, `INSERT INTO hosts(id,data,updated_at) VALUES(?,?,?)
+ ON CONFLICT(id) DO UPDATE SET
+ data=json_set(excluded.data,
+  '$.placementDomainId',CASE WHEN ?4=1 THEN COALESCE(json_extract(hosts.data,'$.placementDomainId'),'')
+    ELSE COALESCE(json_extract(excluded.data,'$.placementDomainId'),'') END,
+  '$.schedulingDisabled',json(CASE WHEN COALESCE(json_extract(hosts.data,'$.schedulingDisabled'),0)=1 THEN 'true' ELSE 'false' END),
+  '$.pendingLostCleanup',json(COALESCE(json_extract(hosts.data,'$.pendingLostCleanup'),'null')),
+  '$.resourceAudit',json(CASE WHEN julianday(json_extract(excluded.data,'$.resourceAudit.collectedAt')) >
+    COALESCE(julianday(json_extract(hosts.data,'$.resourceAudit.collectedAt')),0)
+    THEN json_extract(excluded.data,'$.resourceAudit') ELSE json_extract(hosts.data,'$.resourceAudit') END)),
+ updated_at=excluded.updated_at
+ WHERE json_extract(hosts.data,'$.state') != 'archived'`, v.ID, b, time.Now().UTC().Format(time.RFC3339Nano), keepDomain)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrHostArchived
+	}
+	return nil
+}
+func (s *SQLite) GetHost(ctx context.Context, id string) (core.Host, error) {
+	rec, err := get[hostRecord](ctx, s.db, "hosts", id)
+	return rec.host(), err
+}
+
+// UpdateHost applies mutate to the current host row and persists the result
+// only if no other writer changed the row in between, retrying otherwise.
+// Callers modify only the fields they own, so concurrent operator edits such
+// as a drain are never overwritten with a stale snapshot. Archived hosts are
+// rejected with ErrHostArchived.
+func (s *SQLite) UpdateHost(ctx context.Context, id string, mutate func(*core.Host) error) (core.Host, error) {
+	const attempts = 5
+	for range attempts {
+		var raw []byte
+		err := s.db.QueryRowContext(ctx, "SELECT data FROM hosts WHERE id=?", id).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Host{}, ErrNotFound
+		}
+		if err != nil {
+			return core.Host{}, err
+		}
+		var host core.Host
+		if err := decodeHostInto(raw, &host); err != nil {
+			return core.Host{}, err
+		}
+		if host.State == core.HostArchived {
+			return core.Host{}, ErrHostArchived
+		}
+		if err := mutate(&host); err != nil {
+			return core.Host{}, err
+		}
+		if host.ID != id {
+			return core.Host{}, errors.New("host identity changed during update")
+		}
+		b, err := encodeHost(host)
+		if err != nil {
+			return core.Host{}, err
+		}
+		// Match the original bytes so a concurrent writer forces a retry. UpsertHost
+		// stores json_set output as TEXT, so compare and store as TEXT: SQLite never
+		// treats a TEXT value as equal to a BLOB parameter.
+		res, err := s.db.ExecContext(ctx, "UPDATE hosts SET data=?,updated_at=? WHERE id=? AND CAST(data AS TEXT)=?",
+			string(b), time.Now().UTC().Format(time.RFC3339Nano), id, string(raw))
+		if err != nil {
+			return core.Host{}, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return core.Host{}, err
+		}
+		if n == 1 {
+			return host, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return core.Host{}, err
+		}
+	}
+	return core.Host{}, fmt.Errorf("host %s changed concurrently during %d update attempts", id, attempts)
+}
+func (s *SQLite) ListHosts(ctx context.Context) ([]core.Host, error) {
+	recs, err := list[hostRecord](ctx, s.db, "hosts")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Host, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, rec.host())
+	}
+	return out, nil
+}
+func (s *SQLite) UpsertPool(ctx context.Context, v core.RunnerPool) error {
+	v.TrustClass = v.EffectiveTrust()
+	return upsert(ctx, s.db, "pools", v.ID, v)
+}
+func (s *SQLite) GetPool(ctx context.Context, id string) (core.RunnerPool, error) {
+	return get[core.RunnerPool](ctx, s.db, "pools", id)
+}
+func (s *SQLite) ListPools(ctx context.Context) ([]core.RunnerPool, error) {
+	return list[core.RunnerPool](ctx, s.db, "pools")
+}
+func (s *SQLite) UpsertWorker(ctx context.Context, v core.Worker) error {
+	return upsert(ctx, s.db, "workers", v.ID, v)
+}
+
+type workerDB interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *SQLite) UpdateWorkerIfUnchanged(ctx context.Context, before, after core.Worker) (bool, error) {
+	return updateWorkerIfUnchanged(ctx, s.db, before, after)
+}
+
+func updateWorkerIfUnchanged(ctx context.Context, db workerDB, before, after core.Worker) (bool, error) {
+	if before.ID != after.ID {
+		return false, errors.New("worker identity changed during update")
+	}
+	var raw []byte
+	if err := db.QueryRowContext(ctx, "SELECT data FROM workers WHERE id=?", before.ID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	current, err := decode[core.Worker](raw)
+	if err != nil {
+		return false, err
+	}
+	currentData, err := marshal(current)
+	if err != nil {
+		return false, err
+	}
+	beforeData, err := marshal(before)
+	if err != nil || !bytes.Equal(currentData, beforeData) {
+		return false, err
+	}
+	afterData, err := marshal(after)
+	if err != nil {
+		return false, err
+	}
+	// Match the original bytes so another writer cannot change the row between
+	// comparison and persistence, including changes that share a timestamp.
+	res, err := db.ExecContext(ctx, "UPDATE workers SET data=?,updated_at=CASE WHEN ? THEN updated_at ELSE ? END WHERE id=? AND data=?",
+		afterData, before.UpdatedAt.Equal(after.UpdatedAt), time.Now().UTC().Format(time.RFC3339Nano), before.ID, raw)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+func (s *SQLite) GetWorker(ctx context.Context, id string) (core.Worker, error) {
+	return get[core.Worker](ctx, s.db, "workers", id)
+}
+func (s *SQLite) ListWorkers(ctx context.Context) ([]core.Worker, error) {
+	return list[core.Worker](ctx, s.db, "workers")
+}
+
+const nonDeletedWorkersQuery = "SELECT data FROM workers WHERE COALESCE(json_extract(data,'$.state'),'') != 'deleted' ORDER BY updated_at DESC,id DESC"
+
+const recentWorkersWindowQuery = `SELECT data FROM (
+  SELECT id, data, updated_at FROM workers WHERE COALESCE(json_extract(data,'$.state'),'') != 'deleted'
+  UNION ALL
+  SELECT id, data, updated_at FROM workers WHERE COALESCE(json_extract(data,'$.state'),'') = 'deleted' AND updated_at >= ?
+) ORDER BY updated_at DESC, id DESC`
+
+// ListNonDeletedWorkers is the indexed snapshot for live reconciliation and
+// scale-set recovery. ListWorkers still includes the full historical ledger.
+func (s *SQLite) ListNonDeletedWorkers(ctx context.Context) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, nonDeletedWorkersQuery)
+}
+
+// ListDeletedWorkersDueForGitHubDeregistration uses the pending retry index,
+// leaving pre-retry deleted history and future attempts out of the tick.
+func (s *SQLite) ListDeletedWorkersDueForGitHubDeregistration(ctx context.Context, now time.Time, limit int) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, `SELECT data FROM workers
+WHERE json_extract(data,'$.state') = 'deleted' AND json_type(data,'$.githubDeregistrationRetry') = 'object'
+AND julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')) <= julianday(?)
+ORDER BY julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')),id LIMIT ?`, now.UTC().Format(time.RFC3339Nano), limit)
+}
+
+// ListWorkersForWindow returns all non-deleted workers of any age plus any
+// deleted workers with updated_at >= cutoff, ordered by updated_at DESC, id DESC.
+func (s *SQLite) ListWorkersForWindow(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
+	// Format with fixed 9-digit fractional seconds so RFC3339Nano timestamps
+	// without fractional seconds ('...05Z') or with fractional seconds
+	// ('...05.1Z') both sort >= '...05.000000000Z' instead of '.' < 'Z'
+	// causing '...05.1Z' to compare less than '...05Z'.
+	cutoffText := cutoff.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	return s.queryWorkers(ctx, recentWorkersWindowQuery, cutoffText)
+}
+
+func (s *SQLite) queryWorkers(ctx context.Context, query string, args ...any) ([]core.Worker, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []core.Worker{}
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		worker, err := decode[core.Worker](raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, worker)
+	}
+	return out, rows.Err()
+}
+func (s *SQLite) AppendAudit(ctx context.Context, e core.AuditEvent) error {
+	return insertAudit(ctx, s.db, e)
+}
+
+func insertAudit(ctx context.Context, db execer, e core.AuditEvent) error {
+	if e.CreatedAt.IsZero() {
+		e.CreatedAt = time.Now().UTC()
+	}
+	return requireOneRow(db.ExecContext(ctx, "INSERT INTO audit_events(actor,action,resource_type,resource_id,result,safe_detail,created_at) VALUES(?,?,?,?,?,?,?)", e.Actor, e.Action, e.ResourceType, e.ResourceID, e.Result, e.SafeDetail, e.CreatedAt.Format(time.RFC3339Nano)))
+}
+
+// A trigger can silently ignore a write. A transaction that requires this
+// mutation must roll back even when SQLite returned no execution error.
+func requireOneRow(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return fmt.Errorf("expected one row to change, got %d", n)
+	}
+	return err
+}
+
+func (s *SQLite) ListAudit(ctx context.Context, limit int) ([]core.AuditEvent, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT id,actor,action,resource_type,resource_id,result,safe_detail,created_at FROM audit_events ORDER BY id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.AuditEvent
+	for rows.Next() {
+		var e core.AuditEvent
+		var created string
+		if err := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.ResourceType, &e.ResourceID, &e.Result, &e.SafeDetail, &created); err != nil {
+			return nil, err
+		}
+		e.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// RecordProviderDeleteResult claims a delete command exactly once and inserts
+// its audit event in the same SQLite transaction. A post-callback ACK failure
+// cannot create duplicate audit evidence on redelivery.
+func (s *SQLite) RecordProviderDeleteResult(ctx context.Context, commandID, hostID, workerID string, event core.AuditEvent) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	at := time.Now().UTC()
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO provider_delete_results(command_id,observed_at)
+SELECT id,? FROM agent_commands WHERE id=? AND host_id=? AND worker_id=? AND command_type=? AND acked_at IS NULL`, at.Format(time.RFC3339Nano), commandID, hostID, workerID, string(agent.CommandDelete))
+	if err != nil {
+		return false, err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if inserted == 0 {
+		return false, nil
+	}
+	if event.CreatedAt.IsZero() {
+		event.CreatedAt = at
+	}
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO audit_events(actor,action,resource_type,resource_id,result,safe_detail,created_at) VALUES(?,?,?,?,?,?,?)`,
+		event.Actor, event.Action, event.ResourceType, event.ResourceID, event.Result, event.SafeDetail, event.CreatedAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLite) ProviderDeleteSummary(ctx context.Context) (ProviderDeleteSummary, error) {
+	// A sweep moves reports from the live ledger to the rollup atomically.
+	// Read both from one snapshot so no report disappears between reads.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ProviderDeleteSummary{}, err
+	}
+	defer tx.Rollback()
+	summary, err := readProviderDeleteSummaryRollup(ctx, tx)
+	if err != nil {
+		return summary, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT result,safe_detail,created_at FROM audit_events WHERE action='provider_delete_result' ORDER BY id`)
+	if err != nil {
+		return summary, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var result, detail, createdAt string
+		if err := rows.Scan(&result, &detail, &createdAt); err != nil {
+			return summary, err
+		}
+		observedAt, err := time.Parse(time.RFC3339Nano, createdAt)
+		if err != nil {
+			log.Printf("store: skipping malformed provider_delete_result created_at %q: %v", createdAt, err)
+			continue
+		}
+		accumulateProviderDeleteRow(&summary, result, detail, observedAt)
+	}
+	if err := rows.Err(); err != nil {
+		return summary, err
+	}
+	summary.Scope = "durable-audit-ledger"
+	summary.PhysicalReclamation = false
+	return summary, tx.Commit()
+}

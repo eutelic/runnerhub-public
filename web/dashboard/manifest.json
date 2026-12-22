@@ -1,0 +1,21 @@
+[
+  "dashboard/state.js",
+  "dashboard/format.js",
+  "dashboard/dom.js",
+  "dashboard/api.js",
+  "dashboard/navigation.js",
+  "dashboard/hosts.js",
+  "dashboard/workers.js",
+  "dashboard/queue.js",
+  "dashboard/onboarding.js",
+  "dashboard/deployments.js",
+  "dashboard/overview.js",
+  "dashboard/pools.js",
+  "dashboard/history.js",
+  "dashboard/efficiency.js",
+  "dashboard/repositories.js",
+  "dashboard/machines.js",
+  "dashboard/refresh.js",
+  "dashboard/events.js",
+  "app.js"
+]

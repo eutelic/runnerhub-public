@@ -1,0 +1,121 @@
+package scheduler
+
+import "github.com/eutelic/runnerhub/internal/core"
+
+// HostAccounting is the scheduler's view of a physical placement domain.
+// Each agent in a shared domain reports the same totals; callers must not sum
+// them across agents. Terminal workers retain reservations until provider cleanup.
+type HostAccounting struct {
+	Domain        string         `json:"domain"`
+	Capacity      core.Resources `json:"capacity"`
+	Reserved      core.Resources `json:"reserved"`
+	ActiveWorkers int            `json:"activeWorkers"`
+	BusyWorkers   int            `json:"busyWorkers"`
+}
+
+func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]core.Host, map[string]HostAccounting) {
+	byID := make(map[string]core.Host, len(hosts))
+	domains := make(map[string]HostAccounting)
+	capacities := make(map[string]bool)
+	for _, h := range hosts {
+		byID[h.ID] = h
+		if h.State != core.HostArchived {
+			// Quarantined lost-worker resources stay reserved whether or not the
+			// host is currently schedulable (offline, draining or disabled).
+			reserveLostCleanup(domains, h)
+		}
+		if !schedulableHost(h) {
+			continue
+		}
+		key := PlacementDomainKey(h)
+		row := domains[key]
+		row.Domain = key
+		if capacities[key] {
+			row.Capacity = minimumResources(row.Capacity, h.Capacity)
+		} else {
+			row.Capacity = h.Capacity
+		}
+		capacities[key] = true
+		domains[key] = row
+	}
+	for _, worker := range workers {
+		key := PlacementDomainForWorker(byID, worker.HostID)
+		row := domains[key]
+		row.Domain = key
+		if OccupiesHostResources(worker) {
+			row.Reserved = addReservationsSaturating(row.Reserved, EffectiveWorkerResources(worker))
+		}
+		if CountsTowardPoolConcurrency(worker.State) {
+			row.ActiveWorkers++
+		}
+		if worker.State == core.WorkerBusy {
+			row.BusyWorkers++
+		}
+		domains[key] = row
+	}
+	return byID, domains
+}
+
+// SummarizeHosts exposes the same ledger used for admission without duplicating
+// placement, DinD, overflow, or terminal-cleanup rules in dashboard JavaScript.
+func SummarizeHosts(hosts []core.Host, workers []core.Worker) map[string]HostAccounting {
+	byID, domains := placementAccounting(hosts, workers)
+	result := make(map[string]HostAccounting, len(hosts))
+	for _, h := range hosts {
+		key := PlacementDomainForWorker(byID, h.ID)
+		row := domains[key]
+		row.Domain = key
+		result[h.ID] = row
+	}
+	return result
+}
+
+func reserveLostCleanup(domains map[string]HostAccounting, h core.Host) {
+	if len(h.PendingLostCleanup) == 0 {
+		return
+	}
+	key := PlacementDomainKey(h)
+	row := domains[key]
+	row.Domain = key
+	for _, item := range h.PendingLostCleanup {
+		row.Reserved = addReservationsSaturating(row.Reserved, EffectiveWorkerResources(core.Worker{
+			Resources:          item.Resources,
+			Isolation:          item.Isolation,
+			AggregateResources: item.AggregateResources,
+		}))
+	}
+	domains[key] = row
+}
+
+// PoolWorkerCounts partitions live workers without claiming a legacy or
+// ambiguous ready record is available for work.
+type PoolWorkerCounts struct {
+	ActiveWorkers       int            `json:"activeWorkers"`
+	BusyWorkers         int            `json:"busyWorkers"`
+	ProvisioningWorkers int            `json:"provisioningWorkers"`
+	ReadyIdleWorkers    int            `json:"readyIdleWorkers"`
+	UnconfirmedWorkers  int            `json:"unconfirmedWorkers"`
+	ReadyIdleReserved   core.Resources `json:"readyIdleReserved"`
+}
+
+func CountPoolWorkers(id string, workers []core.Worker) PoolWorkerCounts {
+	var counts PoolWorkerCounts
+	for _, w := range workers {
+		if w.PoolID != id || !CountsTowardPoolConcurrency(w.State) {
+			continue
+		}
+		counts.ActiveWorkers++
+		switch {
+		case w.State == core.WorkerBusy:
+			counts.BusyWorkers++
+		case w.ReadyIdle():
+			counts.ReadyIdleWorkers++
+			counts.ReadyIdleReserved = addReservationsSaturating(counts.ReadyIdleReserved, EffectiveWorkerResources(w))
+		case w.State == core.WorkerReady || w.HasJobEvidence():
+			counts.UnconfirmedWorkers++
+		default:
+			counts.ProvisioningWorkers++
+		}
+	}
+	return counts
+}

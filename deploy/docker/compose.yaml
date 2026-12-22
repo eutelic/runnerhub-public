@@ -1,0 +1,127 @@
+services:
+  control:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: control
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      RUNNERHUB_HTTP_ADDR: 127.0.0.1:8080
+      RUNNERHUB_DB: /data/runnerhub.db
+      RUNNERHUB_ENROLLMENT_TOKEN: ${RUNNERHUB_ENROLLMENT_TOKEN:?required}
+      RUNNERHUB_AGENT_SECRET: ${RUNNERHUB_AGENT_SECRET:?required}
+      RUNNERHUB_API_KEYS: ${RUNNERHUB_API_KEYS:?required}
+      RUNNERHUB_ALLOW_PRIVILEGED_WORKERS: ${RUNNERHUB_ALLOW_PRIVILEGED_WORKERS:-false}
+      RUNNERHUB_GITHUB_APP_ID: ${RUNNERHUB_GITHUB_APP_ID:?required}
+      RUNNERHUB_GITHUB_APP_CLIENT_ID: ${RUNNERHUB_GITHUB_APP_CLIENT_ID:?required}
+      RUNNERHUB_GITHUB_APP_SLUG: ${RUNNERHUB_GITHUB_APP_SLUG:?required}
+      RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+      RUNNERHUB_GITHUB_API_URL: ${RUNNERHUB_GITHUB_API_URL:-https://api.github.com}
+      RUNNERHUB_ALLOWED_IMAGES: ${RUNNERHUB_ALLOWED_IMAGES:-ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4}
+      RUNNERHUB_REQUIRE_PINNED_IMAGES: "true"
+      RUNNERHUB_STUCK_JOB_WATCHDOG: ${RUNNERHUB_STUCK_JOB_WATCHDOG:-off}
+      RUNNERHUB_AUDIT_RETENTION_DAYS: ${RUNNERHUB_AUDIT_RETENTION_DAYS:-90}
+      RUNNERHUB_AUDIT_MAX_ROWS: ${RUNNERHUB_AUDIT_MAX_ROWS:-100000}
+      RUNNERHUB_DELETE_RESULT_RETENTION_DAYS: ${RUNNERHUB_DELETE_RESULT_RETENTION_DAYS:-90}
+      RUNNERHUB_DELETE_RESULT_MAX_ROWS: ${RUNNERHUB_DELETE_RESULT_MAX_ROWS:-100000}
+    secrets:
+      - github_app_private_key
+    volumes:
+      - runnerhub-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  agent:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: agent
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      control:
+        condition: service_healthy
+    environment:
+      RUNNERHUB_CONTROL_PLANE_URL: http://127.0.0.1:8080
+      RUNNERHUB_ENROLLMENT_TOKEN: ${RUNNERHUB_ENROLLMENT_TOKEN:?required}
+      RUNNERHUB_PROVIDER: docker
+      RUNNERHUB_STATE_DIR: /var/lib/runnerhub
+      RUNNERHUB_HOST_NAME: ${RUNNERHUB_HOST_NAME:-docker-host}
+      RUNNERHUB_RUNNER_IMAGE: ${RUNNERHUB_RUNNER_IMAGE:-ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4}
+      RUNNERHUB_DOCKER_PULL_POLICY: ${RUNNERHUB_DOCKER_PULL_POLICY:-always}
+      RUNNERHUB_DIND_IMAGE: ${RUNNERHUB_DIND_IMAGE:-docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0}
+      RUNNERHUB_ALLOW_PRIVILEGED_WORKERS: ${RUNNERHUB_ALLOW_PRIVILEGED_WORKERS:-false}
+    volumes:
+      # The agent is trusted infrastructure and needs the host Docker API to
+      # create ephemeral workers. Worker containers themselves never receive
+      # this socket. Keep the state path identical inside/outside the agent so
+      # bind-mounted JIT/DinD files are resolvable by the host Docker daemon.
+      - ${RUNNERHUB_DOCKER_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock
+      - /var/lib/runnerhub:/var/lib/runnerhub
+      # Optional (#209): let the control plane detect other agents on this
+      # machine. The container's own /etc/machine-id is never trusted. Also
+      # set RUNNERHUB_MACHINE_ID_FILE=/run/runnerhub-host/machine-id.
+      # - /etc/machine-id:/run/runnerhub-host/machine-id:ro
+    healthcheck:
+      test: ["CMD", "docker", "version"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  scaleset:
+    profiles: ["autoscale"]
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+      target: scaleset
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      control:
+        condition: service_healthy
+      # Docker daemon reachability is not agent readiness. Start the manager
+      # independently so it can recover while the agent reconnects.
+      agent:
+        condition: service_started
+    labels:
+      io.runnerhub.component: scaleset
+      io.runnerhub.pool: ${RUNNERHUB_POOL_ID:-pool-docker}
+      io.runnerhub.scale-set: ${RUNNERHUB_SCALESET_NAME:-runnerhub}
+    environment:
+      RUNNERHUB_GITHUB_URL: ${RUNNERHUB_GITHUB_URL:?required}
+      RUNNERHUB_SCALESET_NAME: ${RUNNERHUB_SCALESET_NAME:-runnerhub}
+      RUNNERHUB_POOL_ID: ${RUNNERHUB_POOL_ID:-pool-docker}
+      RUNNERHUB_CONTROL_URL: http://127.0.0.1:8080
+      RUNNERHUB_CONTROL_TOKEN: ${RUNNERHUB_SCALESET_KEY:?required}
+      RUNNERHUB_MIN_RUNNERS: ${RUNNERHUB_MIN_RUNNERS:-0}
+      RUNNERHUB_MAX_RUNNERS: ${RUNNERHUB_MAX_RUNNERS:-2}
+      RUNNERHUB_RUNNER_GROUP: ${RUNNERHUB_RUNNER_GROUP:-}
+      RUNNERHUB_GITHUB_APP_CLIENT_ID: ${RUNNERHUB_GITHUB_APP_CLIENT_ID:?required}
+      RUNNERHUB_GITHUB_APP_INSTALLATION_ID: ${RUNNERHUB_GITHUB_APP_INSTALLATION_ID:?required}
+      RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+      RUNNERHUB_ALLOW_INSECURE_HTTP: "true"
+    volumes:
+      - scaleset-state:/var/lib/runnerhub-scaleset
+    secrets:
+      - github_app_private_key
+    healthcheck:
+      # Manager liveness is separate from per-pool listener readiness.
+      test: ["CMD-SHELL", 'grep -azFxq /usr/local/bin/runnerhub-scaleset /proc/1/cmdline']
+      interval: 5s
+      timeout: 2s
+      retries: 24
+      start_period: 5s
+
+volumes:
+  runnerhub-data: {}
+  scaleset-state: {}
+
+secrets:
+  github_app_private_key:
+    file: ${RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE:?required}

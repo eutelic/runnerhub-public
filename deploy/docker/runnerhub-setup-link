@@ -1,0 +1,15 @@
+#!/bin/sh
+# Print a one-time link to /setup/github-app. Run it in the control container:
+#
+#   docker compose exec control runnerhub-setup-link
+#
+# "docker compose exec" starts as root, but the server only accepts a link file
+# owned by its own user. Images without this command fail to start it, whereas
+# their runnerhubd would ignore "setup-link" and start a second server.
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+  exec setpriv --reuid=runnerhub --regid=runnerhub --init-groups \
+    /usr/local/bin/runnerhubd setup-link "$@"
+fi
+exec /usr/local/bin/runnerhubd setup-link "$@"

@@ -1,0 +1,135 @@
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/store"
+)
+
+const (
+	githubDeregistrationTimeout   = 20 * time.Second
+	githubDeregistrationBatchSize = 8
+)
+
+type deletedGitHubRetryReader interface {
+	ListDeletedWorkersDueForGitHubDeregistration(context.Context, time.Time, int) ([]core.Worker, error)
+}
+
+func (r *Reconciler) reconcileDeletedGitHubRunners(ctx context.Context) error {
+	reader, ok := r.Store.(deletedGitHubRetryReader)
+	if !ok || r.GitHub == nil {
+		return nil
+	}
+
+	now := r.Now()
+	workers, err := reader.ListDeletedWorkersDueForGitHubDeregistration(ctx, now, githubDeregistrationBatchSize)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, worker := range workers {
+		if err := r.reconcileGitHubDeregistration(ctx, &worker, r.Now()); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func githubDeregistrationBackoff(attempt int) time.Duration {
+	const initial = 30 * time.Second
+	const maximum = 30 * time.Minute
+	return min(initial<<min(attempt-1, 6), maximum)
+}
+
+func (r *Reconciler) reconcileGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time) error {
+	if r.GitHub == nil || !w.NeedsGitHubDeregistration() {
+		return nil
+	}
+	retry := w.GitHubDeregistrationRetry
+	if retry == nil {
+		if w.State == core.WorkerDeleted {
+			return nil // Historical deletion without an explicit obligation.
+		}
+		retry = &core.GitHubDeregistrationRetry{}
+	}
+	if now.Before(retry.NextAttemptAt) {
+		return nil
+	}
+
+	// Persist the next due time before the request. This both claims the
+	// attempt and leaves a retry scheduled if the controller stops mid-call.
+	attempt := *retry
+	attempt.Attempts++
+	attempt.NextAttemptAt = now.Add(githubDeregistrationBackoff(attempt.Attempts)).UTC()
+	claimed := *w
+	claimed.GitHubDeregistrationRetry = &attempt
+	saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, *w, claimed)
+	if err != nil || !saved {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, githubDeregistrationTimeout)
+	defer cancel()
+	err = r.GitHub.DeleteRunner(callCtx, w.Scope, w.GitHubRunnerID)
+	return r.finishGitHubDeregistration(ctx, claimed, err != nil && !errors.Is(err, githubrunner.ErrNotFound))
+}
+
+func (r *Reconciler) finishGitHubDeregistration(ctx context.Context, claimed core.Worker, failed bool) error {
+	for range 3 {
+		current, err := r.Store.GetWorker(ctx, claimed.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !sameGitHubAttempt(current, claimed) {
+			return nil
+		}
+		next := current
+		retry := *current.GitHubDeregistrationRetry
+		if failed {
+			if retry.Failed {
+				return nil // Keep the scheduled retry and the existing failure evidence.
+			}
+			retry.Failed = true
+			next.GitHubDeregistrationRetry = &retry
+		} else {
+			next.GitHubDeregistered = true
+			next.GitHubDeregistrationRetry = nil
+		}
+		saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, current, next)
+		if err != nil {
+			return err
+		}
+		if saved {
+			return r.auditGitHubDeregistration(ctx, current, failed)
+		}
+	}
+	// The claimed next attempt remains durable if other writers win every CAS.
+	return nil
+}
+
+func sameGitHubAttempt(current, claimed core.Worker) bool {
+	return current.GitHubRunnerID == claimed.GitHubRunnerID && current.Scope == claimed.Scope &&
+		current.GitHubDeregistrationRetry != nil && *current.GitHubDeregistrationRetry == *claimed.GitHubDeregistrationRetry
+}
+
+func (r *Reconciler) auditGitHubDeregistration(ctx context.Context, w core.Worker, failed bool) error {
+	if !failed && !w.GitHubDeregistrationRetry.Failed {
+		return nil
+	}
+	result := "recovered"
+	detail := "GitHub runner registration removed or already absent"
+	if failed {
+		result = "retry_scheduled"
+		detail = "GitHub runner deregistration failed and will be retried"
+	}
+	return r.Store.AppendAudit(ctx, core.AuditEvent{
+		Actor: "reconciler", Action: "github_runner_deregistration", ResourceType: "worker",
+		ResourceID: w.ID, Result: result, SafeDetail: detail,
+	})
+}

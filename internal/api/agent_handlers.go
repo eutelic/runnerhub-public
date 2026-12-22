@@ -1,0 +1,169 @@
+package api
+
+import (
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+
+	"github.com/eutelic/runnerhub/internal/agent"
+	"github.com/eutelic/runnerhub/internal/agenthub"
+	"github.com/eutelic/runnerhub/internal/store"
+)
+
+// All agent endpoints use the same unauthorized response without exposing
+// whether a worker ID or host credential exists.
+func unauthorizedAgent(w http.ResponseWriter) {
+	problem(w, http.StatusUnauthorized, errors.New("unauthorized agent"))
+}
+
+// authenticateAgent verifies the bearer credential for hostID. It writes 401
+// for an invalid credential and a retryable 503 when storage failed, so an
+// agent never discards a valid credential because of a transient outage.
+func (s *Service) authenticateAgent(w http.ResponseWriter, r *http.Request, hostID string) bool {
+	if s.Hub == nil {
+		unauthorizedAgent(w)
+		return false
+	}
+	err := s.Hub.AuthenticateAgent(r.Context(), hostID, bearer(r))
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, agenthub.ErrAgentAuthUnavailable):
+		log.Printf("agent authentication unavailable for host %s: %v", hostID, err)
+		w.Header().Set("Retry-After", "5")
+		problem(w, http.StatusServiceUnavailable, errors.New("agent authentication temporarily unavailable; retry"))
+	default:
+		unauthorizedAgent(w)
+	}
+	return false
+}
+
+func (s *Service) enroll(w http.ResponseWriter, r *http.Request) {
+	var in agent.EnrollRequest
+	if !decode(w, r, &in) {
+		return
+	}
+	res, err := s.Hub.Enroll(r.Context(), bearer(r), in)
+	if err != nil {
+		problem(w, http.StatusUnauthorized, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Service) heartbeat(w http.ResponseWriter, r *http.Request) {
+	var in agent.Heartbeat
+	if !decode(w, r, &in) {
+		return
+	}
+	if !s.authenticateAgent(w, r, in.HostID) {
+		return
+	}
+	if err := s.Hub.Heartbeat(r.Context(), in); err != nil {
+		problem(w, http.StatusBadRequest, err)
+		return
+	}
+	if rotated, err := s.Hub.RotateToken(r.Context(), in.HostID, bearer(r)); err == nil && rotated != "" {
+		w.Header().Set("X-RunnerHub-Agent-Token", rotated)
+	}
+	w.Header().Set(agent.ResourceAuditHeader, "1")
+	w.Header().Set(agent.MachineFingerprintHeader, "1")
+	w.Header().Set(agent.CommandConcurrencyHeader, "1")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+const (
+	defaultCommandPollLimit = 1
+	maxCommandPollLimit     = 20
+)
+
+func commandPollOptions(r *http.Request) agenthub.PollOptions {
+	opts := agenthub.PollOptions{
+		Limit:       defaultCommandPollLimit,
+		InspectOnly: r.URL.Query().Get("inspect_only") == "1",
+	}
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			opts.Limit = min(n, maxCommandPollLimit)
+			// Only concurrent clients specify a limit. Their mixed polls
+			// count one mutation slot in addition to free inspect slots.
+			opts.ReserveMutationSlot = !opts.InspectOnly
+		}
+	}
+	return opts
+}
+
+func (s *Service) commands(w http.ResponseWriter, r *http.Request) {
+	hostID := r.URL.Query().Get("host_id")
+	if !s.authenticateAgent(w, r, hostID) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	cmds, err := s.Hub.NextWithOptionsContext(r.Context(), hostID, commandPollOptions(r))
+	if err != nil {
+		log.Printf("agent commands: lease for host %s: %v", hostID, err)
+		problem(w, http.StatusInternalServerError, errors.New("could not lease commands"))
+		return
+	}
+	writeJSON(w, http.StatusOK, cmds)
+}
+
+func (s *Service) renewCommandLease(w http.ResponseWriter, r *http.Request) {
+	var in agent.CommandLeaseRenewal
+	if !decode(w, r, &in) {
+		return
+	}
+	if !s.authenticateAgent(w, r, in.HostID) {
+		return
+	}
+	renewed, err := s.Hub.RenewCommandLease(r.Context(), in.HostID, in.CommandID, in.Attempt)
+	if err != nil {
+		problem(w, http.StatusInternalServerError, errors.New("could not renew command lease"))
+		return
+	}
+	writeJSON(w, http.StatusOK, renewed)
+}
+
+func (s *Service) results(w http.ResponseWriter, r *http.Request) {
+	var in agent.CommandResult
+	if !decode(w, r, &in) {
+		return
+	}
+
+	// Worker results are authenticated against the worker's host. Update
+	// commands have an operation ID instead of a worker ID, so resolve their
+	// host from the exact persisted command before checking the bearer token.
+	hostID := ""
+	if command, err := s.Store.GetCommand(r.Context(), in.CommandID); err == nil &&
+		(command.Command.Type == agent.CommandUpdateAgent || command.Command.Type == agent.CommandHostPortProbe || command.Command.Type == agent.CommandHostDiagnostics) {
+		if command.Command.WorkerID != in.WorkerID {
+			unauthorizedAgent(w)
+			return
+		}
+		hostID = command.HostID
+	} else {
+		worker, err := s.Store.GetWorker(r.Context(), in.WorkerID)
+		if errors.Is(err, store.ErrNotFound) {
+			unauthorizedAgent(w)
+			return
+		}
+		if err != nil {
+			problem(w, http.StatusInternalServerError, err)
+			return
+		}
+		hostID = worker.HostID
+	}
+	if hostID == "" {
+		unauthorizedAgent(w)
+		return
+	}
+	if !s.authenticateAgent(w, r, hostID) {
+		return
+	}
+	if err := s.Hub.HandleResult(r.Context(), hostID, in); err != nil {
+		problem(w, http.StatusBadRequest, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

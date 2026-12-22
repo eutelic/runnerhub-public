@@ -1,0 +1,27 @@
+Source code for this image
+==========================
+
+RunnerHub (AGPL-3.0-only, see LICENSE)
+  https://github.com/eutelic/runnerhub-public
+  Each release is a tag there with the same version as the image.
+
+Go modules compiled into RunnerHub
+  See THIRD_PARTY_NOTICES. Every entry names the exact version and a link to
+  its source code.
+
+Operating system packages, installed unmodified from the distribution
+  Debian images: licences are in /usr/share/doc/*/copyright. Run
+  `dpkg-query -W` for exact versions, and download their sources from
+  https://snapshot.debian.org
+  Alpine images: run `apk info -v` for exact versions and `apk info --license PACKAGE`
+  for licences. Build recipes and source links are at
+  https://gitlab.alpinelinux.org/alpine/aports
+
+Docker CLI, Buildx and Compose (agent and agent-updater images, unmodified from
+the official docker:cli image, Apache-2.0)
+  See DOCKER_CLI_NOTICES for their licences, exact versions and source, and for
+  those of the Go modules compiled into them.
+  https://github.com/docker/cli
+  https://github.com/docker/buildx
+  https://github.com/docker/compose
+  https://github.com/docker-library/docker

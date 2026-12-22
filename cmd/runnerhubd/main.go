@@ -1,0 +1,620 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"github.com/eutelic/runnerhub/internal/agenthub"
+	apihttp "github.com/eutelic/runnerhub/internal/api"
+	"github.com/eutelic/runnerhub/internal/auth"
+	cachepkg "github.com/eutelic/runnerhub/internal/cache"
+	"github.com/eutelic/runnerhub/internal/cireconcile"
+	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/deployer"
+	"github.com/eutelic/runnerhub/internal/githubappsetup"
+	"github.com/eutelic/runnerhub/internal/githubauth"
+	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/images"
+	"github.com/eutelic/runnerhub/internal/machinebootstrap"
+	"github.com/eutelic/runnerhub/internal/mcpaccess"
+	"github.com/eutelic/runnerhub/internal/policy"
+	"github.com/eutelic/runnerhub/internal/reconcile"
+	"github.com/eutelic/runnerhub/internal/scheduler"
+	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/stuckjobs"
+	"github.com/eutelic/runnerhub/internal/telemetry"
+	webui "github.com/eutelic/runnerhub/web"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var version = "dev"
+
+func main() {
+	runSubcommand(os.Args[1:])
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	dbPath := env("RUNNERHUB_DB", "runnerhub.db")
+	st, err := store.OpenSQLite(dbPath)
+	must(err)
+	defer st.Close()
+	must(migrateLegacyRunnerPools(ctx, st))
+	enroll := mustEnv("RUNNERHUB_ENROLLMENT_TOKEN")
+	agentSecret := mustEnv("RUNNERHUB_AGENT_SECRET")
+	hub, err := agenthub.New(st, enroll, agentSecret)
+	must(err)
+	metrics := &telemetry.Metrics{}
+	appSlug := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_SLUG"))
+	appClientID := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_CLIENT_ID"))
+	if appClientID == "" {
+		appClientID = strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_ISSUER"))
+	}
+	appIssuer := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_ID"))
+	if appIssuer == "" {
+		appIssuer = strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_ISSUER"))
+	}
+	clientSecret := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_CLIENT_SECRET"))
+	publicURL := strings.TrimSpace(os.Getenv("RUNNERHUB_PUBLIC_URL"))
+	// An App created from the dashboard (GitHub App manifest flow) is used
+	// only when the environment configures none.
+	appDir := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_DIR"))
+	envKey := envPrivateKey()
+	savedKey := envKey
+	// Same rule as the scale-set manager: any GitHub App value in the
+	// environment disables the saved App, so partial configuration fails fast
+	// in both processes instead of splitting credentials between them.
+	dashboardApp := noGitHubAppConfigured(appIssuer, appClientID, appSlug, clientSecret, string(envKey)) && appDir != ""
+	if noGitHubAppConfigured(appIssuer, appClientID, appSlug, clientSecret, string(envKey)) {
+		appIssuer, appClientID, appSlug, clientSecret, savedKey = loadSavedApp(appDir, appIssuer, appClientID, appSlug, clientSecret)
+	}
+	gh, catalog, queueTokens := newGitHubBackend(appIssuer, appSlug, savedKey)
+	// Setup mode: nothing about a GitHub App is configured yet, but the
+	// dashboard can create one. Partial environment configuration still fails
+	// fast below, exactly as before.
+	appSetupMode := noGitHubAppConfigured(appIssuer, appClientID, appSlug, clientSecret, string(envKey)) && appDir != "" && publicURL != "" &&
+		// Setup authorizes with an admin API key, and without API keys the
+		// API trusts loopback callers, which a reverse proxy would expose.
+		hasAdminKey(auth.ParseKeys(os.Getenv("RUNNERHUB_API_KEYS")))
+	var githubBrowser *githubauth.Manager
+	if !appSetupMode {
+		githubBrowser = newGitHubBrowserAuth(appClientID, clientSecret, appSlug, publicURL, dbPath, appDir, dashboardApp, queueTokens)
+	}
+	allowed := allowedImages()
+	var cacheStore *cachepkg.Store
+	if root := os.Getenv("RUNNERHUB_CACHE_DIR"); root != "" {
+		cacheStore = &cachepkg.Store{Root: root, MaxBytes: int64Env("RUNNERHUB_CACHE_MAX_OBJECT_BYTES", 8<<30)}
+	}
+	grants, err := mcpaccess.New(filepath.Join(filepath.Dir(dbPath), "mcp_access.json"))
+	must(err)
+	var sessionAuth auth.SessionAuthenticator
+	if githubBrowser != nil {
+		sessionAuth = githubBrowser.Authenticate
+	}
+	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth)
+	if githubBrowser != nil {
+		githubBrowser.SetAdminAuthorizer(adminKeyAuthorizer(authm))
+	}
+	var appSetup *githubappsetup.Manager
+	if appSetupMode {
+		appSetup = newAppSetup(appDir, publicURL, filepath.Join(authStateDir(dbPath), githubauth.OwnerFileName), authm, stop)
+	}
+	deployerBootstrap := &deployer.BootstrapManager{
+		Root:             env("RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT", "/data/deployer-bootstrap"),
+		MaintenanceToken: strings.TrimSpace(os.Getenv("RUNNERHUB_ADMIN_KEY")),
+		LegacyTrueNAS: deployer.TrueNASConfig{
+			Endpoint:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_URL")),
+			Username:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_USERNAME")),
+			CAFile:             strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_CA_FILE")),
+			InsecureSkipVerify: boolEnv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_INSECURE", false),
+		},
+	}
+	trustedProxies, err := apihttp.ParseTrustedProxies(os.Getenv("RUNNERHUB_TRUSTED_PROXY_CIDRS"))
+	if err != nil {
+		log.Fatalf("RUNNERHUB_TRUSTED_PROXY_CIDRS: %v", err)
+	}
+	svc := &apihttp.Service{TrustedProxies: trustedProxies, Store: st, GitHub: gh, Catalog: catalog, GitHubAuth: githubBrowser, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: allowed, MaxResources: core.Resources{CPUMillis: 64000, MemoryBytes: 256 << 30}, RequirePinnedImages: boolEnv("RUNNERHUB_REQUIRE_PINNED_IMAGES", true), AllowPrivileged: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false)}, Metrics: metrics, Auth: authm, MCP: grants, Cache: cacheStore, Static: webui.Handler(), MachineBootstrap: machinebootstrap.SSH{}, MachineBootstrapURL: publicURL, MachineAgentImage: env("RUNNERHUB_MACHINE_AGENT_IMAGE", "ghcr.io/eutelic/runnerhub-agent:latest"), AgentUpdateTargetImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_IMAGE"), AgentUpdateTargetRevision: os.Getenv("RUNNERHUB_AGENT_UPDATE_REVISION"), AgentUpdateHelperImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_HELPER_IMAGE"), AgentUpdateEnabled: boolEnv("RUNNERHUB_AGENT_UPDATE_ENABLED", false), ControlPlaneRevision: version, DeployerBootstrap: deployerBootstrap}
+	if appSetup != nil {
+		svc.GitHubAppSetup = appSetup
+	}
+	if publishing, ok := gh.(githubrunner.PublicationRunsBackend); ok && svc.DeployerBootstrap != nil {
+		go func() {
+			ticker := time.NewTicker(90 * time.Second)
+			defer ticker.Stop()
+			for {
+				if err := svc.DeployerBootstrap.AutoPublishOnce(ctx, publishing); err != nil && ctx.Err() == nil {
+					log.Printf("automatic publisher redeploy check: %v", err)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	svc.AdmissionFairness = boolEnv("RUNNERHUB_ADMISSION_FAIRNESS", false)
+	hub.SetResultHandler(svc.HandleAgentResult)
+	go svc.RunFleetAlertMonitor(ctx, time.Minute)
+	go svc.RunWorkerQueueBackfill(ctx)
+	go svc.RunInstallationRecovery(ctx)
+	if err := svc.RecoverAgentUpdates(ctx); err != nil {
+		log.Printf("agent update recovery could not inspect durable operations: %v", err)
+	}
+	rec := &reconcile.Reconciler{
+		Store:                 st,
+		GitHub:                gh,
+		Hub:                   hub,
+		Interval:              15 * time.Second,
+		HostLostAfter:         durationEnv("RUNNERHUB_HOST_LOST_AFTER", 0),
+		AuditRetention:        retentionDaysEnv("RUNNERHUB_AUDIT_RETENTION_DAYS", 90),
+		AuditMaxRows:          retentionCapEnv("RUNNERHUB_AUDIT_MAX_ROWS", store.DefaultAuditMaxRows),
+		DeleteResultRetention: retentionDaysEnv("RUNNERHUB_DELETE_RESULT_RETENTION_DAYS", 90),
+		DeleteResultMaxRows:   retentionCapEnv("RUNNERHUB_DELETE_RESULT_MAX_ROWS", store.DefaultDeleteResultMaxRows),
+	}
+	go func() {
+		if err := rec.Run(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("reconciler stopped: %v", err)
+		}
+	}()
+	if ciGH, ok := gh.(githubrunner.CIMetadataBackend); ok {
+		ciStatus := cireconcile.NewStatus(cireconcile.DefaultAnalyticsLookback)
+		svc.CIReconcilerStatus = ciStatus
+		ciRec := &cireconcile.Reconciler{
+			Store: st, GitHub: ciGH, Interval: time.Minute, Lookback: cireconcile.DefaultAnalyticsLookback,
+			Status: ciStatus, EvidenceDir: strings.TrimSpace(os.Getenv("RUNNERHUB_CI_EVIDENCE_DIR")),
+		}
+		go func() {
+			if err := ciRec.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("CI reconciler stopped: %v", err)
+			}
+		}()
+	}
+	startStuckJobWatchdog(ctx, st, gh)
+	addr := env("RUNNERHUB_HTTP_ADDR", "127.0.0.1:8080")
+	certFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_KEY_FILE"))
+	tlsCfg := buildServerTLSConfig(addr, certFile, keyFile, oidcClientCAs)
+	if oidcUnixSocket != "" {
+		must(startOIDCProxyUnixListener(ctx, oidcUnixSocket, svc.Handler()))
+	}
+	server := &http.Server{Addr: addr, Handler: svc.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20, TLSConfig: tlsCfg}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+	}()
+	scheme := "http"
+	if certFile != "" {
+		scheme = "https"
+	}
+	log.Printf("runnerhub %s listening on %s://%s", version, scheme, addr)
+	if certFile != "" {
+		err = server.ListenAndServeTLS(certFile, keyFile)
+	} else {
+		err = server.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthenticator) (*auth.Manager, *x509.CertPool, string) {
+	trustOIDC := boolEnv("RUNNERHUB_TRUST_OIDC_HEADERS", false)
+	oidcUnixSocket := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_UNIX_SOCKET"))
+	oidcCAFile := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE"))
+	if trustOIDC && oidcUnixSocket == "" && oidcCAFile == "" {
+		log.Fatal("RUNNERHUB_TRUST_OIDC_HEADERS=true requires RUNNERHUB_OIDC_PROXY_UNIX_SOCKET or RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE")
+	}
+	var oidcClientCAs *x509.CertPool
+	if oidcCAFile != "" {
+		var caErr error
+		oidcClientCAs, caErr = loadOIDCProxyClientCAs(oidcCAFile)
+		must(caErr)
+	}
+	authm := auth.New(auth.Config{
+		APIKeys:              auth.ParseKeys(os.Getenv("RUNNERHUB_API_KEYS")),
+		TrustOIDCHeaders:     trustOIDC,
+		OIDCProxyClientCAs:   oidcClientCAs,
+		SessionAuthenticator: sessionAuth,
+		PairedAuthenticator:  newPairedAuthenticator(grants),
+	})
+	return authm, oidcClientCAs, oidcUnixSocket
+}
+
+func newPairedAuthenticator(grants *mcpaccess.Registry) func(string) (auth.Principal, bool) {
+	return func(token string) (auth.Principal, bool) {
+		id, name, scope, ok := grants.LookupGrant(token)
+		if !ok {
+			return auth.Principal{}, false
+		}
+		role := auth.RoleViewer
+		if scope == "operator" {
+			role = auth.RoleOperator
+		}
+		return auth.Principal{
+			ID:          id,
+			Name:        "mcp:" + id,
+			DisplayName: name,
+			Role:        role,
+			MCP:         true,
+		}, true
+	}
+}
+
+func buildServerTLSConfig(addr, certFile, keyFile string, oidcClientCAs *x509.CertPool) *tls.Config {
+	if (certFile == "") != (keyFile == "") {
+		log.Fatal("RUNNERHUB_TLS_CERT_FILE and RUNNERHUB_TLS_KEY_FILE must be set together")
+	}
+	if certFile == "" && !isLoopbackBind(addr) && !boolEnv("RUNNERHUB_ALLOW_INSECURE_HTTP", false) {
+		log.Fatal("non-loopback RunnerHub HTTP requires TLS; configure RUNNERHUB_TLS_CERT_FILE/RUNNERHUB_TLS_KEY_FILE or explicitly set RUNNERHUB_ALLOW_INSECURE_HTTP=true only on a separately protected network")
+	}
+	if oidcClientCAs != nil && certFile == "" {
+		log.Fatal("RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE requires RUNNERHUB_TLS_CERT_FILE and RUNNERHUB_TLS_KEY_FILE")
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if oidcClientCAs != nil {
+		tlsCfg.ClientCAs = oidcClientCAs
+		tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+	return tlsCfg
+}
+
+func loadOIDCProxyClientCAs(path string) (*x509.CertPool, error) {
+	// #nosec G304 G703 -- trusted operator CA file path from RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE.
+	pemData, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read OIDC proxy client CA file: %w", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, errors.New("OIDC proxy client CA file contains no valid certificates")
+	}
+	return pool, nil
+}
+
+func startOIDCProxyUnixListener(ctx context.Context, sockPath string, handler http.Handler) error {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0750); err != nil {
+		return fmt.Errorf("create OIDC proxy socket dir: %w", err)
+	}
+	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale OIDC proxy socket: %w", err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen on OIDC proxy unix socket: %w", err)
+	}
+	if err := os.Chmod(sockPath, 0600); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod OIDC proxy unix socket: %w", err)
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		ConnContext: func(connCtx context.Context, _ net.Conn) context.Context {
+			return auth.WithTrustedOIDCProxy(connCtx)
+		},
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdown)
+		_ = os.Remove(sockPath)
+	}()
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("OIDC proxy unix socket listener stopped: %v", err)
+		}
+	}()
+	log.Printf("runnerhub OIDC proxy listening on unix:%s", sockPath)
+	return nil
+}
+
+func migrateLegacyRunnerPools(ctx context.Context, st *store.SQLite) error {
+	pools, err := st.ListPools(ctx)
+	if err != nil {
+		return err
+	}
+	byID := map[string]core.RunnerPool{}
+	for _, p := range pools {
+		next, changed := images.UpgradeLegacyDefault(p.Image)
+		if changed {
+			old := p.Image
+			p.Image = next
+			if err := st.UpsertPool(ctx, p); err != nil {
+				return err
+			}
+			_ = st.AppendAudit(ctx, core.AuditEvent{Actor: "system", Action: "migrate_runner_image", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: old + " -> " + next})
+			log.Printf("migrated pool %s from legacy moving runner image to immutable default", p.ID)
+		}
+		byID[p.ID] = p
+	}
+	workers, err := st.ListWorkers(ctx)
+	if err != nil {
+		return err
+	}
+	for _, w := range workers {
+		if w.Isolation != "" {
+			continue
+		}
+		p, ok := byID[w.PoolID]
+		if !ok || p.Isolation == "" {
+			continue
+		}
+		w.Isolation = p.Isolation
+		if err := st.UpsertWorker(ctx, w); err != nil {
+			return err
+		}
+		_ = st.AppendAudit(ctx, core.AuditEvent{Actor: "system", Action: "migrate_worker_isolation", ResourceType: "worker", ResourceID: w.ID, Result: "ok", SafeDetail: string(w.Isolation)})
+	}
+	return nil
+}
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+func mustEnv(k string) string {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		log.Fatalf("%s is required", k)
+	}
+	return v
+}
+
+// durationEnv parses a Go duration such as 2h; unset yields the default.
+func durationEnv(k string, d time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return d
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil || parsed < 0 {
+		log.Fatalf("%s must be a non-negative duration such as 2h", k)
+	}
+	return parsed
+}
+func boolEnv(k string, d bool) bool {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return d
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		log.Fatalf("%s must be true or false", k)
+	}
+	return b
+}
+func int64Env(k string, d int64) int64 {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return d
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		log.Fatalf("%s must be a positive integer", k)
+	}
+	return n
+}
+func retentionDaysEnv(k string, d int64) time.Duration {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return time.Duration(d) * 24 * time.Hour
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		log.Fatalf("%s must be a non-negative integer", k)
+	}
+	if n == 0 {
+		return -1
+	}
+	if n > math.MaxInt64/int64(24*time.Hour) {
+		log.Fatalf("%s exceeds maximum duration", k)
+	}
+	return time.Duration(n) * 24 * time.Hour
+}
+func retentionCapEnv(k string, d int) int {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return d
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 || n > math.MaxInt {
+		log.Fatalf("%s must be a non-negative integer", k)
+	}
+	if n == 0 {
+		return -1
+	}
+	return int(n)
+}
+func isLoopbackBind(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// loadSavedApp returns the dashboard-created GitHub App when one is saved in
+// dir; otherwise it returns the given values unchanged.
+func loadSavedApp(dir, issuer, clientID, slug, clientSecret string) (string, string, string, string, []byte) {
+	if dir == "" {
+		return issuer, clientID, slug, clientSecret, nil
+	}
+	saved, ok, err := githubappsetup.Load(dir)
+	must(err)
+	if !ok {
+		return issuer, clientID, slug, clientSecret, nil
+	}
+	log.Printf("using GitHub App %s created from the dashboard", saved.Slug)
+	return strconv.FormatInt(saved.AppID, 10), saved.ClientID, saved.Slug, saved.ClientSecret, saved.PrivateKey
+}
+
+// adminKeyAuthorizer reports whether a presented key authenticates as a
+// RunnerHub administrator.
+func adminKeyAuthorizer(authm *auth.Manager) func(string) bool {
+	return func(key string) bool {
+		p, err := authm.Authenticate(&http.Request{Header: http.Header{"Authorization": {"Bearer " + key}}})
+		return err == nil && p.IsAdmin()
+	}
+}
+
+func newAppSetup(dir, publicURL, ownerFile string, authm *auth.Manager, stop func()) *githubappsetup.Manager {
+	m, err := githubappsetup.New(githubappsetup.Config{
+		Dir:       dir,
+		PublicURL: publicURL,
+		OwnerFile: ownerFile,
+		APIURL:    env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"),
+		Authorize: adminKeyAuthorizer(authm),
+		OnConfigured: func() {
+			log.Printf("GitHub App saved to %s; restarting to load it", dir)
+			time.Sleep(time.Second)
+			stop()
+		},
+	})
+	must(err)
+	log.Printf("no GitHub App configured; run %q in the control container and open the link it prints, or open %s%s with the admin key", "runnerhub-setup-link", strings.TrimRight(publicURL, "/"), githubappsetup.SetupPath)
+	return m
+}
+
+func noGitHubAppConfigured(values ...string) bool {
+	for _, v := range values {
+		if v != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func allowedImages() map[string]struct{} {
+	allowed := map[string]struct{}{}
+	for _, x := range strings.Split(env("RUNNERHUB_ALLOWED_IMAGES", images.DefaultRunnerImage), ",") {
+		if x = strings.TrimSpace(x); x != "" {
+			allowed[x] = struct{}{}
+		}
+	}
+	return allowed
+}
+
+// newGitHubBackend builds the GitHub App backed clients, or returns nils when
+// no App is configured.
+func newGitHubBackend(issuer, slug string, savedKey []byte) (githubrunner.Backend, githubrunner.Catalog, githubauth.QueueTokenSource) {
+	if issuer == "" {
+		return nil, nil, nil
+	}
+	apiURL := env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com")
+	key := savedKey
+	if key == nil {
+		var err error
+		key, err = os.ReadFile(mustEnv("RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE"))
+		must(err)
+	}
+	tokens, err := githubrunner.NewGitHubAppTokenSource(githubrunner.GitHubAppConfig{Issuer: issuer, AppSlug: slug, PrivateKeyPEM: key, BaseURL: apiURL})
+	must(err)
+	gh, err := githubrunner.NewHTTPBackendWithBaseURL(nil, tokens, apiURL)
+	must(err)
+	catalog, err := githubrunner.NewHTTPCatalog(nil, tokens, apiURL)
+	must(err)
+	return gh, catalog, tokens
+}
+
+// newGitHubBrowserAuth returns nil when browser sign-in is not configured and
+// exits when it is only partially configured.
+func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDir string, dashboardApp bool, queueTokens githubauth.QueueTokenSource) *githubauth.Manager {
+	if clientSecret == "" && publicURL == "" {
+		return nil
+	}
+	if clientID == "" || clientSecret == "" || slug == "" || publicURL == "" {
+		log.Fatal("GitHub browser auth requires RUNNERHUB_GITHUB_APP_CLIENT_ID (or legacy RUNNERHUB_GITHUB_APP_ISSUER), RUNNERHUB_GITHUB_CLIENT_SECRET, RUNNERHUB_GITHUB_APP_SLUG, and RUNNERHUB_PUBLIC_URL")
+	}
+	// A dashboard-created App's owner binding lives with its credentials, and
+	// its absence fails ownership closed; operator-configured Apps keep
+	// explicit first-sign-in ownership.
+	bindingDir := ""
+	if dashboardApp {
+		bindingDir = appDir
+	}
+	m, err := githubauth.New(githubauth.Config{ClientID: clientID, ClientSecret: clientSecret, AppSlug: slug, PublicURL: publicURL, APIURL: env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"), StateDir: authStateDir(dbPath), QueueTokens: queueTokens, BindingDir: bindingDir, RequireBinding: dashboardApp})
+	must(err)
+	return m
+}
+
+func authStateDir(dbPath string) string {
+	return env("RUNNERHUB_GITHUB_AUTH_STATE_DIR", filepath.Dir(dbPath))
+}
+
+// envPrivateKey reads RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE. A missing or
+// empty file (the release bundle mounts /dev/null) means "not configured".
+func envPrivateKey() []byte {
+	path := os.Getenv("RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE")
+	if path == "" {
+		return nil
+	}
+	key, err := os.ReadFile(path) // #nosec G304 G703 -- trusted service configuration.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	must(err)
+	// Match the scale-set manager exactly: only a zero-length file is empty.
+	if len(key) == 0 {
+		return nil
+	}
+	return key
+}
+
+// hasAdminKey reports whether the parsed API keys include an admin key, the
+// only credential setup accepts. Malformed specs parse to no keys.
+func hasAdminKey(keys map[string]auth.Principal) bool {
+	for _, p := range keys {
+		if p.IsAdmin() {
+			return true
+		}
+	}
+	return false
+}
+
+// startStuckJobWatchdog starts the dry-run stuck-job watchdog when
+// RUNNERHUB_STUCK_JOB_WATCHDOG=dry-run. It never cancels or re-runs workflows.
+func startStuckJobWatchdog(ctx context.Context, st stuckjobs.Store, gh githubrunner.Backend) {
+	switch mode := strings.ToLower(strings.TrimSpace(os.Getenv("RUNNERHUB_STUCK_JOB_WATCHDOG"))); mode {
+	case "", "off":
+	case "dry-run":
+		lister, ok := gh.(stuckjobs.QueueLister)
+		if !ok {
+			log.Printf("stuck-job watchdog disabled: GitHub App is not configured")
+			return
+		}
+		wd := &stuckjobs.Watchdog{Store: st, GitHub: lister, Policy: stuckjobs.DefaultPolicy(), Interval: 2 * time.Minute}
+		log.Printf("stuck-job watchdog enabled in dry-run mode")
+		go func() {
+			if err := wd.Run(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("stuck-job watchdog stopped: %v", err)
+			}
+		}()
+	default:
+		log.Fatalf("RUNNERHUB_STUCK_JOB_WATCHDOG must be off or dry-run, got %q", mode)
+	}
+}

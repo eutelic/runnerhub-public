@@ -1,0 +1,18 @@
+{
+  "graph": {
+    "nodes": {
+      "store": {"name":"store","type":"app","data":{"root":"apps/store","targets":{"build":{"executor":"@nx/vite:build"}}}},
+      "store-e2e": {"name":"store-e2e","type":"e2e","data":{"root":"apps/store-e2e","targets":{"e2e":{"executor":"@nx/playwright:playwright"}}}},
+      "@shop/cart": {"name":"@shop/cart","type":"lib","data":{"root":"libs/cart","sourceRoot":"libs/cart/src"}},
+      "@shop/prices": {"name":"@shop/prices","type":"lib","data":{"root":"libs/prices","sourceRoot":"libs/prices/src"}},
+      "admin": {"name":"admin","type":"app","data":{"root":"apps/admin","targets":{"build":{"executor":"@nx/vite:build"}}}}
+    },
+    "dependencies": {
+      "store": [{"source":"store","target":"@shop/cart","type":"dynamic"}],
+      "store-e2e": [{"source":"store-e2e","target":"store","type":"implicit"}],
+      "@shop/cart": [{"source":"@shop/cart","target":"@shop/prices","type":"static"}],
+      "@shop/prices": [],
+      "admin": []
+    }
+  }
+}

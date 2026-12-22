@@ -1,0 +1,65 @@
+runnerhub:
+  enable_scaleset: true
+  diagnostics_enabled: false
+  stuck_job_watchdog: dry-run
+
+github:
+  enabled: true
+  setup_method: dashboard
+  app_id: 1
+  client_id: disabled-for-catalog-ci
+  app_slug: disabled-for-catalog-ci
+  client_secret: disabled-for-catalog-ci
+  private_key: disabled-for-catalog-ci
+  public_url: http://127.0.0.1:30688
+
+network:
+  web_port:
+    bind_mode: published
+    port_number: 30688
+    host_ips:
+      - 127.0.0.1
+
+storage:
+  data:
+    type: ix_volume
+    ix_volume_config:
+      dataset_name: data
+      create_host_path: true
+      acl_enable: false
+  agent_state:
+    type: ix_volume
+    ix_volume_config:
+      dataset_name: agent-state
+      create_host_path: true
+      acl_enable: false
+  scaleset_state:
+    type: ix_volume
+    ix_volume_config:
+      dataset_name: scaleset-state
+      create_host_path: true
+      acl_enable: false
+  secrets:
+    type: ix_volume
+    ix_volume_config:
+      dataset_name: secrets
+      create_host_path: true
+      acl_enable: false
+  github_app:
+    type: ix_volume
+    ix_volume_config:
+      dataset_name: github-app
+      create_host_path: true
+      acl_enable: false
+
+resources:
+  limits:
+    cpus: 2
+    memory: 2048
+
+ix_volumes:
+  data: /opt/tests/mnt/runnerhub/data
+  agent-state: /opt/tests/mnt/runnerhub/agent-state
+  scaleset-state: /opt/tests/mnt/runnerhub/scaleset-state
+  secrets: /opt/tests/mnt/runnerhub/secrets
+  github-app: /opt/tests/mnt/runnerhub/github-app
