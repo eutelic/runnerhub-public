@@ -59,7 +59,7 @@ sudo_cmd install -d -m 0755 -o root -g root /usr/local/share/runnerhub-android
 sudo_cmd install -d -m 0755 -o root -g root "$RUNNER_DIR"
 sudo_cmd chown -R root:root "$RUNNER_DIR"
 sudo_cmd chmod -R a+rX "$RUNNER_DIR"
-sudo_cmd -u "$NATIVE_USER" python3 -c 'import os,fcntl,stat; s=os.stat("/dev/kvm"); assert stat.S_ISCHR(s.st_mode); fd=os.open("/dev/kvm",os.O_RDWR); assert fcntl.ioctl(fd,0xAE00,0)==12; os.close(fd)'
+sudo_as "$NATIVE_USER" python3 -c 'import os,fcntl,stat; s=os.stat("/dev/kvm"); assert stat.S_ISCHR(s.st_mode); fd=os.open("/dev/kvm",os.O_RDWR); assert fcntl.ioctl(fd,0xAE00,0)==12; os.close(fd)'
 if [ "$(getconf _NPROCESSORS_ONLN)" -lt 4 ]; then
   echo "Android emulator needs at least 4 available CPU cores" >&2
   exit 61
@@ -68,7 +68,7 @@ if ! awk '/^MemAvailable:/ { if ($2 >= 8388608) ready=1 } END { exit !ready }' /
   echo "Android emulator needs 8 GiB available RAM" >&2
   exit 61
 fi
-free_kb="$(sudo_cmd -u "$NATIVE_USER" df -Pk "$NATIVE_HOME" | awk 'END {print $4}')"
+free_kb="$(sudo_as "$NATIVE_USER" df -Pk "$NATIVE_HOME" | awk 'END {print $4}')"
 if [ "$free_kb" -lt 20971520 ]; then
   echo "Android emulator needs 20 GiB available disk space" >&2
   exit 61
@@ -89,7 +89,7 @@ cleanup_stage() {
 }
 trap cleanup_stage 0
 trap 'exit 1' 1 2 15
-installed_runner_version="$(sudo_cmd -u "$NATIVE_USER" cat "$RUNNER_DIR/.runnerhub-runner-version" 2>/dev/null || true)"
+installed_runner_version="$(sudo_as "$NATIVE_USER" cat "$RUNNER_DIR/.runnerhub-runner-version" 2>/dev/null || true)"
 if [ "$installed_runner_version" != "$RUNNER_VERSION" ]; then
   echo "Downloading verified GitHub Actions runner $RUNNER_VERSION..."
   curl -fL --retry 3 --connect-timeout 15 \
@@ -111,7 +111,7 @@ if [ "$installed_runner_version" != "$RUNNER_VERSION" ]; then
   printf '%s\n' "$RUNNER_VERSION" > "$tmp/runner-version"
   sudo_cmd install -m 0644 -o root -g root "$tmp/runner-version" "$RUNNER_DIR/.runnerhub-runner-version"
 fi
-sudo_cmd -u "$NATIVE_USER" test -x "$RUNNER_DIR/run.sh"
+sudo_as "$NATIVE_USER" test -x "$RUNNER_DIR/run.sh"
 echo "Extracting RunnerHub agent from published image..."
 stage_id="$(docker_cmd create "$IMAGE")"
 docker_cmd cp "$stage_id:/usr/local/bin/runnerhub-agent" "$tmp/runnerhub-agent"

@@ -1,6 +1,7 @@
 package ownerclaim
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -280,5 +281,28 @@ func TestLockExcludesOtherHoldersAndTimesOut(t *testing.T) {
 	unlock()
 	if err := <-got; err != nil {
 		t.Fatalf("second lock after release: %v", err)
+	}
+}
+
+func TestLockContextStopsWaitingWhenTheContextEnds(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	u, err := LockContext(ctx, dir)
+	if err == nil {
+		u()
+		t.Skip("this platform does not exclude a second holder")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want the context's error", err)
+	}
+	if waited := time.Since(start); waited > lockWait/2 {
+		t.Fatalf("waited %s after the context ended", waited)
 	}
 }

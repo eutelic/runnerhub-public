@@ -30,6 +30,8 @@ type idleRemoval struct {
 	gone     map[int64]bool // runners GitHub no longer has
 	steps    []string
 	requests int // for replacement runners
+	outdated []string
+	health   string
 
 	remove    func(ctx context.Context, id int64) error // replaces a normal answer
 	lookup    func(ctx context.Context, id int64) error
@@ -70,7 +72,12 @@ func (r *idleRemoval) RoundTrip(req *http.Request) (*http.Response, error) {
 	case "/api/v1/workers":
 		_ = json.NewEncoder(w).Encode(r.workers)
 	case "/api/v1/pools/p/health":
-		_, _ = w.WriteString(`{"healthy":true}`)
+		health := poolHealthResponse{Healthy: true}
+		if r.health != "" {
+			_ = json.Unmarshal([]byte(r.health), &health)
+		}
+		health.OutdatedEgressWorkers = r.outdated
+		_ = json.NewEncoder(w).Encode(health)
 	case "/api/v1/pools/p/scale-admission":
 		_ = json.NewEncoder(w).Encode(scaleAdmissionResponse{Verified: true, Healthy: true})
 	case "/api/v1/scale-events":
@@ -101,6 +108,7 @@ func readyWorker(id int64) workerResponse {
 func newIdleRemoval(t *testing.T, idle int64) *idleRemoval {
 	r := &idleRemoval{
 		gone:      map[int64]bool{},
+		health:    `{"healthy":true}`,
 		remove:    func(context.Context, int64) error { return nil },
 		lookup:    func(context.Context, int64) error { return nil },
 		hubStatus: func(context.Context, string) int { return http.StatusOK },
@@ -613,6 +621,85 @@ func TestUnrecordedIdleRemovalIsNotStarted(t *testing.T) {
 	r := newIdleRemoval(t, 1)
 	r.syncWorkers(r.workers)
 	r.journal += "/missing"
-	r.retireIdleWorkers(t.Context(), r.workers, 1, 0, newRemovalBudget())
+	r.retireIdleWorkers(t.Context(), r.workers, nil, 1, 0, newRemovalBudget())
 	r.want(t, 1, 0)
+}
+
+// A stricter network profile replaces idle runners even while demand would keep
+// them. GitHub still decides whether a runner is idle.
+func TestOutdatedIdleRunnersAreRetired(t *testing.T) {
+	r := newIdleRemoval(t, 3)
+	busy := readyWorker(4)
+	busy.State, busy.JobID = "busy", "job"
+	r.workers = append(r.workers, busy)
+	r.outdated = []string{"w-1", "w-2", "w-4", "w-unknown"}
+	r.remove = failFor(2, scaleset.JobStillRunningError)
+	r.pass(t, 3)
+	r.want(t, 3, 0, "remove 1", "idle-removed 1", "remove 2")
+
+	// With no demand, an outdated runner is not asked about twice in a pass.
+	r = newIdleRemoval(t, 2)
+	r.outdated = []string{"w-1"}
+	r.pass(t, 0)
+	r.want(t, 0, 0, "remove 1", "idle-removed 1", "remove 2", "idle-removed 2")
+
+	// An unknown outcome is settled later and counts as the removal it may be.
+	r = newIdleRemoval(t, 2)
+	r.outdated = []string{"w-1"}
+	r.remove = failFor(1, context.DeadlineExceeded)
+	r.pass(t, 1)
+	r.want(t, 2, 1, "remove 1")
+}
+
+// The control plane names idle runners on hosts that take no new work. They go
+// before any other, and only while assigned jobs do not need them.
+func TestNamedIdleRunnersAreRetired(t *testing.T) {
+	const named2 = `,"retireRunners":[{"workerId":"w-2","githubRunnerId":2}]`
+	for _, tc := range []struct {
+		name, named   string
+		min, jobs     int
+		removeErr     error
+		count, record int
+		steps         []string
+	}{
+		{"others stay in the reserve", named2, 2, 0, nil, 1, 0, []string{"remove 2", "idle-removed 2"}},
+		{"named before older when there are too many", named2, 1, 0, nil, 1, 0, []string{"remove 2", "idle-removed 2"}},
+		{"kept while jobs need every runner", named2, 1, 2, nil, 2, 0, nil},
+		{"kept if GitHub gave it a job", named2, 2, 0, scaleset.JobStillRunningError, 2, 0, []string{"remove 2"}},
+		{"counted until the removal is confirmed", named2, 2, 0, errGitHub, 2, 1, []string{"remove 2"}},
+		{"other registration", `,"retireRunners":[{"workerId":"w-2","githubRunnerId":3}]`, 2, 0, nil, 2, 0, nil},
+		{"other worker", `,"retireRunners":[{"workerId":"w-1","githubRunnerId":2}]`, 2, 0, nil, 2, 0, nil},
+		{"older control plane", "", 2, 0, nil, 2, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newIdleRemoval(t, 2)
+			r.min = tc.min
+			r.health = `{"healthy":true,"warmAllowed":true,"warmSlots":0,"capacityLimit":4,"maxIdleAgeSeconds":1800` + tc.named + `}`
+			for i := range r.workers {
+				r.workers[i].RegisteredAt = time.Now().Add(time.Duration(i-10) * time.Second)
+			}
+			r.remove = failFor(2, tc.removeErr)
+			r.pass(t, tc.jobs)
+			r.want(t, tc.count, tc.record, tc.steps...)
+		})
+	}
+}
+
+// A runner can be named for both reasons, and is then removed once.
+func TestOutdatedAndNamedIdleRunners(t *testing.T) {
+	r := newIdleRemoval(t, 3)
+	r.min = 3
+	r.outdated = []string{"w-1"}
+	r.health = `{"healthy":true,"warmAllowed":true,"warmSlots":0,"capacityLimit":4,"maxIdleAgeSeconds":1800,"retireRunners":[{"workerId":"w-1","githubRunnerId":1},{"workerId":"w-3","githubRunnerId":3}]}`
+	r.pass(t, 0)
+	r.want(t, 1, 0, "remove 1", "idle-removed 1", "remove 3", "idle-removed 3")
+}
+
+func TestNamedRunnerStillFirstAfterFailedRemoval(t *testing.T) {
+	r := newIdleRemoval(t, 2)
+	r.min = 1
+	r.health = `{"healthy":true,"warmAllowed":true,"warmSlots":0,"capacityLimit":4,"retireRunners":[{"workerId":"w-2","githubRunnerId":2}]}`
+	r.tryRemoval(2)
+	r.pass(t, 0)
+	r.want(t, 1, 0, "remove 2", "idle-removed 2")
 }

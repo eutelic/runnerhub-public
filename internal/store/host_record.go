@@ -35,6 +35,7 @@ func (r hostRecord) host() core.Host {
 }
 
 func encodeHost(h core.Host) ([]byte, error) {
+	h.Unavailable = nil // Derived on read.
 	return json.Marshal(hostRecord{
 		Host:                    h,
 		MachineFingerprints:     h.MachineFingerprints,

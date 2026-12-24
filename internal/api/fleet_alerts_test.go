@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -316,5 +317,35 @@ func TestFleetAlertConcurrentActionsSurviveSampling(t *testing.T) {
 		if err != nil || alert.AcknowledgedAt.IsZero() || alert.MutedUntil.IsZero() || alert.State != "active" {
 			t.Fatalf("lost concurrent update: %+v err=%v", alert, err)
 		}
+	}
+}
+
+func TestFleetAlertsReportLostEgressIsolation(t *testing.T) {
+	now := time.Now().UTC()
+	host := core.Host{ID: "h1", Name: "nas", State: core.HostOnline, LastSeenAt: now, SystemTags: map[string]string{
+		core.EgressIsolationTag: core.EgressIsolationUnprotected, core.EgressUnavailableReasonTag: "iptables_rules_rejected"}}
+	find := func(h core.Host) *fleetAlertCandidate {
+		for _, c := range detectHostAlerts([]core.Host{h}, now) {
+			if c.Cause == "egress_isolation_lost" && c.EntityID == "h1" {
+				return &c
+			}
+		}
+		return nil
+	}
+	if got := find(host); got == nil || got.Severity != "critical" || !strings.Contains(got.Detail, "iptables_rules_rejected") {
+		t.Fatalf("unprotected: %+v", got)
+	}
+	host.SystemTags[core.EgressIsolationTag] = core.EgressIsolationStopped
+	if got := find(host); got == nil || got.Severity != "critical" {
+		t.Fatalf("stopped: %+v", got)
+	}
+	host.State = core.HostOffline
+	if got := find(host); got != nil {
+		t.Fatalf("offline host: %+v", got)
+	}
+	host.State = core.HostOnline
+	delete(host.SystemTags, core.EgressIsolationTag)
+	if got := find(host); got != nil {
+		t.Fatalf("recovered: %+v", got)
 	}
 }

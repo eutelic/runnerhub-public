@@ -11,6 +11,7 @@ const {chromium}=require('playwright');
  const worker={id:'w',poolId:'p',hostId:'h',state:'busy',jobName:'Browser job',resources:pool.resources,reservedResources:pool.resources,repository:'example/private',workflowRunId:123,createdAt:new Date().toISOString()};
  for(const viewport of [{width:1440,height:1000},{width:390,height:844}]){
   // The dashboard CSP forbids eval; Playwright's waitForFunction needs it in the test page only.
+  delete host.availabilitySchedule;
   const context=await browser.newContext({viewport,bypassCSP:true});
   const page=await context.newPage();
   const errors=[],requests=[];
@@ -23,6 +24,10 @@ const {chromium}=require('playwright');
   await page.route('**/auth/github/status',route=>route.fulfill({json:{enabled:true,authenticated:true,user:'browser-test',csrf:'fixture'}}));
   await page.route('**/api/**',route=>{
    const url=new URL(route.request().url());requests.push(url.pathname+url.search);
+   if(url.pathname==='/api/v1/hosts/h/availability-schedule'&&route.request().method()==='PUT'){
+    host.availabilitySchedule=route.request().postDataJSON();
+    return route.fulfill({json:host});
+   }
    const data={
     '/api/v1/hosts':[host],'/api/v1/pools':[pool],'/api/v1/workers':[worker],
     '/api/v1/workers/history':{items:[worker],total:1,limit:20,offset:0},
@@ -53,11 +58,18 @@ const {chromium}=require('playwright');
   await page.locator('details[data-host-settings="h"] summary').click();
   const priority=page.locator('[data-host-priority-input="h"]');
   await priority.fill('37');
+  const windows=page.locator('[data-host-availability-field="windows"]');
+  await windows.fill('mon-tue 22:00-06:00');
+  await page.locator('[data-host-availability-field="zone"]').fill('UTC');
   await page.locator('#refresh-now').click();
   await page.waitForFunction(()=>!document.getElementById('refresh-now').disabled);
   assert.equal(await priority.inputValue(),'37');
   assert.match(await page.locator('#hosts').innerText(),/2 \/ 8 cores/);
   assert.equal(requests.filter(x=>x==='/api/v1/hosts').length,2);
+  assert.equal(await windows.inputValue(),'mon-tue 22:00-06:00');
+  await page.locator('[data-host-availability-action="save-schedule"]').click();
+  await page.locator('[data-host-availability-action="clear-schedule"]').waitFor();
+  assert.deepEqual(host.availabilitySchedule,{timeZone:'UTC',windows:[{days:['mon','tue'],start:'22:00',end:'06:00'}]});
   await page.locator('.page-nav [data-page="active"]').click();
   assert.match(await page.locator('#active-runners').innerText(),/Browser job/);
   await page.locator('#github-queue-refresh').click();

@@ -440,6 +440,11 @@ func HostRejectionReasonWithCapacity(h core.Host, pool core.RunnerPool, used, ca
 }
 
 func schedulableHost(h core.Host) bool {
+	return enabledHost(h) && h.Unavailable == nil
+}
+
+// enabledHost ignores the host's schedule and maintenance window.
+func enabledHost(h core.Host) bool {
 	return h.State == core.HostOnline && !h.SchedulingDisabled && !h.LostCleanupFull()
 }
 
@@ -449,6 +454,9 @@ func hostRejectionReasonWithCapacity(h core.Host, pool core.RunnerPool, used, ca
 	}
 	if h.SchedulingDisabled {
 		return "host disabled for scheduling"
+	}
+	if h.Unavailable != nil {
+		return h.Unavailable.Reason
 	}
 	// A disk-only reservation becomes zero on trusted tmpfs workers. Such a
 	// worker would consume no accounted resources and permit unbounded admission.
@@ -526,6 +534,9 @@ func specializedHostRejectionReason(h core.Host, pool core.RunnerPool) string {
 	if androidOnly && !core.IsAndroidEmulatorPool(pool) {
 		return "dedicated native KVM host only accepts Android emulator jobs"
 	}
+	if reason := egressRejectionReason(h, pool); reason != "" {
+		return reason
+	}
 	if !core.IsAndroidEmulatorPool(pool) {
 		return ""
 	}
@@ -536,6 +547,33 @@ func specializedHostRejectionReason(h core.Host, pool core.RunnerPool) string {
 		return "KVM unavailable to the host runner user (verified hardware.kvm capability missing)"
 	}
 	return ""
+}
+
+// egressRejectionReason keeps a restricted pool off every host whose agent has
+// not verified enforcement. It reads SystemTags only, so an operator-defined
+// tag cannot stand in for the capability.
+func egressRejectionReason(h core.Host, pool core.RunnerPool) string {
+	if !pool.RestrictsEgress() || h.SystemTags[core.EgressInternetOnlyTag] == "true" && h.Provider == "docker" && pool.EgressPolicy == core.EgressInternetOnly {
+		return ""
+	}
+	reason := "host cannot enforce the " + pool.EgressPolicy + " egress policy"
+	switch detail := h.SystemTags[core.EgressUnavailableReasonTag]; {
+	case h.Provider != "docker":
+		return reason + " (requires a Docker host)"
+	case detail == core.EgressNotChecked:
+		return "host has not verified the " + pool.EgressPolicy + " egress policy yet; try again in a minute"
+	case detail != "":
+		return reason + " (" + detail + ")"
+	default:
+		return reason + " (not reported; update the agent)"
+	}
+}
+
+// WantsEgressCheck reports whether a Docker host should verify that it can
+// enforce the pool's egress policy, because the pool could otherwise run there.
+func WantsEgressCheck(h core.Host, pool core.RunnerPool) bool {
+	return pool.EffectiveTrust() == core.TrustTrusted && pool.EgressPolicy == core.EgressInternetOnly &&
+		h.Provider == "docker" && matchTags(h.Tags, pool.HostSelector) && supportsIsolation(h, pool.Isolation)
 }
 
 func EffectiveWorkerResources(w core.Worker) core.Resources {
@@ -648,12 +686,14 @@ func supportsIsolation(h core.Host, mode core.IsolationMode) bool {
 // resource limits a domain to fewer workers than the configured concurrency,
 // CPU may grow to fill that smaller number of slots. It deliberately ignores
 // CPU overcommit: requests that grew into it would use up the extra slots and
-// leave as few jobs running as before, under more contention. known is false when no
+// leave as few jobs running as before, under more contention. It also ignores
+// schedules and maintenance windows, so that a pool's size does not change with
+// the time of day. known is false when no
 // compatible domain can hold even one worker, in which case no ceiling applies.
 func AutoSizeCPUCeiling(hosts []core.Host, pool core.RunnerPool) (ceiling int64, known bool) {
 	domainCapacity := make(map[string]core.Resources)
 	for _, h := range hosts {
-		if !schedulableHost(h) {
+		if !enabledHost(h) {
 			continue
 		}
 		key := placementDomainKey(h)
@@ -664,7 +704,7 @@ func AutoSizeCPUCeiling(hosts []core.Host, pool core.RunnerPool) (ceiling int64,
 		}
 	}
 	for _, h := range hosts {
-		if !schedulableHost(h) {
+		if !enabledHost(h) {
 			continue
 		}
 		if !matchTags(h.Tags, pool.HostSelector) || specializedHostRejectionReason(h, pool) != "" || !supportsIsolation(h, pool.Isolation) {

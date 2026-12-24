@@ -27,6 +27,9 @@ func (s *SQLite) PlacementSnapshot(ctx context.Context) ([]core.Host, []core.Wor
 	if err != nil {
 		return nil, nil, err
 	}
+	for i := range hosts {
+		hosts[i] = s.withAvailability(hosts[i])
+	}
 	return hosts, workers, tx.Commit()
 }
 

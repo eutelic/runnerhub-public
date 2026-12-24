@@ -28,6 +28,8 @@ function calls between features instead of introducing async module loading.
   `efficiency.js`: feature renderers and bounded user actions.
 - `repositories.js`, `onboarding.js`, `machines.js`, `deployments.js`: setup and
   operation workflows. Their callbacks use the shared API helper and refresh path.
+- `access.js`: the owner-only Access section on the Repositories page, which lists,
+  adds and removes GitHub sign-in grants. The API enforces the owner check.
 - `navigation.js`, `events.js`, `app.js`: page navigation, delegated bindings and
   startup, respectively.
 
@@ -60,9 +62,11 @@ whose ID is always `listeners:none-ready`. The dashboard hides `grouped` rows.
 operator acknowledged; Acknowledge is offered again after a later rise.
 
 `GET /api/v1/fleet-alert-delivery` reports whether webhook delivery is configured
-and the last attempt. Any viewer can read it; only admins get `endpoint` (scheme
-and host) and `canTest`. `POST /api/v1/fleet-alert-delivery/test` is admin-only,
-makes one attempt, and returns its result with status 200 even if delivery failed.
+and, in `destinations`, each destination's name, filters and last attempt. Any
+viewer can read it; only admins get `endpoint` (scheme and host) and `canTest`.
+`POST /api/v1/fleet-alert-delivery/test` is admin-only and makes one attempt per
+destination. It returns status 200 even if delivery failed: `state` is `delivered`
+only if every destination accepted the test, and `results` has one entry for each.
 Neither returns the URL path, token or response body. Configuration and the
 payload are described in [Self-hosting](SELF_HOSTING.md#alert-notifications).
 

@@ -203,3 +203,18 @@ func TestCompositeStepEnvironmentCannotInjectCode(t *testing.T) {
 		})
 	}
 }
+
+// GitHub's contents lookup trims the requested path, so a padded directory
+// would read a different action than the one the step names.
+func TestCompositeRejectsPaddedActionDirectory(t *testing.T) {
+	for _, dir := range []string{" foo", "foo ", "\tfoo"} {
+		source := strings.Replace(localActionWorkflow, "uses: ./.github/actions/test", `uses: "./`+strings.ReplaceAll(dir, "\t", `\t`)+`"`, 1)
+		got, err := ClassifyWorkflowWithLocalActions([]byte(source), func(name string, _ int64) ([]byte, error) {
+			t.Errorf("%q: read %q", dir, name)
+			return nil, fs.ErrNotExist
+		})
+		if err != nil || got.Purpose != PurposeUnknown {
+			t.Errorf("%q: classification = %+v, err = %v", dir, got, err)
+		}
+	}
+}

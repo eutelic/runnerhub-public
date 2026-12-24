@@ -45,6 +45,20 @@ func (s *Service) enroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.Hub.Enroll(r.Context(), bearer(r), in)
+	if errors.Is(err, agenthub.ErrEnrollmentGrantSpent) {
+		// Not retryable with this token, so no Retry-After.
+		log.Printf("agent enrollment failed after consuming a one-time token: %v", err)
+		problem(w, http.StatusServiceUnavailable, errors.New("enrollment could not be stored and the one-time token is spent; start a new bootstrap"))
+		return
+	}
+	if errors.Is(err, agenthub.ErrEnrollmentUnavailable) {
+		// The token was valid. Keep storage details out of the response and
+		// tell the agent to retry instead of reporting a bad credential.
+		log.Printf("agent enrollment unavailable: %v", err)
+		w.Header().Set("Retry-After", "5")
+		problem(w, http.StatusServiceUnavailable, errors.New("enrollment temporarily unavailable; retry"))
+		return
+	}
 	if err != nil {
 		problem(w, http.StatusUnauthorized, err)
 		return
@@ -68,9 +82,14 @@ func (s *Service) heartbeat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-RunnerHub-Agent-Token", rotated)
 	}
 	w.Header().Set(agent.ResourceAuditHeader, "1")
+	w.Header().Set(agent.RegistryMirrorAuditHeader, "1")
 	w.Header().Set(agent.MachineFingerprintHeader, "1")
 	w.Header().Set(agent.HostCPUHeader, "1")
+	w.Header().Set(agent.JobDiagnosticsHeader, "1")
 	w.Header().Set(agent.CommandConcurrencyHeader, "1")
+	if s.wantsEgressCheck(r.Context(), in) {
+		w.Header().Set(agent.EgressCheckHeader, "1")
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -137,7 +156,7 @@ func (s *Service) results(w http.ResponseWriter, r *http.Request) {
 	// host from the exact persisted command before checking the bearer token.
 	hostID := ""
 	if command, err := s.Store.GetCommand(r.Context(), in.CommandID); err == nil &&
-		(command.Command.Type == agent.CommandUpdateAgent || command.Command.Type == agent.CommandHostPortProbe || command.Command.Type == agent.CommandHostDiagnostics) {
+		(command.Command.Type == agent.CommandUpdateAgent || command.Command.Type == agent.CommandHostPortProbe || command.Command.Type == agent.CommandHostDiagnostics || command.Command.Type == agent.CommandWakeHost) {
 		if command.Command.WorkerID != in.WorkerID {
 			unauthorizedAgent(w)
 			return

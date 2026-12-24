@@ -38,9 +38,13 @@ func main() {
 	must(ensurePrivateDir(stateDir))
 	providers := map[string]provider.Provider{}
 	var hostPortProber agent.HostPortProber
+	var egressChecker agent.EgressChecker
+	var jobDiagnostics agent.JobDiagnosticsCollector
 
 	switch kind {
 	case "docker":
+		mirror, err := registryMirrorConfig(os.Getenv)
+		must(err)
 		p, err := dockerprovider.New(dockerprovider.Config{
 			HostID:                 name,
 			PortProbeImage:         env("RUNNERHUB_PORT_PROBE_IMAGE", ""),
@@ -51,13 +55,20 @@ func main() {
 			DinDImage:              env("RUNNERHUB_DIND_IMAGE", images.DefaultDinDImage),
 			AllowPrivilegedWorkers: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false),
 			BudgetContainers:       boolEnv("RUNNERHUB_DOCKER_BUDGET_CONTAINER", false),
+			EgressDNS:              strings.Fields(strings.ReplaceAll(env("RUNNERHUB_EGRESS_DNS", ""), ",", " ")),
+			RegistryMirror:         mirror,
 		})
 		must(err)
 		hostPortProber = p
+		egressChecker = p
 		var selected provider.Provider = p
 		if boolEnv("RUNNERHUB_DIAGNOSTICS_ENABLED", false) {
 			selected = newDiagnosticProvider(p, env("RUNNERHUB_DOCKER_BINARY", "docker"))
 			log.Printf("worker startup diagnostics enabled")
+		}
+		if boolEnv("RUNNERHUB_JOB_DIAGNOSTICS_ENABLED", false) {
+			jobDiagnostics = p
+			log.Printf("job failure diagnostics enabled: redacted runner log tails are sent to the control plane")
 		}
 		providers[kind] = selected
 
@@ -148,6 +159,8 @@ func main() {
 		AgentVersion:        version,
 		Updater:             updater,
 		HostPortProber:      hostPortProber,
+		EgressChecker:       egressChecker,
+		JobDiagnostics:      jobDiagnostics,
 		PlacementDomainID:   env("RUNNERHUB_PLACEMENT_DOMAIN_ID", ""),
 		MachineFingerprints: machineFingerprints(),
 		AllowInsecureHTTP:   boolEnv("RUNNERHUB_ALLOW_INSECURE_HTTP", false),

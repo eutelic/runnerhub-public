@@ -1,5 +1,7 @@
 package core
 
+import "strings"
+
 const (
 	MaxWarmRunners         = 2
 	DefaultWarmIdleSeconds = 1800
@@ -32,4 +34,18 @@ func (w Worker) HasJobEvidence() bool {
 	return !w.StartedAt.IsZero() || !w.QueuedAt.IsZero() || !w.AcquiredAt.IsZero() ||
 		!w.CompletedAt.IsZero() || !w.GitHubStartedAt.IsZero() || w.JobResult != "" ||
 		w.JobID != "" || w.GitHubJobID != "" || w.JobName != "" || w.WorkflowRunID != 0
+}
+
+// JobStarted reports whether a job is known to have run on the worker. GitHub
+// can report the result without the start.
+func (w Worker) JobStarted() bool {
+	if !w.StartedAt.IsZero() {
+		return true
+	}
+	switch strings.ToLower(w.JobResult) {
+	case "success", "succeeded", "failure", "failed":
+		// RunnerHub's own failures have no job, or leave the worker failed.
+		return w.JobID != "" && w.State != WorkerFailed
+	}
+	return false
 }

@@ -66,7 +66,7 @@ func (s *SQLite) ReleaseLostHostWorker(ctx context.Context, r LostWorkerRelease)
 			return res, err
 		}
 	}
-	if !r.QuarantineOnly && r.Before.HostLostAt.IsZero() {
+	if !r.QuarantineOnly && !r.Unassigned && r.Before.HostLostAt.IsZero() {
 		plan.CommandsExpired, err = expireHostCommands(ctx, tx, host.ID, r.Before.ID, r.Now)
 		if err != nil {
 			return res, err
@@ -149,6 +149,9 @@ func (s *SQLite) archiveHost(ctx context.Context, id, targetID string, now time.
 		return core.Host{}, report, fmt.Errorf("%w: %d unacknowledged agent commands remain", ErrHostNotArchivable, pending)
 	}
 
+	if err := withdrawWake(ctx, tx, &host, now); err != nil {
+		return core.Host{}, report, err
+	}
 	host.State = core.HostArchived
 	host.ArchivedAt = now.UTC()
 	host.MergedIntoHostID = targetID
@@ -164,6 +167,18 @@ func (s *SQLite) archiveHost(ctx context.Context, id, targetID string, now time.
 		return core.Host{}, report, err
 	}
 	return host, report, nil
+}
+
+// withdrawWake keeps a queued command from waking the archived host or blocking
+// the archival of the host that would send the packet.
+func withdrawWake(ctx context.Context, tx *sql.Tx, host *core.Host, now time.Time) error {
+	if host.WakeAttempt == nil {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE agent_commands SET acked_at=?,lease_until=NULL,payload='{}' WHERE id=? AND acked_at IS NULL`,
+		now.UTC().Format(commandTimestampLayout), host.WakeAttempt.CommandID)
+	host.WakeAttempt = nil
+	return err
 }
 
 // loadArchivableHost validates the host and merge target. done reports an

@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {describeStuckJobs, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
+const {describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
 
 function pool(overrides = {}) {
   return {id: 'p1', name: 'default', scope: {kind:'repository',owner:'eutelic',repository:'runnerhub'},
@@ -406,6 +406,18 @@ test('admission explanations describe the next worker and shared physical resour
   }
 });
 
+test('waking a sleeping host is explained even without a listener target', () => {
+  for (const [waitReason, expected] of [
+    ['host_waking', /being woken\. Waking nas\./],
+    ['wake_blocked', /cannot wake it now\. Waking nas\./],
+  ]) {
+    const [row] = summarize([pool()], [listener()],
+      [healthy({admission:{target:null,unmet:null,waitReason,waitDetail:'Waking nas.'}})]);
+    assert.equal(row.severity, 'attention');
+    assert.match(row.explanation, expected);
+  }
+});
+
 test('unknown or satisfied admission demand never implies a GitHub queue count', () => {
   const row = admission => summarize([pool()], [listener()], [healthy({admission})])[0];
   assert.equal(row(undefined).admission, null);
@@ -426,4 +438,14 @@ test('stuck-job history names the mode and lists recent events',()=>{
   assert.match(shown.summary,/retry mode/);
   assert.equal(shown.rows.length,20);
   assert.equal(shown.rows[0],'2026-12-22T00:00:00Z · stuck_job_rerun (helped) · o/r#1 · the re-run is running');
+});
+
+test('infrastructure retry history names the mode and lists recent events',()=>{
+  assert.deepEqual(describeInfraRetries(null),{summary:'Watchdog history is unavailable.',rows:[]});
+  assert.match(describeInfraRetries({mode:'off',events:[]}).summary,/off\. Nothing is recorded/);
+  assert.match(describeInfraRetries({mode:'dry-run',events:[]}).summary,/never re-run/);
+  const event={createdAt:'2026-12-22T00:00:00Z',action:'infra_retry_rerun',result:'rerun_requested',resourceId:'o/r#1',safeDetail:'accepted'};
+  const shown=describeInfraRetries({mode:'retry',events:[event]});
+  assert.match(shown.summary,/re-run once/);
+  assert.deepEqual(shown.rows,['2026-12-22T00:00:00Z · infra_retry_rerun (rerun_requested) · o/r#1 · accepted']);
 });

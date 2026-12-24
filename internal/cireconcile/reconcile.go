@@ -588,7 +588,10 @@ func (r *Reconciler) classifyWorkflowRun(ctx context.Context, run store.CIWorkfl
 	if err != nil {
 		return workflowparser.WorkflowClassification{}, err
 	}
-	return classifyWithSnapshot(snapshot, run, file.Content)
+	if snapshotMatches(snapshot, run, file.Content) {
+		return workflowparser.ClassifyWorkflowWithLocalActions(file.Content, snapshotActionReader(snapshot))
+	}
+	return r.classifyWithRepository(ctx, run, file.Content, files)
 }
 
 // workflowClassificationExclusionErrors retains the existing distinction

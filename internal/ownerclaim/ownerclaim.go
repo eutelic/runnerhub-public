@@ -144,6 +144,12 @@ func linkUnsupported(err error) bool {
 	return false
 }
 
+// WriteState replaces an auth state file atomically and durably with
+// owner-only permissions. Call it under Lock.
+func WriteState(path string, data []byte) error {
+	return writeAtomic(path, data, os.Rename)
+}
+
 func writeAtomic(path string, data []byte, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

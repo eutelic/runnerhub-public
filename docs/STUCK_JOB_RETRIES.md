@@ -2,6 +2,8 @@
 
 The stuck-job watchdog finds queued GitHub jobs that no runner picks up (see [Detecting jobs that never get picked up](SELF_HOSTING.md#detecting-jobs-that-never-get-picked-up)). By default it is off. In `dry-run` mode it only reports. In `retry` mode it also tries to get the job running, within strict limits.
 
+For jobs that did start and then failed because their host or worker was lost, see [Infrastructure retries](INFRASTRUCTURE_RETRIES.md).
+
 ## What it does
 
 1. **Refresh the listener session.** RunnerHub closes the pool's GitHub message session and opens a new one. The new session reports the pool's assigned jobs again, and RunnerHub starts any missing runners. This doesn't touch your workflow, and running jobs continue. It works for any pool and needs no extra permission.
@@ -25,6 +27,8 @@ Neither step happens when:
 
 - the pool is at its limit, no host has room, or the scheduler reports an ordinary wait;
 - maintenance has paused new workers;
+- the pool has room only because of a host that RunnerHub [woke](SELF_HOSTING.md#waking-a-sleeping-host) less than 10 minutes ago;
+- the only sign that the job is stuck is an idle runner that slept with such a host. For 10 minutes after the wake, the watchdog ignores runners at least 5 minutes old that were waiting for a job since before it, so it judges the pool by its remaining room;
 - the listener isn't ready, hasn't reported within a minute, or connected less than 10 minutes ago;
 - any GitHub read in that check failed;
 - the job has started or has a runner, or more than one pool can serve it.

@@ -33,6 +33,8 @@ type mcpWorkerResponse struct {
 	JobURL              string           `json:"jobUrl,omitempty"`
 	StartupEvidence     []string         `json:"startupEvidence,omitempty"`
 	DiagnosticsRetained bool             `json:"diagnosticsRetained"`
+	// JobDiagnostics is present only for operators and administrators.
+	JobDiagnostics *core.JobDiagnostics `json:"jobDiagnostics,omitempty"`
 }
 
 func (s *Service) mcpWorker(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +50,7 @@ func (s *Service) mcpWorker(w http.ResponseWriter, r *http.Request) {
 	result := mcpWorkerResponse{
 		Worker: worker, DiagnosticsRetained: worker.ProviderDiagnostics != "",
 		StartupEvidence: workerStartupEvidence(worker),
+		JobDiagnostics:  visibleJobDiagnostics(r.Context(), worker),
 	}
 	clearMCPWorkerDetails(&result.Worker)
 	for _, event := range []mcpWorkerEvent{

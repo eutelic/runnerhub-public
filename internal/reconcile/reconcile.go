@@ -17,20 +17,21 @@ import (
 )
 
 type Reconciler struct {
-	Store                 store.Store
-	GitHub                githubrunner.Backend
-	Hub                   *agenthub.Hub
-	Interval              time.Duration
-	HostStaleAfter        time.Duration
-	ProvisionTimeout      time.Duration
-	RegistrationGrace     time.Duration
-	HostLostAfter         time.Duration // Defaults to DefaultHostLostAfter.
-	RetentionInterval     time.Duration
-	AuditRetention        time.Duration
-	AuditMaxRows          int
-	DeleteResultRetention time.Duration
-	DeleteResultMaxRows   int
-	Now                   func() time.Time
+	Store                   store.Store
+	GitHub                  githubrunner.Backend
+	Hub                     *agenthub.Hub
+	Interval                time.Duration
+	HostStaleAfter          time.Duration
+	ProvisionTimeout        time.Duration
+	RegistrationGrace       time.Duration
+	HostLostAfter           time.Duration // Defaults to DefaultHostLostAfter.
+	RetentionInterval       time.Duration
+	AuditRetention          time.Duration
+	AuditMaxRows            int
+	DeleteResultRetention   time.Duration
+	DeleteResultMaxRows     int
+	JobDiagnosticsRetention time.Duration
+	Now                     func() time.Time
 	// Progress, if set, is called after each completed step of a tick, so a
 	// slow GitHub does not look like a stalled loop.
 	Progress func()
@@ -39,6 +40,7 @@ type Reconciler struct {
 	githubLastPoll        map[string]time.Time
 	lastWorkerAuditDetail map[string]string
 	lastRetentionPrune    time.Time
+	unsavedBusy           map[string]bool // Workers seen busy without saving it.
 }
 
 func githubRunnerPollInterval(state core.WorkerState) time.Duration {
@@ -151,6 +153,8 @@ func (r *Reconciler) pruneRetentionIfDue(ctx context.Context, now time.Time) {
 		AuditMaxRows:          r.AuditMaxRows,
 		DeleteResultRetention: r.DeleteResultRetention,
 		DeleteResultMaxRows:   r.DeleteResultMaxRows,
+
+		JobDiagnosticsRetention: r.JobDiagnosticsRetention,
 	})
 	if err != nil {
 		log.Printf("reconcile: prune retention: %v", err)
@@ -244,6 +248,9 @@ func (r *Reconciler) Once(ctx context.Context) error {
 		}
 		r.progressed()
 	}
+	if err := r.releaseUnassignedWorkers(ctx, workers); err != nil {
+		log.Printf("reconcile: release workers of offline hosts: %v", err)
+	}
 	r.pruneWorkerReconcileErrors(workers)
 	return r.reconcileDeletedGitHubRunners(ctx)
 }
@@ -291,55 +298,11 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 	}
 
 	if r.GitHub != nil && w.GitHubRunnerID > 0 && (w.State == core.WorkerRegistering || w.State == core.WorkerReady || w.State == core.WorkerBusy) && r.githubRunnerPollDue(*w, now) {
-		before := *w
 		gr, err := r.GitHub.GetRunner(ctx, w.Scope, w.GitHubRunnerID)
 		switch {
 		case err == nil:
-			if gr.ID != w.GitHubRunnerID || gr.Name != w.RunnerName {
-				return fmt.Errorf("github runner identity mismatch for %s", w.ID)
-			}
-			r.clearWorkerReconcileError(w.ID)
-
-			changed := updateRunnerMetadata(w, gr)
-
-			if gr.Busy {
-				if w.RegisteredAt.IsZero() {
-					w.RegisteredAt = now.UTC()
-					changed = true
-				}
-				if w.StartedAt.IsZero() {
-					w.StartedAt = now.UTC()
-					changed = true
-				}
-				// GitHub can assign a job immediately after registration, before a
-				// reconciliation pass ever observes the runner idle/online. Preserve
-				// the lifecycle invariant by advancing through ready in the same pass.
-				if w.State == core.WorkerRegistering && core.CanTransitionWorker(w.State, core.WorkerReady) {
-					w.State = core.WorkerReady
-					changed = true
-				}
-				if w.State != core.WorkerBusy && core.CanTransitionWorker(w.State, core.WorkerBusy) {
-					w.State = core.WorkerBusy
-					changed = true
-				}
-			} else if gr.Status == "online" && (w.State == core.WorkerRegistering || w.State == core.WorkerBusy) {
-				if w.RegisteredAt.IsZero() {
-					w.RegisteredAt = now.UTC()
-					// Only an idle online runner that has not started a job is
-					// registration evidence; a busy worker's value is a backfill.
-					w.RegistrationObserved = w.State == core.WorkerRegistering && w.StartedAt.IsZero()
-					changed = true
-				}
-				if core.CanTransitionWorker(w.State, core.WorkerReady) {
-					w.State = core.WorkerReady
-					changed = true
-				}
-			}
-			if changed {
-				w.UpdatedAt = now.UTC()
-				_, err := r.Store.UpdateWorkerIfUnchanged(ctx, before, *w)
-				return err
-			}
+			_, err := r.recordRunner(ctx, w, gr, now)
+			return err
 
 		case errors.Is(err, githubrunner.ErrNotFound):
 			// Ephemeral runners can disappear from GitHub's runner API immediately
@@ -357,6 +320,7 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 				registrationStarted = w.UpdatedAt
 			}
 			if w.State != core.WorkerRegistering || now.Sub(registrationStarted) >= registrationGrace {
+				before := *w
 				w.State = core.WorkerFailed
 				w.FailureReason = "exact GitHub runner registration disappeared"
 				w.FailedAt = now.UTC()
@@ -372,6 +336,75 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 	}
 
 	return r.reconcileTerminalWorker(ctx, w, now)
+}
+
+// recordRunner applies GitHub's answer about a live worker's runner to w and
+// saves it if anything changed. It reports false if the worker changed
+// meanwhile, so the answer was not saved.
+func (r *Reconciler) recordRunner(ctx context.Context, w *core.Worker, gr githubrunner.Runner, now time.Time) (bool, error) {
+	if gr.ID != w.GitHubRunnerID || gr.Name != w.RunnerName {
+		return false, fmt.Errorf("github runner identity mismatch for %s", w.ID)
+	}
+	r.clearWorkerReconcileError(w.ID)
+	before := *w
+	if !observeRunner(w, gr, now) {
+		return true, nil
+	}
+	w.UpdatedAt = now.UTC()
+	store.NoteJobStarted(ctx, r.Store, before, *w)
+	saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, before, *w)
+	if gr.Busy && !saved {
+		// The worker may look unassigned when it is next read.
+		if r.unsavedBusy == nil {
+			r.unsavedBusy = map[string]bool{}
+		}
+		r.unsavedBusy[w.ID] = true
+	}
+	return saved, err
+}
+
+func observeRunner(w *core.Worker, gr githubrunner.Runner, now time.Time) bool {
+	changed := updateRunnerMetadata(w, gr)
+	if w.GitHubDeregistrationRetry != nil && (gr.Busy || gr.Status == "online") {
+		// The runner is in use again. An earlier attempt to remove it must not
+		// delay its removal once it is done.
+		w.GitHubDeregistrationRetry = nil
+		changed = true
+	}
+	if gr.Busy {
+		if w.RegisteredAt.IsZero() {
+			w.RegisteredAt = now.UTC()
+			changed = true
+		}
+		if w.StartedAt.IsZero() {
+			w.StartedAt = now.UTC()
+			changed = true
+		}
+		// GitHub can assign a job immediately after registration, before a
+		// reconciliation pass ever observes the runner idle/online. Preserve
+		// the lifecycle invariant by advancing through ready in the same pass.
+		if w.State == core.WorkerRegistering && core.CanTransitionWorker(w.State, core.WorkerReady) {
+			w.State = core.WorkerReady
+			changed = true
+		}
+		if w.State != core.WorkerBusy && core.CanTransitionWorker(w.State, core.WorkerBusy) {
+			w.State = core.WorkerBusy
+			changed = true
+		}
+	} else if gr.Status == "online" && (w.State == core.WorkerRegistering || w.State == core.WorkerBusy) {
+		if w.RegisteredAt.IsZero() {
+			w.RegisteredAt = now.UTC()
+			// Only an idle online runner that has not started a job is
+			// registration evidence; a busy worker's value is a backfill.
+			w.RegistrationObserved = w.State == core.WorkerRegistering && w.StartedAt.IsZero()
+			changed = true
+		}
+		if core.CanTransitionWorker(w.State, core.WorkerReady) {
+			w.State = core.WorkerReady
+			changed = true
+		}
+	}
+	return changed
 }
 
 // reconcileTerminalWorker uses the persisted worker snapshot for every terminal

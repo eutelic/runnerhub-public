@@ -30,12 +30,13 @@ func openStore(t *testing.T, path string) *store.SQLite {
 	return st
 }
 
-func newNotifier(t *testing.T, cfg Config, st store.Store, now *time.Time) *Notifier {
+func testNotifier(t *testing.T, cfg Config, st store.Store, now *time.Time) *Notifier {
 	t.Helper()
-	n, err := New(cfg, st)
+	d, err := New([]Config{cfg}, st)
 	if err != nil {
 		t.Fatal(err)
 	}
+	n := d.Destinations()[0]
 	if now != nil {
 		n.now = func() time.Time { return *now }
 	}
@@ -47,7 +48,7 @@ func queueOpen(t *testing.T, st *store.SQLite, id string, now time.Time) {
 	alert := store.FleetAlert{ID: "alert-" + id, Title: "Host down", Detail: "detail", Severity: "critical", State: "active", FirstSeenAt: now, Announced: true,
 		AffectedPools: []store.FleetAlertPool{{ID: "p1", Name: "pool one"}}}
 	event := store.FleetAlertDelivery{ID: id, IncidentID: "inc-" + id, Event: "open", State: store.DeliveryPending, Alert: alert, CreatedAt: now, NextAttemptAt: now}
-	if err := st.SaveFleetAlertIncident(context.Background(), alert, event.IncidentID, &event); err != nil {
+	if err := st.SaveFleetAlertIncident(context.Background(), alert, event.IncidentID, []store.FleetAlertDelivery{event}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -87,8 +88,8 @@ func TestConfigValidation(t *testing.T) {
 }
 
 func TestConfigFromEnvOffByDefaultAndReadsFiles(t *testing.T) {
-	if _, enabled, err := ConfigFromEnv(""); enabled || err != nil {
-		t.Fatalf("enabled=%v err=%v", enabled, err)
+	if cfgs, err := ConfigFromEnv(""); len(cfgs) != 0 || err != nil {
+		t.Fatalf("%d destinations, err=%v", len(cfgs), err)
 	}
 	dir := t.TempDir()
 	write := func(name, value string) string {
@@ -101,13 +102,16 @@ func TestConfigFromEnvOffByDefaultAndReadsFiles(t *testing.T) {
 	t.Setenv("RUNNERHUB_ALERT_WEBHOOK_URL_FILE", write("url", "https://example.com/hook\n"))
 	t.Setenv("RUNNERHUB_ALERT_WEBHOOK_TOKEN_FILE", write("token", "tok\n"))
 	t.Setenv("RUNNERHUB_ALERT_WEBHOOK_DELAY", "7m")
-	cfg, enabled, err := ConfigFromEnv("https://hub.example.com/")
-	if err != nil || !enabled || cfg.URL != "https://example.com/hook" || cfg.Token != "tok" || cfg.Delay != 7*time.Minute ||
+	cfgs, err := ConfigFromEnv("https://hub.example.com/")
+	if err != nil || len(cfgs) != 1 {
+		t.Fatalf("%d destinations, err=%v", len(cfgs), err)
+	}
+	if cfg := cfgs[0]; cfg.Name != "" || len(cfg.Kinds) != 0 || cfg.URL != "https://example.com/hook" || cfg.Token != "tok" || cfg.Delay != 7*time.Minute ||
 		cfg.MinSeverity != "warning" || cfg.Format != FormatJSON || cfg.PublicURL != "https://hub.example.com" {
-		t.Fatalf("enabled=%v err=%v delay=%v", enabled, err, cfg.Delay)
+		t.Fatalf("delay=%v severity=%s format=%s", cfg.Delay, cfg.MinSeverity, cfg.Format)
 	}
 	t.Setenv("RUNNERHUB_ALERT_WEBHOOK_TOKEN_FILE", write("empty", " \n"))
-	if _, _, err := ConfigFromEnv(""); err == nil {
+	if _, err := ConfigFromEnv(""); err == nil {
 		t.Fatal("empty secret file accepted")
 	}
 }
@@ -128,7 +132,7 @@ func TestDeliveryIsSignedAndNotRepeatedAfterRestart(t *testing.T) {
 	now := time.Now().UTC()
 	queueOpen(t, st, "e1", now)
 	cfg := Config{URL: srv.URL + "/hook", Token: "tok", SigningSecret: "sig", PublicURL: "https://hub"}
-	if sent, err := newNotifier(t, cfg, st, &now).deliverNext(t.Context()); !sent || err != nil {
+	if sent, err := testNotifier(t, cfg, st, &now).deliverNext(t.Context()); !sent || err != nil {
 		t.Fatalf("sent=%v err=%v", sent, err)
 	}
 	r := <-got
@@ -145,7 +149,7 @@ func TestDeliveryIsSignedAndNotRepeatedAfterRestart(t *testing.T) {
 	st = openStore(t, path)
 	queueOpen(t, st, "e1", now) // the same event queued again is ignored
 	later := now.Add(24 * time.Hour)
-	if sent, err := newNotifier(t, cfg, st, &later).deliverNext(t.Context()); sent || err != nil {
+	if sent, err := testNotifier(t, cfg, st, &later).deliverNext(t.Context()); sent || err != nil {
 		t.Fatalf("resent after restart: sent=%v err=%v", sent, err)
 	}
 }
@@ -155,15 +159,15 @@ func TestRestartDuringRequestRetriesSameEvent(t *testing.T) {
 	st := openStore(t, path)
 	now := time.Now().UTC()
 	queueOpen(t, st, "e1", now)
-	if _, ok, err := st.ClaimFleetAlertDelivery(t.Context(), now, now.Add(time.Minute)); !ok || err != nil {
+	if _, ok, err := st.ClaimFleetAlertDelivery(t.Context(), "", now, now.Add(time.Minute)); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	_ = st.Close() // crash before the outcome was recorded
 	st = openStore(t, path)
-	if _, ok, _ := st.ClaimFleetAlertDelivery(t.Context(), now.Add(time.Second), now.Add(time.Minute)); ok {
+	if _, ok, _ := st.ClaimFleetAlertDelivery(t.Context(), "", now.Add(time.Second), now.Add(time.Minute)); ok {
 		t.Fatal("claimed twice within the lease")
 	}
-	d, ok, err := st.ClaimFleetAlertDelivery(t.Context(), now.Add(2*time.Minute), now.Add(3*time.Minute))
+	d, ok, err := st.ClaimFleetAlertDelivery(t.Context(), "", now.Add(2*time.Minute), now.Add(3*time.Minute))
 	if err != nil || !ok || d.ID != "e1" || d.Attempts != 2 || !d.Uncertain {
 		t.Fatalf("d=%+v ok=%v err=%v", d, ok, err)
 	}
@@ -181,7 +185,7 @@ func TestRetryBackoffIsBounded(t *testing.T) {
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	queueOpen(t, st, "e1", now)
-	n := newNotifier(t, Config{URL: srv.URL + "/hook"}, st, &now)
+	n := testNotifier(t, Config{URL: srv.URL + "/hook"}, st, &now)
 	want := []time.Duration{2 * time.Minute, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}
 	for i, delay := range want {
 		if sent, err := n.deliverNext(t.Context()); !sent || err != nil {
@@ -196,7 +200,7 @@ func TestRetryBackoffIsBounded(t *testing.T) {
 	if sent, err := n.deliverNext(t.Context()); !sent || err != nil {
 		t.Fatal(sent, err)
 	}
-	last, err := st.LastFleetAlertDelivery(t.Context())
+	last, err := st.LastFleetAlertDelivery(t.Context(), "")
 	if err != nil || last.State != store.DeliveryFailed || last.Attempts != maxAttempts || last.LastStatus != 503 {
 		t.Fatalf("last=%+v err=%v", last, err)
 	}
@@ -215,7 +219,7 @@ func TestRedirectIsNotFollowed(t *testing.T) {
 	}))
 	defer srv.Close()
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
-	d, err := newNotifier(t, Config{URL: srv.URL + "/hook", Token: "tok"}, st, nil).SendTest(t.Context())
+	d, err := testNotifier(t, Config{URL: srv.URL + "/hook", Token: "tok"}, st, nil).sendTest(t.Context())
 	if err != nil || d.State != store.DeliveryFailed || d.LastStatus != 307 || leaked.Load() {
 		t.Fatalf("d=%+v err=%v leaked=%v", d, err, leaked.Load())
 	}
@@ -236,11 +240,11 @@ func TestFailuresNeverExposeSecrets(t *testing.T) {
 		st := openStore(t, filepath.Join(t.TempDir(), "db"))
 		now := time.Now().UTC()
 		queueOpen(t, st, "e1", now)
-		n := newNotifier(t, Config{URL: base + "/s3cret-path?key=s3cret-query", Token: "s3cret-token", SigningSecret: "s3cret-sign"}, st, &now)
+		n := testNotifier(t, Config{URL: base + "/s3cret-path?key=s3cret-query", Token: "s3cret-token", SigningSecret: "s3cret-sign"}, st, &now)
 		if _, err := n.deliverNext(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		last, _ := st.LastFleetAlertDelivery(t.Context())
+		last, _ := st.LastFleetAlertDelivery(t.Context(), "")
 		out, _ := json.Marshal(last)
 		if last.LastError == "" || strings.Contains(string(out)+n.Endpoint(), "s3cret") {
 			t.Fatalf("stored result leaks or is empty: %s", out)
@@ -258,7 +262,7 @@ func TestBlockedDestinations(t *testing.T) {
 		}
 	}
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
-	d, err := newNotifier(t, Config{URL: "https://169.254.169.254/latest"}, st, nil).SendTest(t.Context())
+	d, err := testNotifier(t, Config{URL: "https://169.254.169.254/latest"}, st, nil).sendTest(t.Context())
 	if err != nil || d.LastError != errBlockedAddress.Error() {
 		t.Fatalf("d=%+v err=%v", d, err)
 	}
@@ -274,7 +278,7 @@ func TestSlowEndpointDoesNotHoldTheDatabase(t *testing.T) {
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
 	now := time.Now().UTC()
 	queueOpen(t, st, "e1", now)
-	n := newNotifier(t, Config{URL: srv.URL + "/hook"}, st, nil)
+	n := testNotifier(t, Config{URL: srv.URL + "/hook"}, st, nil)
 	done := make(chan error, 1)
 	go func() { _, err := n.deliverNext(context.Background()); done <- err }()
 	<-started
@@ -292,7 +296,7 @@ func TestSlowEndpointDoesNotHoldTheDatabase(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if last, _ := st.LastFleetAlertDelivery(t.Context()); last.State != store.DeliveryDelivered {
+	if last, _ := st.LastFleetAlertDelivery(t.Context(), ""); last.State != store.DeliveryDelivered {
 		t.Fatalf("last=%+v", last)
 	}
 }
@@ -307,7 +311,7 @@ func TestNtfyFormat(t *testing.T) {
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
 	now := time.Now().UTC()
 	queueOpen(t, st, "e1", now)
-	if _, err := newNotifier(t, Config{URL: srv.URL + "/base/topic", Format: "ntfy"}, st, &now).deliverNext(t.Context()); err != nil {
+	if _, err := testNotifier(t, Config{URL: srv.URL + "/base/topic", Format: "ntfy"}, st, &now).deliverNext(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := <-bodies; got != `/base/ {"topic":"topic","title":"Host down","message":"detail","priority":5,"tags":["rotating_light"]}` {
@@ -345,7 +349,7 @@ func TestResolveDuringRequestFollowsItsOutcome(t *testing.T) {
 			st := openStore(t, filepath.Join(t.TempDir(), "db"))
 			now := time.Now().UTC()
 			queueOpen(t, st, "e1", now)
-			n := newNotifier(t, Config{URL: srv.URL + "/hook"}, st, &now)
+			n := testNotifier(t, Config{URL: srv.URL + "/hook"}, st, &now)
 			done := make(chan error, 1)
 			go func() { _, err := n.deliverNext(context.Background()); done <- err }()
 			<-started
@@ -360,7 +364,7 @@ func TestResolveDuringRequestFollowsItsOutcome(t *testing.T) {
 			}
 			alert.State = store.FleetAlertResolved
 			resolve := store.FleetAlertDelivery{ID: "r1", IncidentID: "inc-e1", Event: "resolve", State: store.DeliveryPending, Alert: alert, CreatedAt: now, NextAttemptAt: now}
-			if err := st.ResolveFleetAlertIncident(t.Context(), alert, "inc-e1", &resolve); err != nil {
+			if err := st.ResolveFleetAlertIncident(t.Context(), alert, "inc-e1", []store.FleetAlertDelivery{resolve}); err != nil {
 				t.Fatal(err)
 			}
 			release <- tc.status
@@ -368,7 +372,7 @@ func TestResolveDuringRequestFollowsItsOutcome(t *testing.T) {
 				t.Fatal(err)
 			}
 			now = now.Add(time.Hour)
-			d, ok, err := st.ClaimFleetAlertDelivery(t.Context(), now, now.Add(time.Minute))
+			d, ok, err := st.ClaimFleetAlertDelivery(t.Context(), "", now, now.Add(time.Minute))
 			if err != nil || ok != (tc.want != "") || d.Event != tc.want {
 				t.Fatalf("next event %q (claimed %v, err %v), want %q", d.Event, ok, err, tc.want)
 			}
@@ -380,10 +384,10 @@ func TestShutdownRecordsTheRequestInFlight(t *testing.T) {
 	srv, started, release := holdRequests(t)
 	st := openStore(t, filepath.Join(t.TempDir(), "db"))
 	queueOpen(t, st, "e1", time.Now().UTC())
-	n := newNotifier(t, Config{URL: srv.URL + "/hook"}, st, nil)
+	n := testNotifier(t, Config{URL: srv.URL + "/hook"}, st, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { n.Run(ctx, nil); close(done) }()
+	go func() { n.run(ctx, nil); close(done) }()
 	<-started
 	cancel()
 	time.Sleep(100 * time.Millisecond) // let the cancellation reach the client
@@ -393,7 +397,7 @@ func TestShutdownRecordsTheRequestInFlight(t *testing.T) {
 		t.Fatal("handler gone")
 	}
 	<-done // the caller closes the store after this
-	if last, err := st.LastFleetAlertDelivery(t.Context()); err != nil || last.State != store.DeliveryDelivered {
+	if last, err := st.LastFleetAlertDelivery(t.Context(), ""); err != nil || last.State != store.DeliveryDelivered {
 		t.Fatalf("last=%+v err=%v", last, err)
 	}
 }

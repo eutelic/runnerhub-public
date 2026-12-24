@@ -176,17 +176,17 @@ func TestMissingClaimFailsClosedForDashboardApps(t *testing.T) {
 	appDir := t.TempDir()
 	m, dir := newOwnershipManager(t, Config{BindingDir: appDir, RequireBinding: true})
 	// Binding lost entirely (e.g. restored App credentials without it).
-	if err := m.claimOwner("anyone", ""); err != ownerclaim.ErrClaimMissing {
+	if err := m.claimOwner("anyone", 0, ""); err != ownerclaim.ErrClaimMissing {
 		t.Fatalf("missing binding: %v", err)
 	}
 	// Org App: binding says a claim is required but the claim is gone.
 	if err := ownerclaim.WriteBinding(appDir, ownerclaim.Binding{Claim: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("anyone", ""); err != ownerclaim.ErrClaimMissing {
+	if err := m.claimOwner("anyone", 0, ""); err != ownerclaim.ErrClaimMissing {
 		t.Fatalf("missing claim: %v", err)
 	}
-	if err := m.claimOwner("anyone", "token"); err != ownerclaim.ErrClaimMissing {
+	if err := m.claimOwner("anyone", 0, "token"); err != ownerclaim.ErrClaimMissing {
 		t.Fatalf("missing claim with token: %v", err)
 	}
 	// An expired claim stays closed too.
@@ -194,14 +194,14 @@ func TestMissingClaimFailsClosedForDashboardApps(t *testing.T) {
 	if err := ownerclaim.Write(filepath.Join(dir, ownerclaim.FileName), rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("anyone", token); err != ownerclaim.ErrPending {
+	if err := m.claimOwner("anyone", 0, token); err != ownerclaim.ErrPending {
 		t.Fatalf("expired claim: %v", err)
 	}
 	// A malformed binding fails closed rather than opening ownership.
 	if err := os.WriteFile(filepath.Join(appDir, ownerclaim.BindingFileName), []byte("???"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("anyone", token); err == nil {
+	if err := m.claimOwner("anyone", 0, token); err == nil {
 		t.Fatal("malformed binding granted ownership")
 	}
 	m.SetAdminAuthorizer(func(key string) bool { return key == "admin-key" })
@@ -219,10 +219,10 @@ func TestPersonalBindingRestoresOnlyTheBoundAccount(t *testing.T) {
 	if err := ownerclaim.WriteBinding(appDir, ownerclaim.Binding{Owner: "Octouser"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("stranger", ""); err != ownerclaim.ErrOwnerMismatch {
+	if err := m.claimOwner("stranger", 0, ""); err != ownerclaim.ErrOwnerMismatch {
 		t.Fatalf("stranger: %v", err)
 	}
-	if err := m.claimOwner("octouser", ""); err != nil {
+	if err := m.claimOwner("octouser", 0, ""); err != nil {
 		t.Fatalf("bound account refused: %v", err)
 	}
 }
@@ -243,7 +243,7 @@ func TestClaimIsConsumedOnlyAfterOwnerIsPersisted(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, OwnerFileName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("operator", token); err == nil {
+	if err := m.claimOwner("operator", 0, token); err == nil {
 		t.Fatal("ownership granted although the owner record could not be saved")
 	}
 	if _, err := os.Stat(claimPath); err != nil {
@@ -252,7 +252,7 @@ func TestClaimIsConsumedOnlyAfterOwnerIsPersisted(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, OwnerFileName)); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("operator", token); err != nil {
+	if err := m.claimOwner("operator", 0, token); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(claimPath); !os.IsNotExist(err) {
@@ -305,7 +305,7 @@ func TestAdminKeyReissuesClaimAfterLoss(t *testing.T) {
 		strings.Contains(body, `name="admin_key"`) || !strings.Contains(body, "Authorization: authorization") {
 		t.Fatal("recovery page must allow its same-origin script and send the key only in a header")
 	}
-	if err := m.claimOwner("operator", ""); err == nil {
+	if err := m.claimOwner("operator", 0, ""); err == nil {
 		t.Fatal("ownership open before reissue")
 	}
 
@@ -376,10 +376,10 @@ func TestRecoveryPreservesBoundAccount(t *testing.T) {
 	if rec.Code != http.StatusOK || cc == nil {
 		t.Fatalf("reissue = %d", rec.Code)
 	}
-	if err := m.claimOwner("another-user", cc.Value); err != ownerclaim.ErrOwnerMismatch {
+	if err := m.claimOwner("another-user", 0, cc.Value); err != ownerclaim.ErrOwnerMismatch {
 		t.Fatalf("account restriction after recovery: %v", err)
 	}
-	if err := m.claimOwner("octouser", cc.Value); err != nil {
+	if err := m.claimOwner("octouser", 0, cc.Value); err != nil {
 		t.Fatalf("could not restore verified owner: %v", err)
 	}
 }
@@ -419,7 +419,8 @@ func TestConcurrentOwnerConfirmations(t *testing.T) {
 		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, alice) },
 		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, bob) },
 	)
-	owner, ok, err := m.readOwner()
+	recorded, ok, err := m.readOwner()
+	owner := recorded.Login
 	if err != nil || !ok || len(m.sessions) != 1 {
 		t.Fatalf("owner=%q err=%v sessions=%d responses=%d/%d", owner, err, len(m.sessions), a.Code, b.Code)
 	}
@@ -448,7 +449,8 @@ func TestConcurrentConfirmationAndReissue(t *testing.T) {
 		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, conf, original) },
 		func() *httptest.ResponseRecorder { return claimPost(m, "admin-key", testOrigin) },
 	)
-	owner, owned, err := m.readOwner()
+	recorded, owned, err := m.readOwner()
+	owner := recorded.Login
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,10 +482,10 @@ func TestEmptyOwnerFileFailsClosed(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, OwnerFileName), []byte("  \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("operator", ""); err == nil {
+	if err := m.claimOwner("operator", 0, ""); err == nil {
 		t.Fatal("empty owner file allowed claimOwner")
 	}
-	if _, err := m.ownershipFor("operator", ""); !errors.Is(err, errOwnerEmpty) {
+	if _, err := m.ownershipFor("operator", 0, ""); !errors.Is(err, errOwnerEmpty) {
 		t.Fatalf("empty owner file sign-in err = %v, want errOwnerEmpty", err)
 	}
 }
@@ -498,7 +500,7 @@ func TestEmptyOwnerFileRecoversOnlyThroughAdminReissue(t *testing.T) {
 	if rec := claimPost(m, "wrong-key", testOrigin); rec.Code != http.StatusForbidden {
 		t.Fatalf("bad key reissue = %d, want 403", rec.Code)
 	}
-	if _, err := m.ownershipFor("intruder", ""); err == nil {
+	if _, err := m.ownershipFor("intruder", 0, ""); err == nil {
 		t.Fatal("empty owner file allowed claim-less sign-in")
 	}
 	rec := claimPost(m, "admin-key", testOrigin)
@@ -514,14 +516,14 @@ func TestEmptyOwnerFileRecoversOnlyThroughAdminReissue(t *testing.T) {
 	if token == "" {
 		t.Fatal("no claim cookie issued")
 	}
-	if _, err := m.ownershipFor("operator", "wrong-token"); err == nil {
+	if _, err := m.ownershipFor("operator", 0, "wrong-token"); err == nil {
 		t.Fatal("wrong claim token accepted over empty owner file")
 	}
-	if err := m.claimOwner("operator", token); err != nil {
+	if err := m.claimOwner("operator", 0, token); err != nil {
 		t.Fatalf("claimOwner with reissued claim: %v", err)
 	}
-	if got, ok, err := m.readOwner(); err != nil || !ok || got != "operator" {
-		t.Fatalf("owner = %q ok=%v err=%v", got, ok, err)
+	if got, ok, err := m.readOwner(); err != nil || !ok || got.Login != "operator" {
+		t.Fatalf("owner = %q ok=%v err=%v", got.Login, ok, err)
 	}
 	if rec := claimPost(m, "admin-key", testOrigin); rec.Code != http.StatusConflict {
 		t.Fatalf("reissue after recovery = %d, want 409", rec.Code)
@@ -560,7 +562,7 @@ func TestOwnerFileSymlinkFailsClosed(t *testing.T) {
 	if _, _, err := m.readOwner(); err == nil {
 		t.Fatal("readOwner followed a symlink")
 	}
-	if err := m.claimOwner("intruder", ""); err == nil {
+	if err := m.claimOwner("intruder", 0, ""); err == nil {
 		t.Fatal("claimOwner accepted a symlinked owner file")
 	}
 }
@@ -580,13 +582,13 @@ func TestEmptyOwnerBoundPersonalAppRejectsOtherLogin(t *testing.T) {
 	if c == nil {
 		t.Fatal("no claim issued")
 	}
-	if err := m.claimOwner("stranger", c.Value); !errors.Is(err, ownerclaim.ErrOwnerMismatch) {
+	if err := m.claimOwner("stranger", 0, c.Value); !errors.Is(err, ownerclaim.ErrOwnerMismatch) {
 		t.Fatalf("stranger = %v, want ErrOwnerMismatch", err)
 	}
 	if info, err := os.Stat(ownerPath); err != nil || info.Size() != 0 {
 		t.Fatalf("empty owner file changed: %v %v", info, err)
 	}
-	if err := m.claimOwner("octouser", c.Value); err != nil {
+	if err := m.claimOwner("octouser", 0, c.Value); err != nil {
 		t.Fatalf("bound account refused: %v", err)
 	}
 }
@@ -601,7 +603,7 @@ func TestExpiredReissuedClaimOverEmptyOwnerFails(t *testing.T) {
 	if err := ownerclaim.Write(filepath.Join(dir, ownerclaim.FileName), rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("operator", token); err == nil {
+	if err := m.claimOwner("operator", 0, token); err == nil {
 		t.Fatal("expired claim granted ownership over empty owner file")
 	}
 	if info, err := os.Stat(ownerPath); err != nil || info.Size() != 0 {
@@ -624,7 +626,8 @@ func TestConcurrentConfirmAndReissueOverEmptyOwner(t *testing.T) {
 		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, conf, original) },
 		func() *httptest.ResponseRecorder { return claimPost(m, "admin-key", testOrigin) },
 	)
-	owner, owned, err := m.readOwner()
+	recorded, owned, err := m.readOwner()
+	owner := recorded.Login
 	switch {
 	case owned:
 		if owner != "operator" || confirm.Code != http.StatusFound || reissue.Code != http.StatusConflict {

@@ -3,11 +3,12 @@
 package process
 
 import (
-	"context"
 	"os/exec"
 	"path/filepath"
 )
 
-func nativeRunnerCommand(ctx context.Context, runnerDir string) *exec.Cmd {
-	return exec.CommandContext(ctx, filepath.Join(runnerDir, "run.sh"))
+// nativeRunnerCommand is deliberately not bound to a context: the runner must
+// outlive the agent command that created it. Stop interrupts the script.
+func nativeRunnerCommand(runnerDir string) *exec.Cmd {
+	return exec.Command(filepath.Join(runnerDir, "run.sh"))
 }

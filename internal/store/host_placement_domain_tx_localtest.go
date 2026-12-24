@@ -37,6 +37,9 @@ func (s *SQLite) PlacementSnapshot(context.Context) ([]core.Host, []core.Worker,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	hosts, workers := s.placementSnapshotLocked()
+	for i := range hosts {
+		hosts[i] = s.withAvailability(hosts[i])
+	}
 	return hosts, workers, nil
 }
 

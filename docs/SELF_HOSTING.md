@@ -4,8 +4,8 @@ RunnerHub runs GitHub Actions jobs on machines you already own. A small control 
 
 This guide installs RunnerHub on one Linux machine with Docker. That machine runs the control plane and also runs your jobs.
 
-> **Status: alpha (v0.x).** Supported: private repositories, Docker hosts on Linux.
-> Experimental: TrueNAS SCALE apps, Firecracker, Proxmox, Android emulator and macOS/Windows process hosts.
+> **Status: alpha (v0.x).** Supported: private repositories, Docker hosts on Linux, including TrueNAS SCALE 24.10+ with RunnerHub installed as a [Custom App](../deploy/truenas/README.md).
+> Experimental: workers that run as TrueNAS SCALE apps (the `midclt` provider), Firecracker, Proxmox, Android emulator and macOS/Windows process hosts.
 > Public repositories are refused on purpose. Anyone can open a pull request against a public repository, so its jobs must be treated as untrusted code. Don't run them on machines you care about.
 
 ## What you need
@@ -122,6 +122,34 @@ All three services should report `healthy` within a minute.
 2. Click **Install / manage repositories** and install the App on the private repositories you want.
 3. Back in RunnerHub, click **Connect** next to a repository. It changes from **Starting** to **Ready** once its GitHub listener is up.
 
+### Let other people sign in
+
+Only the owner can sign in at first. To add someone, open **Repositories → Access** as the owner, choose a type, enter a name and pick a role:
+
+| Type | Name | Who can sign in |
+| --- | --- | --- |
+| GitHub user | `octocat` | That account |
+| Organization | `my-org` | Every member |
+| Team | `my-org/ops` | Members of the team and its child teams |
+
+| Role | Can |
+| --- | --- |
+| Viewer | See everything except admin settings |
+| Operator | Also start workers, drain hosts and change repository pools |
+| Admin | Also manage hosts, maintenance and redeployment |
+
+For an organization or team, you must be a member of it, and the GitHub App needs one more permission:
+
+1. In the App's settings on GitHub, open **Permissions & events → Organization permissions** and set **Members** to **Read-only**.
+2. Install the App on that organization. If it's already installed, an organization owner must approve the new permission.
+3. Add the grant. If RunnerHub still reports the permission as missing, sign out, sign in and try again.
+
+People who lose their membership lose access within 15 minutes. Removing a grant applies immediately: everyone who used it is signed out, unless another grant admits them. Removing an admin does not undo the hosts or settings they added; see [After removing an admin](SECURITY.md#after-removing-an-admin). If GitHub is unreachable when RunnerHub re-checks someone, they can't use the dashboard until it's back; the owner isn't affected.
+
+If a grant shows as **inactive**, it isn't tied to the current owner's GitHub account: another account added it, the grants file was unreadable when the owner's ID was recorded, or it was restored from an older version afterwards. Add it again to restore access. A grant survives the owner renaming their GitHub account (see [The owner's identity](SECURITY.md#the-owners-identity)). Also add an organization grant again after the organization is renamed.
+
+RunnerHub stores a GitHub token for each person who signs in. See [Security](SECURITY.md#who-can-sign-in-with-github) for how those are kept and for what only the owner can do.
+
 ## 6. Run a job
 
 Add a workflow to the connected repository:
@@ -152,6 +180,17 @@ By default, runner containers have no Docker daemon (`container-trusted`). Jobs 
 
 Each job then gets its own privileged Docker daemon. Use this only for code you trust.
 
+### Keep a local copy of Docker Hub images
+
+Each of these jobs starts with an empty Docker daemon and downloads its images again. To cache Docker Hub images on this machine, add this to `.env` and run `docker compose ... up -d`:
+
+```dotenv
+RUNNERHUB_DOCKER_REGISTRY_MIRROR=true
+RUNNERHUB_DOCKER_REGISTRY_MIRROR_MAX_GIB=20
+```
+
+It is off by default and only helps `container-dind` pools. The cache is emptied when it passes the size limit or when less than 10 GiB of disk is free, and it needs 15 GiB free to start. If the cache is unavailable, jobs download from the internet as before. See [Local registry mirror](providers/docker.md#local-registry-mirror) for details.
+
 ## Detecting jobs that never get picked up
 
 Occasionally GitHub queues a job that no runner ever takes. To find these, set `RUNNERHUB_STUCK_JOB_WATCHDOG=dry-run` in `.env`, then run `docker compose ... up -d`.
@@ -161,6 +200,7 @@ Every 2 minutes, RunnerHub checks each repository that has a pool for jobs that 
 These aren't counted as stuck:
 
 - Jobs waiting for capacity: the pool is at its maximum concurrency, no online host has room, or maintenance has paused new workers.
+- Jobs whose pool has room only because of a host that was [woken](#waking-a-sleeping-host) less than 10 minutes ago.
 - Jobs waiting on `needs:`. Their queue time starts only when their dependencies finish.
 - Jobs for disabled pools, or for pools restricted to certain workflows.
 
@@ -172,9 +212,54 @@ Dry-run only records; it never cancels or re-runs a workflow. Some limits to kno
 
 The default is `off`, and any value other than `off`, `dry-run` or `retry` stops the control plane at startup. To let RunnerHub act on these jobs, see [Stuck-job retries](STUCK_JOB_RETRIES.md). The Diagnostics page lists the watchdog's recent findings and actions.
 
+## Re-running jobs lost with their host
+
+If a host goes offline or a worker disappears in the middle of a job, GitHub marks the job as failed. RunnerHub can re-run it once, in repositories you list. This is off by default, because a re-run repeats anything the job had already deployed or published. To report such jobs without re-running them, set `RUNNERHUB_INFRA_RETRY=dry-run` in `.env`, then run `docker compose ... up -d`. See [Infrastructure retries](INFRASTRUCTURE_RETRIES.md).
+
 ## Sharing machines fairly between pools
 
 When several pools compete for the same machines, a busy pool can keep the others waiting. Set `RUNNERHUB_ADMISSION_FAIRNESS=true` in `.env`, then run `docker compose ... up -d`, to start waiting jobs in the order their pools began waiting. The default is `false`. See [Admission fairness](ADMISSION_FAIRNESS.md).
+
+## Waking a sleeping host
+
+RunnerHub can wake an offline host with Wake-on-LAN, when someone asks for it or [automatically for queued jobs](#waking-a-host-automatically). It does not put idle hosts to sleep.
+
+1. Enable Wake-on-LAN in the host's firmware and operating system, and note the MAC address of its wired network adapter.
+2. On the Hosts page, open the host's **Capacity and scheduling settings**. As an admin, enter the MAC address, choose the host that sends the packet under **Wake via host**, and save.
+3. When the host is offline, an operator can click **Wake**. It shows **Waking…** until its agent reports in.
+
+The sending agent broadcasts the packet, so it must be on the same layer-2 network (the same LAN or VLAN) as the sleeping host. RunnerHub cannot check this. An agent in a Docker container on a bridge network, which is Docker's default, cannot reach the LAN's broadcast address: the packet appears to be sent but never arrives. Use a native agent, or a container with host networking (`network_mode: host`). The sending host must be online, and its agent must be recent enough to know the command.
+
+If no heartbeat arrives within 3 minutes ([`RUNNERHUB_WAKE_TIMEOUT`](ENVIRONMENT_VARIABLES.md)), or the packet could not be sent, the host shows **Did not wake** and RunnerHub raises a `host_wake_failed` alert. The alert recovers once the host is online. Until then the host counts as offline and takes no jobs.
+
+A drained host stays in the draining state when it goes to sleep, so it cannot be woken. To keep jobs off a host before it sleeps, use **Disable host** instead.
+
+### Waking a host automatically
+
+**This is experimental.** It relies on the number of available jobs that GitHub sends to a pool's listener, and has not yet been verified against GitHub itself. If GitHub reports no available jobs to a pool that has no capacity, automatic wake does not trigger. Waking by hand is not affected.
+
+Automatic wake is off by default. First check that **Wake** works for the host. Then, as an admin, set **Wake for queued jobs** to **Automatically** in the same settings and save.
+
+RunnerHub then wakes the host when all of this is true:
+
+- Jobs have been waiting for at least 30 seconds, and no awake host has room for the pool's next runner. RunnerHub checks about once a minute, so allow up to two minutes, plus the time the host needs to start.
+- The host could run them, going by what its agent last reported: selectors, isolation and resources match.
+- The host isn't archived, draining or disabled for scheduling, is inside its availability schedule and is not in a maintenance window. This must also hold for the next 3 minutes ([`RUNNERHUB_WAKE_TIMEOUT`](ENVIRONMENT_VARIABLES.md)), so that the host isn't woken just before it closes.
+- The pool's listener is ready, GitHub has answered it within the last 3 minutes, and new workers aren't paused for maintenance.
+
+It wakes one host at a time in the usual placement order, and no more hosts than the waiting jobs need. Hosts that are already waking are counted first. A host still takes no jobs, and adds no capacity at GitHub, until its agent reports in. Empty warm-runner slots never wake a host.
+
+If the host doesn't wake, the alert is the same as for a manual wake. RunnerHub waits 15 minutes ([`RUNNERHUB_AUTO_WAKE_COOLDOWN`](ENVIRONMENT_VARIABLES.md)) before it tries that host again. After 3 automatic attempts in a row it stops, until a job starts on the host or its wake settings are saved again. You can still click **Wake** in the meantime, which doesn't reset the count.
+
+A host that wakes but goes offline again before any job started on it counts as a failed attempt too, with the 15 minutes counted from its last heartbeat. This includes a host whose runners fail to start, or whose warm runner is never used. A host that ran a job can be woken again right away.
+
+A runner that was waiting for a job when its host went to sleep still counts towards the pool's limit, until its host is back or RunnerHub removes the runner. If that fills the limit, only the runner's own host can be woken for the pool. If RunnerHub can't wake that host automatically, Diagnostics names it and gives the host's own reason, such as a maintenance window. It suggests waking the host by hand only if the host has wake settings and the host that sends its wake packet is online. A host that is already being woken is shown as waking instead. This note appears only while at least one offline host has automatic wake turned on or is being woken; otherwise the pool's reason can still be `none`.
+
+**Diagnostics → Why are jobs waiting?** shows which host is being woken, or why it wasn't, for example because the sending host is offline. The host's card says which pool it was woken for, and the audit log records each wake with the actor `system`.
+
+The number of waiting jobs comes from the pool's listener, which gets it from GitHub along with its messages. This needs no extra GitHub requests or permissions. Upgrade the listener together with the control plane: an older one doesn't report the number, and then no host is woken for its pools. To see what GitHub reported, look at `jobs.available` in `GET /api/v1/scalesets/status`; if `jobs` is missing, the number is unknown.
+
+**Anyone who can queue a workflow that GitHub routes to the pool can power on a host with automatic wake.** Turn it on only where that is acceptable, and limit the pool's repositories and who can trigger their workflows.
 
 ## Health and readiness
 
@@ -191,26 +276,71 @@ These do not make it unready: a GitHub outage, offline hosts, a listener that is
 
 ## Alert notifications
 
-RunnerHub shows fleet alerts, such as an offline host or a failing listener, on the dashboard. It can also send them to a webhook or an [ntfy](https://ntfy.sh) topic. This is off by default. To turn it on, set the URL in `.env`, then run `docker compose ... up -d`:
+RunnerHub shows fleet alerts, such as an offline host or a failing listener, on the dashboard. It can also send them to a webhook, an [ntfy](https://ntfy.sh) topic, or a Slack or Discord channel. This is off by default. To turn it on, set the URL in `.env`, then run `docker compose ... up -d`:
 
 ```bash
 RUNNERHUB_ALERT_WEBHOOK_URL=https://ntfy.example.com/my-secret-topic
 RUNNERHUB_ALERT_WEBHOOK_FORMAT=ntfy
 ```
 
-Then use **Send test notification** under Fleet alerts on the dashboard (admins only). The same line shows the result of the last delivery.
+For Slack or Discord, create an incoming webhook for the channel and set its URL with the matching format:
+
+```bash
+RUNNERHUB_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...
+RUNNERHUB_ALERT_WEBHOOK_FORMAT=slack
+```
+
+Then use **Send test notification** under Fleet alerts on the dashboard (admins only). It makes one attempt to reach every destination, whatever its filters, and shows each result. The dashboard also shows the last delivery to each destination.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `RUNNERHUB_ALERT_WEBHOOK_URL` | empty (off) | Where to send notifications. For ntfy, end it with the topic. |
-| `RUNNERHUB_ALERT_WEBHOOK_FORMAT` | `json` | `json` or `ntfy`. |
+| `RUNNERHUB_ALERT_WEBHOOK_FORMAT` | `json` | `json`, `ntfy`, `slack` or `discord`. |
 | `RUNNERHUB_ALERT_WEBHOOK_TOKEN` | empty | Sent as `Authorization: Bearer <token>`. |
 | `RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET` | empty | Signs each request with HMAC-SHA256. |
 | `RUNNERHUB_ALERT_WEBHOOK_MIN_SEVERITY` | `warning` | `warning` or `critical`. |
+| `RUNNERHUB_ALERT_WEBHOOK_KINDS` | empty (all) | Comma-separated [kinds of alert](#kinds-of-alert) to send. |
 | `RUNNERHUB_ALERT_WEBHOOK_DELAY` | `5m` | How long a problem must last before it is sent, from `2m` to `24h`. |
 | `RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP` | `false` | Allows an `http://` URL with a public address or a host name. |
+| `RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS` | empty | More destinations, as described below. |
 
-The URL, token and signing secret can each come from a file instead: add `_FILE` to the name. The TrueNAS template passes these through, and the file can go in its secrets directory. In the TrueNAS catalog app, use the Alert Configuration section. An invalid setting stops the control plane at startup.
+The URL, token, signing secret and list of destinations can each come from a file instead: add `_FILE` to the name. The TrueNAS template passes these through, and the file can go in its secrets directory. In the TrueNAS catalog app, use the Alert Configuration section, which supports one destination. An invalid setting stops the control plane at startup.
+
+### More than one destination
+
+`RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS` is a JSON list of up to 10 destinations, counting the one in `RUNNERHUB_ALERT_WEBHOOK_URL` if that is set too. In `.env`, keep it on one line in single quotes:
+
+```bash
+RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS='[{"name":"on-call","url":"https://ntfy.example.com/my-secret-topic","format":"ntfy","minSeverity":"critical"},{"name":"hosts","url":"https://discord.com/api/webhooks/...","format":"discord","kinds":["host_offline","lost_cleanup_full"]}]'
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Up to 32 lowercase letters, digits, `-` or `_`. Shown on the dashboard to every viewer. `default` is taken by `RUNNERHUB_ALERT_WEBHOOK_URL`. |
+| `url` | required | As above. |
+| `format`, `token`, `signingSecret`, `minSeverity` | as above | The same as the variables, for this destination only. |
+| `kinds` | all | List of [kinds of alert](#kinds-of-alert) to send. |
+
+An alert must pass both `minSeverity` and `kinds`. `RUNNERHUB_ALERT_WEBHOOK_DELAY` and `RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP` apply to every destination.
+
+Each destination has its own queue, retries and record of what it was sent, kept under its name. One that is down does not delay the others. A new or renamed destination is told about problems that are already open. Notifications still waiting for a removed one are kept for seven days, in case it was removed by mistake, and then dropped. If a problem ends while its destination is missing, that destination is not told.
+
+### Kinds of alert
+
+| Kind | Problem |
+| --- | --- |
+| `host_offline` | A host stopped sending heartbeats. |
+| `lost_cleanup_full` | A host takes no jobs because too many lost workers need cleanup. |
+| `listener_error`, `listener_heartbeat_stale` | One pool's listener fails or stopped reporting. |
+| `listener_outage`, `no_ready_listeners` | Several listeners fail together, or none is ready. |
+| `runtime_degraded` | Workers of a pool failed since its last successful job. |
+| `runner_startup_failures` | Runners of a pool repeatedly fail before a job starts. |
+| `worker_cleanup_backlog` | Workers of a pool are stuck in cleanup. |
+| `shared_machine_placement_domain` | Two hosts may be the same machine, counted twice. |
+| `egress_isolation_lost` | A host cannot restore the firewall rules of its internet-only workers, or stopped them for that reason. |
+| `host_wake_failed` | A host did not come online after a [wake request](#waking-a-sleeping-host), or the packet could not be sent. |
+
+A problem can change between the two kinds in one row, so list both. A destination that was told about a problem is always told when it is over, even if its kind has changed.
 
 ### What is sent
 
@@ -224,11 +354,15 @@ While RunnerHub is paused for maintenance, open alerts are kept as they are and 
 
 ### Delivery
 
-Pending notifications are stored in the database, so they survive a restart. The last 500 finished ones are kept. A failed delivery is tried up to 10 times over about two hours, starting 30 seconds apart. Any response other than 2xx counts as a failure, including a redirect, which is never followed. After the last attempt, RunnerHub gives up on that notification and shows the failure on the dashboard.
+Pending notifications are stored in the database, so they survive a restart. The last 500 finished ones are kept, and always the last one for each destination. A failed delivery is tried up to 10 times over about two hours, starting 30 seconds apart. Any response other than 2xx counts as a failure, including a redirect, which is never followed. After the last attempt, RunnerHub gives up on that notification and shows the failure on the dashboard.
 
-A notification can arrive twice, for example if RunnerHub restarts during a request. Use `eventId` to ignore repeats. ntfy may show the message twice.
+A notification can arrive twice, for example if RunnerHub restarts during a request. Use `eventId` to ignore repeats. ntfy, Slack and Discord may show the message twice.
 
 RunnerHub can't report its own outage. Use an external uptime check on `/healthz` for that.
+
+### Slack and Discord formats
+
+A message shows the title, detail, severity, kind, affected host or pools, repository and when the problem was first seen. With `RUNNERHUB_PUBLIC_URL` set, it links to the dashboard. Long text is shortened to fit the service's limits. Names and details are escaped, so they can't add formatting or links, or mention anyone, including `@everyone`, `@here` and `@channel`.
 
 ### JSON format
 
@@ -256,7 +390,7 @@ RunnerHub can't report its own outage. Use an external uptime check on `/healthz
 ```
 
 - `event` is `open`, `resolve` or `test`. A `resolve` adds `alert.resolvedAt`.
-- `incidentId` is the same for every event of one incident.
+- `incidentId` is the same for every event of one incident, at every destination. `eventId` differs between destinations.
 - `affectedPools` has at most 50 entries; `affectedPoolCount` is the full count.
 - `repository`, `affectedType`, `affectedId`, the pool fields and `url` are left out when they don't apply. New fields may be added within version 1.
 
@@ -264,7 +398,7 @@ Every request also has `X-RunnerHub-Event` and `X-RunnerHub-Event-Id` headers. W
 
 ### Security
 
-Notifications contain host, pool and repository names, so send them only to a service you trust with those. Treat the URL as a secret: anyone who knows an ntfy topic may be able to read it. RunnerHub never logs or shows the token, signing secret, or the URL's path and query. Admins see only its scheme and host.
+Notifications contain host, pool and repository names, so send them only to a service you trust with those. Treat the URL as a secret: anyone who knows an ntfy topic may be able to read it, and anyone with a Slack or Discord webhook URL can post to the channel. RunnerHub never logs or shows the token, signing secret, or the URL's path and query. Admins see only its scheme and host.
 
 `http://` sends the alert and token unencrypted. It is accepted only for `localhost` or a loopback or private IP address, unless you set `RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP=true`. That includes container names such as `http://ntfy/topic`. RunnerHub connects directly, ignoring proxy variables, and refuses link-local addresses such as cloud metadata services.
 
@@ -276,12 +410,13 @@ The reconciler periodically prunes historical `audit_events` and `provider_delet
 - `RUNNERHUB_AUDIT_MAX_ROWS`: maximum general `audit_events` rows to keep (default `100000`, `0` disables; `provider_delete_result` rows are excluded from this cap and governed by `RUNNERHUB_DELETE_RESULT_RETENTION_DAYS`).
 - `RUNNERHUB_DELETE_RESULT_RETENTION_DAYS`: days to retain `provider_delete_results` and `provider_delete_result` audit rows (default `90`, `0` disables).
 - `RUNNERHUB_DELETE_RESULT_MAX_ROWS`: maximum `provider_delete_results` rows to keep (default `100000`, `0` disables).
+- `RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS`: days to keep opt-in [job failure diagnostics](DIAGNOSTICS.md#job-failure-diagnostics) (default `14`, `0` disables the age limit). Only the newest 500 are kept in any case.
 
 Both delete-result limits preserve deduplication records for unacknowledged commands. These records can temporarily exceed the row cap so retries cannot count the same deletion twice.
 
 ## Monitoring with Prometheus
 
-RunnerHub serves Prometheus metrics to API keys with the viewer role. See [Prometheus metrics](METRICS.md) for the key, a scrape configuration and alert rules.
+RunnerHub serves Prometheus metrics to API keys with the viewer role. See [Prometheus metrics](METRICS.md) for the key, a scrape configuration, a Grafana dashboard and alert rules.
 
 ## Upgrading
 
@@ -301,6 +436,24 @@ Releases from before December 2026 gave agents an older credential format. The c
 RunnerHub saves a database snapshot before the first start of a new version. To go back, see [Restore a snapshot](#restore-a-snapshot).
 
 **Rolling back is not symmetrical.** The older control plane doesn't understand the replaced credential. After going back to one of those releases, every agent that had checked in needs a new enrollment token.
+
+To go back to a release without [Wake-on-LAN](#waking-a-sleeping-host):
+
+1. Set **Wake for queued jobs** to **Only by hand** on every host, so that no new wake starts.
+2. Wait until no host shows **Waking…** or **Waking automatically…**, then two more minutes. An unanswered wake command is withdrawn only at the next check after its timeout, up to a minute later.
+3. If you list `host_wake_failed` in `RUNNERHUB_ALERT_WEBHOOK_KINDS` or in the `kinds` of a [destination](#more-than-one-destination), remove it. An older control plane refuses to start with a kind it doesn't know.
+
+If a wake command is still queued, the older control plane keeps delivering it, about once a minute, and answers the agent's result with `401`. What happens next depends on the sending agent:
+
+- An agent that supports Wake-on-LAN logs the error and carries on. It sends no packet, because the older control plane drops the MAC address.
+- An agent from a release without Wake-on-LAN takes the `401` as a rejected credential and cancels its running creates. What it does then depends on how it was started:
+  - **Without an enrollment token:** it exits. Its credential file is still valid, so it reconnects when systemd or Docker restarts it, and exits again at the next delivery.
+  - **With an enrollment token that is still valid**, as in the release Compose file and the TrueNAS app: it enrolls again as a new host. An agent that has been running since it first enrolled exits once first, and enrolls again at the next delivery after its restart.
+  - **With a token that has expired or was for one use:** it can't enroll again. An agent that has been running since it first enrolled exits once first. After that, the next delivery leaves it trying to enroll, offline. Restarting it loads the credential file again, but only until the next delivery.
+
+Upgrading the control plane again withdraws the command. The older version also removes the saved wake settings, unless you restore a snapshot; set them again after you upgrade.
+
+To go back to a release that has Wake-on-LAN but only by hand, steps 1 and 2 are enough. That version drops the automatic wake setting and the count of attempts, so set it again after you upgrade.
 
 ## Backups
 
@@ -390,6 +543,7 @@ It does **not** contain any of the following. RunnerHub doesn't copy credentials
 | Not in a snapshot | Where it is | Without it |
 | --- | --- | --- |
 | The owner record | `runnerhub_runnerhub-data` volume | You have to claim RunnerHub again. With an App created from the dashboard, sign-in stays closed until you restore it |
+| Access grants (`github-access-grants.json`) | `runnerhub_runnerhub-data` volume | Only the owner can sign in until you add them again |
 | Browser sessions (`github-sessions.json`) | `runnerhub_runnerhub-data` volume | Everyone signs in again |
 | MCP access grants (`mcp_access.json`) | `runnerhub_runnerhub-data` volume | MCP clients pair again |
 | Redeployer settings (`deployer-bootstrap`), if you use it | `runnerhub_runnerhub-data` volume | Set up the redeployer again |
@@ -407,6 +561,13 @@ Stop RunnerHub before copying the data volume. A copy taken while it's running c
 ```bash
 docker compose --env-file .env -f compose.yaml down        # stop RunnerHub
 docker compose --env-file .env -f compose.yaml down -v     # also delete its data
+```
+
+If you turned on the local image cache, set `RUNNERHUB_DOCKER_REGISTRY_MIRROR=false` and run `docker compose ... up -d` a minute or two before `down`, so the agent removes it. To remove it by hand instead:
+
+```bash
+docker rm -f $(docker ps -aq --filter label=io.runnerhub.role=registry-mirror)
+docker volume rm $(docker volume ls -q --filter label=io.runnerhub.role=registry-mirror)
 ```
 
 Then uninstall the GitHub App from your account or organization.

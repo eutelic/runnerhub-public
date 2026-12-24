@@ -17,7 +17,19 @@ import (
 	"time"
 )
 
-type SQLite struct{ db *sql.DB }
+type SQLite struct {
+	db *sql.DB
+	// Now is the clock for host availability schedules; nil means time.Now.
+	Now func() time.Time
+}
+
+// workerRecord is the persisted form of core.Worker. Job diagnostics are
+// excluded from core.Worker's JSON so API responses never expose them, but the
+// store must persist them.
+type workerRecord struct {
+	core.Worker
+	JobDiagnostics *core.JobDiagnostics `json:"jobDiagnostics,omitempty"`
+}
 
 func OpenSQLite(path string) (*SQLite, error) {
 	db, err := sql.Open("sqlite", path)
@@ -59,6 +71,10 @@ func OpenSQLite(path string) (*SQLite, error) {
 		return nil, err
 	}
 	if err := s.migrateStuckJobs(context.Background()); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateInfraRetries(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -106,8 +122,24 @@ CREATE TABLE IF NOT EXISTS readiness_probe(id INTEGER PRIMARY KEY CHECK(id=1), c
 CREATE TABLE IF NOT EXISTS control_plane_listening(id INTEGER PRIMARY KEY CHECK(id=1), data BLOB NOT NULL);`)
 	return err
 }
-func marshal(v any) ([]byte, error)     { return json.Marshal(v) }
-func decode[T any](b []byte) (T, error) { var v T; err := json.Unmarshal(b, &v); return v, err }
+func marshal(v any) ([]byte, error) {
+	if w, ok := v.(core.Worker); ok {
+		v = workerRecord{Worker: w, JobDiagnostics: w.JobDiagnostics}
+	}
+	return json.Marshal(v)
+}
+func decode[T any](b []byte) (T, error) {
+	var v T
+	if w, ok := any(&v).(*core.Worker); ok {
+		var r workerRecord
+		err := json.Unmarshal(b, &r)
+		*w = r.Worker
+		w.JobDiagnostics = r.JobDiagnostics
+		return v, err
+	}
+	err := json.Unmarshal(b, &v)
+	return v, err
+}
 func upsert(ctx context.Context, db *sql.DB, table, id string, v any) error {
 	b, err := marshal(v)
 	if err != nil {
@@ -181,6 +213,12 @@ func (s *SQLite) upsertHost(ctx context.Context, v core.Host, setDomain bool) er
     ELSE COALESCE(json_extract(excluded.data,'$.placementDomainId'),'') END,
   '$.schedulingDisabled',json(CASE WHEN COALESCE(json_extract(hosts.data,'$.schedulingDisabled'),0)=1 THEN 'true' ELSE 'false' END),
   '$.cpuOvercommitPercent',COALESCE(json_extract(hosts.data,'$.cpuOvercommitPercent'),0),
+  '$.availabilitySchedule',json(COALESCE(json_extract(hosts.data,'$.availabilitySchedule'),'null')),
+  '$.maintenanceWindow',json(COALESCE(json_extract(hosts.data,'$.maintenanceWindow'),'null')),
+  '$.wakeSettings',json(COALESCE(json_extract(hosts.data,'$.wakeSettings'),'null')),
+  '$.wakeAttempt',json(COALESCE(json_extract(hosts.data,'$.wakeAttempt'),'null')),
+  '$.lastAutoWake',json(COALESCE(json_extract(hosts.data,'$.lastAutoWake'),'null')),
+  '$.wokeAt',COALESCE(json_extract(hosts.data,'$.wokeAt'),'0001-01-01T00:00:00Z'),
   '$.pendingLostCleanup',json(COALESCE(json_extract(hosts.data,'$.pendingLostCleanup'),'null')),
   '$.resourceAudit',json(CASE WHEN julianday(json_extract(excluded.data,'$.resourceAudit.collectedAt')) >
     COALESCE(julianday(json_extract(hosts.data,'$.resourceAudit.collectedAt')),0)
@@ -201,7 +239,7 @@ func (s *SQLite) upsertHost(ctx context.Context, v core.Host, setDomain bool) er
 }
 func (s *SQLite) GetHost(ctx context.Context, id string) (core.Host, error) {
 	rec, err := get[hostRecord](ctx, s.db, "hosts", id)
-	return rec.host(), err
+	return s.withAvailability(rec.host()), err
 }
 
 // UpdateHost applies mutate to the current host row and persists the result
@@ -250,7 +288,7 @@ func (s *SQLite) UpdateHost(ctx context.Context, id string, mutate func(*core.Ho
 			return core.Host{}, err
 		}
 		if n == 1 {
-			return host, nil
+			return s.withAvailability(host), nil
 		}
 		if err := ctx.Err(); err != nil {
 			return core.Host{}, err
@@ -265,7 +303,7 @@ func (s *SQLite) ListHosts(ctx context.Context) ([]core.Host, error) {
 	}
 	out := make([]core.Host, 0, len(recs))
 	for _, rec := range recs {
-		out = append(out, rec.host())
+		out = append(out, s.withAvailability(rec.host()))
 	}
 	return out, nil
 }

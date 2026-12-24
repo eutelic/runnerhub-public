@@ -102,16 +102,25 @@ func requestSelfRedeploy(handler http.Handler) *httptest.ResponseRecorder {
 
 func pollSelfResult(t *testing.T, s *Service, want string) {
 	t.Helper()
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	// Terminal status is written by the detached operation. Read it only
+	// after the operation has finished, including any recovery attempt.
+	if !ongoingSelfDeployment(want) {
+		if err := s.WaitForSelfRedeploys(ctx); err != nil {
+			t.Fatalf("waiting for self-redeployment %q: %v", want, err)
+		}
+	}
+	for {
 		result, err := s.readSelfStatus("runnerhub")
 		if err == nil && result.Result == want {
 			return
 		}
+		if !ongoingSelfDeployment(want) || ctx.Err() != nil {
+			t.Fatalf("want self-redeployment status %q, got %+v, read error: %v", want, result, err)
+		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	result, _ := s.readSelfStatus("runnerhub")
-	t.Fatalf("did not observe self-redeployment status %q: %+v", want, result)
 }
 
 func TestSelfRedeployWaitsForExistingCIAndResumes(t *testing.T) {
@@ -123,13 +132,10 @@ func TestSelfRedeployWaitsForExistingCIAndResumes(t *testing.T) {
 		MaintenanceToken: "trusted-admin-key",
 		AuditPath:        filepath.Join(t.TempDir(), "audits.jsonl")}
 	handler := s.Handler()
-	start := time.Now()
+	// The request must return while the workers are still holding the drain open.
 	rec := requestSelfRedeploy(handler)
 	if rec.Code != 202 {
 		t.Fatalf("redeploy request %d: %s", rec.Code, rec.Body.String())
-	}
-	if time.Since(start) > time.Second {
-		t.Fatal("self-redeployment request did not return promptly")
 	}
 	pollSelfResult(t, s, "draining")
 	nas.mu.Lock()

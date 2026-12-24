@@ -1204,6 +1204,35 @@ test('CI efficiency findings show identity, severity, measured savings and evide
   assert.match(html,/does not measure avoidable runner time/);
 });
 
+test('CI efficiency reports compute and pipeline savings separately',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.ciItems=[{repository:'owner/repo',data:{jobs:4,
+    waste:{provablyAvoidable:{runnerSeconds:220}},
+    criticalPath:{findings:3,measuredFindings:2,runs:2,measuredRuns:1,savingsSeconds:20,unmeasured:{'no-verified-needs-graph':1}},
+    findings:[
+      {detectorId:'dependency-unaffected',class:'dependency-proven',estimatedSavings:{runnerSeconds:100},savingsKind:'provable',criticalPathSavingsSeconds:0},
+      {detectorId:'dependency-unaffected',class:'dependency-proven',estimatedSavings:{runnerSeconds:120},savingsKind:'provable',criticalPathSavingsSeconds:20},
+      {detectorId:'equivalent-validation',class:'input-equivalent',criticalPathUnavailable:'<img src=x>'}],
+    executionPaths:{observedAttempts:2,measuredAttempts:2,recent:[
+      {runId:1,seconds:130,jobIds:['plan'],criticalPathSavingsSeconds:20},
+      {runId:2,seconds:130,jobIds:['plan'],criticalPathSavingsSeconds:0,avoidableJobIds:['lint']},
+      {runId:3,seconds:130,jobIds:['plan'],criticalPathSavingsSeconds:20,avoidableJobIds:['lint'],partlyAvoidableJobIds:['test']}]}}}];
+  vm.runInContext('renderCIEfficiency(ciItems)',ctx);
+  const html=element('ci-efficiency').innerHTML;
+  assert.match(html,/Compute: 3\.7m runner time/);
+  assert.match(html,/Execution critical path: 20s shorter, summed over 1 of 2 runs \(queueing excluded\)/);
+  assert.match(html,/2 of 3 findings measured\. Queue effects are not measured\./);
+  assert.match(html,/1 no verified job graph for this run/);
+  assert.match(html,/1\.7m runner time · not on the execution critical path; queue effects not measured/);
+  assert.match(html,/2\.0m runner time · execution critical path 20s shorter on its own, queueing excluded/);
+  assert.match(html,/execution critical path effect unknown: &lt;img src=x&gt;/);
+  assert.match(html,/execution critical path 20s shorter without the avoidable matrix legs/);
+  assert.match(html,/not on the execution critical path without lint; queue effects not measured/);
+  assert.match(html,/execution critical path 20s shorter without lint and the avoidable matrix legs of test/);
+  assert.doesNotMatch(html,/pipeline time saved|shorter pipeline/);
+  assert.ok(!html.includes('<img'));
+});
+
 test('CI efficiency distinguishes missing optimizer evidence from zero and escapes analyzer details',()=>{
   const {ctx,element}=createDashboard();
   const coverage={optimizer:{
@@ -1414,6 +1443,123 @@ test('host scheduling action sends boolean flag to API',async()=>{
   const req=requestOptions.get('/api/v1/hosts/h1/scheduling');
   assert.equal(req.method,'PUT');
   assert.deepEqual(JSON.parse(req.body),{schedulingDisabled:true});
+});
+
+test('host cards show schedule and maintenance status with editable settings',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.scheduledHosts=[
+    {id:'plain',name:'plain',state:'online'},
+    {id:'nights',name:'nights',state:'online',
+      availabilitySchedule:{timeZone:'Europe/Berlin',windows:[{days:['mon','tue'],start:'22:00',end:'06:00'},{days:['mon','tue','wed','thu','fri','sat','sun'],start:'12:00',end:'13:00'}]},
+      unavailable:{kind:'schedule',reason:'outside its availability schedule until <soon>'}},
+    {id:'planned',name:'planned',state:'online',maintenanceWindow:{start:'2998-01-01T00:00:00Z',end:'2999-01-01T00:00:00Z',reason:'scrub & swap'}},
+    {id:'past',name:'past',state:'online',maintenanceWindow:{start:'2000-01-01T00:00:00Z',end:'2000-01-02T00:00:00Z',reason:'finished work'}}
+  ];
+  vm.runInContext('renderHosts(scheduledHosts)',ctx);
+  const html=element('hosts').innerHTML;
+  assert.equal(html.match(/Outside schedule<\/span>/g).length,1);
+  assert.match(html,/No new runners: outside its availability schedule until &lt;soon&gt;/);
+  assert.match(html,/>mon,tue 22:00-06:00\ndaily 12:00-13:00<\/textarea>/);
+  assert.match(html,/value="Europe\/Berlin"/);
+  assert.match(html,/Maintenance planned from .*: scrub &amp; swap/);
+  assert.doesNotMatch(html,/finished work/);
+  assert.equal(html.match(/data-host-availability-action="clear-schedule"/g).length,1);
+  assert.equal(html.match(/data-host-availability-action="clear-maintenance"/g).length,1);
+});
+
+test('saving host availability sends windows and UTC maintenance times',async()=>{
+  const {ctx,element,requestOptions}=createDashboard();
+  vm.runInContext('refresh=async()=>{}',ctx);
+  let values={zone:'Europe/Berlin',windows:'mon-wed 22:00-06:00\n\nSat-Sun,fri 00:00 - 24:00'};
+  element('hosts').querySelector=selector=>({value:values[/availability-field="(\w+)"/.exec(selector)[1]]});
+  const save=action=>vm.runInContext(`saveHostAvailability({dataset:{hostAvailabilityId:'h1',hostAvailabilityAction:'${action}'},disabled:false})`,ctx);
+  const schedule='/api/v1/hosts/h1/availability-schedule',maintenance='/api/v1/hosts/h1/maintenance-window';
+  vm.runInContext('hostAvailabilityDrafts.set("h1",{windows:"x",reason:"unsaved"})',ctx);
+  await save('save-schedule');
+  assert.equal(requestOptions.get(schedule).method,'PUT');
+  assert.deepEqual(JSON.parse(requestOptions.get(schedule).body),{timeZone:'Europe/Berlin',windows:[
+    {days:['mon','tue','wed'],start:'22:00',end:'06:00'},{days:['sat','sun','fri'],start:'00:00',end:'24:00'}]});
+  assert.equal(vm.runInContext('JSON.stringify(hostAvailabilityDrafts.get("h1"))',ctx),'{"reason":"unsaved"}');
+  await save('clear-schedule');
+  assert.equal(requestOptions.get(schedule).method,'DELETE');
+
+  requestOptions.delete(schedule);
+  for(const windows of ['mon 22:00','noday 01:00-02:00']){
+    values={zone:'UTC',windows};
+    await save('save-schedule');
+    assert.equal(requestOptions.has(schedule),false,windows);
+  }
+  values={start:'',end:'2030-01-01T10:00',reason:'scrub'};
+  await save('save-maintenance');
+  assert.equal(requestOptions.has(maintenance),false);
+  values.start='2030-01-01T08:00';
+  await save('save-maintenance');
+  assert.deepEqual(JSON.parse(requestOptions.get(maintenance).body),
+    {start:new Date(values.start).toISOString(),end:new Date(values.end).toISOString(),reason:'scrub'});
+});
+
+test('host cards show the wake button, state and escaped settings',()=>{
+  const {ctx,element}=createDashboard();
+  const wakeSettings={mac:'00:11:22:aa:bb:cc',viaHostId:'pi'};
+  ctx.wakeHosts=[
+    {id:'pi',name:'<pi>',state:'online',wakeSettings},
+    {id:'plain',name:'plain',state:'offline'},
+    {id:'asleep',name:'asleep',state:'offline',wakeSettings},
+    {id:'waking',name:'waking',state:'offline',wakeSettings,wakeState:'waking',wakeAttempt:{}},
+    {id:'failed',name:'failed',state:'offline',wakeSettings:{...wakeSettings,viaHostId:'gone'},wakeState:'failed',
+      wakeAttempt:{requestedBy:'<op>',requestedAt:'2026-01-05T12:00:00Z',error:'no <route>'}},
+    {id:'auto',name:'auto',state:'offline',wakeSettings:{...wakeSettings,autoWake:true},wakeState:'waking',
+      wakeAttempt:{reason:'for queued jobs in pool <big>',requestedAt:'2026-01-05T12:00:00Z'}},
+    {id:'autofail',name:'autofail',state:'offline',wakeState:'failed',wakeAttempt:{requestedBy:'system',reason:'for queued jobs in pool big'}},
+    {id:'woken',name:'woken',state:'online',lastAutoWake:{reason:'for queued jobs in pool <big>',requestedAt:'2026-01-05T12:00:00Z'}},
+    {id:'late',name:'late',state:'online',lastAutoWake:{reason:'for queued jobs in pool big',requestedAt:'2026-01-05T12:00:00Z',late:true}},
+    {id:'old',name:'old',state:'archived',wakeSettings}
+  ];
+  vm.runInContext('renderHosts(wakeHosts)',ctx);
+  const html=element('hosts').innerHTML;
+  assert.deepEqual([...html.matchAll(/data-host-wake="([^"]+)"/g)].map(m=>m[1]).sort(),['asleep','failed']);
+  assert.equal(html.match(/>Waking…<\/span>/g).length,1);
+  assert.match(html,/title="no &lt;route&gt;">Did not wake<\/span>/);
+  assert.match(html,/request from &lt;op&gt; .*: no &lt;route&gt;\./);
+  assert.doesNotMatch(html,/<pi>|<route>|<op>|<big>/);
+  const card=id=>html.split('<article ').find(part=>part.includes('data-host-id="'+id+'"'));
+  assert.match(card('asleep'),/value="00:11:22:aa:bb:cc"/);
+  assert.match(card('asleep'),/<option value="pi" selected>&lt;pi&gt; \(pi\)<\/option>/);
+  assert.doesNotMatch(card('asleep'),/<option value="(asleep|old)"/);
+  assert.match(card('failed'),/<option value="gone" selected>Unavailable host \(gone\)/);
+  assert.match(card('auto'),/Waking automatically…<\/span>/);
+  assert.match(card('auto'),/Being woken automatically for queued jobs in pool &lt;big&gt; \(/);
+  assert.match(card('autofail'),/Did not wake after the automatic request for queued jobs in pool big /);
+  assert.match(card('woken'),/Last woken automatically for queued jobs in pool &lt;big&gt; \(/);
+  assert.doesNotMatch(card('late'),/Last woken/);
+  assert.match(card('auto'),/<option value="on" selected>Automatically/);
+  assert.doesNotMatch(card('asleep'),/<option value="on" selected>/);
+  assert.doesNotMatch(card('plain'),/data-host-wake-settings="clear"/);
+  assert.match(card('asleep'),/data-host-wake-settings="clear"/);
+});
+
+test('wake settings and wake actions call the API',async()=>{
+  const {ctx,element,requestOptions}=createDashboard();
+  vm.runInContext('refresh=async()=>{}',ctx);
+  let values={wakeMac:' 00:11:22:AA:BB:CC ',wakeVia:'',wakeAuto:'off'};
+  element('hosts').querySelector=selector=>({value:values[/availability-field="(\w+)"/.exec(selector)[1]]});
+  const settings='/api/v1/hosts/h1/wake-settings';
+  const save=action=>vm.runInContext(`saveHostWakeSettings({dataset:{hostWakeId:'h1',hostWakeSettings:'${action}'},disabled:false})`,ctx);
+  await save('save');
+  assert.equal(requestOptions.has(settings),false);
+  values.wakeVia='pi';
+  vm.runInContext('hostAvailabilityDrafts.set("h1",{wakeMac:"x",wakeVia:"pi",wakeAuto:"on",reason:"unsaved"})',ctx);
+  await save('save');
+  assert.equal(requestOptions.get(settings).method,'PUT');
+  assert.deepEqual(JSON.parse(requestOptions.get(settings).body),{mac:'00:11:22:AA:BB:CC',viaHostId:'pi',autoWake:false});
+  assert.equal(vm.runInContext('JSON.stringify(hostAvailabilityDrafts.get("h1"))',ctx),'{"reason":"unsaved"}');
+  values.wakeAuto='on';
+  await save('save');
+  assert.equal(JSON.parse(requestOptions.get(settings).body).autoWake,true);
+  await save('clear');
+  assert.equal(requestOptions.get(settings).method,'DELETE');
+  await vm.runInContext(`wakeHost({dataset:{hostWake:'h1'},disabled:false})`,ctx);
+  assert.equal(requestOptions.get('/api/v1/hosts/h1/wake').method,'POST');
 });
 
 test('host cards render scheduler accounting including retained cleanup reservations',()=>{
@@ -1677,13 +1823,14 @@ test('progressive refresh renders core sections immediately without waiting for 
 
   effGate.resolve({jobs:4,coverage:{validationIdentityJobs:4},waste:{provablyAvoidablePercent:12}});
   latGate.resolve({pools:[{poolId:'p1',poolName:'acme/repo',windows:{'30d':{startedJobs:3,completeJobs:3,queueToStart:{samples:3,p50Seconds:5,p90Seconds:9,p99Seconds:12}}}}]});
-  auditGate.resolve([{createdAt:'2026-12-03T12:00:00Z',action:'pool.create',result:'ok',safeDetail:'created'}]);
+  auditGate.resolve([{createdAt:'2026-12-03T12:00:00Z',actor:'github:<octo>',action:'pool.create',result:'ok',safeDetail:'created'}]);
   await pending;
   await flushMicrotasks();
 
   assert.match(element('ci-efficiency').innerHTML,/acme\/repo/);
   assert.match(element('queue-latency').innerHTML,/acme\/repo/);
   assert.match(element('audit').innerHTML,/pool\.create/);
+  assert.match(element('audit').innerHTML,/<th>Who<\/th>.*<td>github:&lt;octo&gt;<\/td>/);
   assert.match(element('data-freshness').textContent,/^Updated · /);
   assert.equal(element('refresh-now').disabled,false);
   assert.equal(vm.runInContext('refreshInFlight',ctx),false);
@@ -1893,6 +2040,16 @@ test('pools table shows org eligible repository count and ambiguous routing',()=
   assert.match(html,/Ambiguous routing:<\/strong> acme\/app/);
 });
 
+test('pools table shows idle runners that a tightened network profile left behind',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext(`renderPools([{id:'p',scope:{kind:'repository',owner:'acme',repository:'app'},egressPolicy:'internet-only',maxConcurrency:2},
+    {id:'q',scope:{kind:'repository',owner:'acme',repository:'api'},maxConcurrency:2}],[],
+    [{poolId:'p',outdatedEgressWorkers:['w1','w2']},{poolId:'q'}],new Map())`,ctx);
+  const html=element('pools').innerHTML;
+  assert.match(html,/2 idle runners still have the previous, less strict network access.*update the runnerhub-scaleset image/);
+  assert.equal(html.match(/less strict network access/g).length,1);
+});
+
 test('onboarding verifies smoke jobs from a shared standard org pool but not a shared publisher',async()=>{
   const endpoint='/api/v1/workers/history?repository=acme%2Fapp&jobId=42&limit=100';
   const worker={repository:'acme/app',poolId:'org-std',jobId:'42',workflowRunId:7,
@@ -1935,6 +2092,51 @@ test('pool warm settings show idle age and suppression and submit an admin PATCH
   assert.match(vm.runInContext('poolWarmSettings({minIdle:4,maxConcurrency:6},{})',ctx),/Min idle 2 · Max idle age 1800 s/);
   assert.match(vm.runInContext('poolIdleReservationText({minIdle:4,maxConcurrency:6},{readyIdleWorkers:0})',ctx),/0 ready idle · target 2/);
   assert.match(vm.runInContext('poolWarmSettings({minIdle:4,maxConcurrency:1},{})',ctx),/Min idle 1 · Max idle age 1800 s/);
+});
+
+test('pool forms show the network profile and send it only when it changes',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.pool={id:'p1',name:'ci',scope:{owner:'acme',repository:'app'},resources:{cpuMillis:1000,memoryBytes:2**30},maxConcurrency:1,
+    egressPolicy:'internet-only',egressAllow:['192.168.1.10:5000','<b>']};
+  for(const editor of ["resourceEditor({fullName:'acme/app',installationId:42},pool)",
+    "publisherEditor({fullName:'acme/app',installationId:42},pool,null,null,true,true)"]){
+    const html=vm.runInContext(editor,ctx);
+    assert.match(html,/<option value="internet-only" selected>/);
+    assert.match(html,/value="192\.168\.1\.10:5000, &lt;b&gt;"/);
+    assert.match(html,/newly created runners/);
+  }
+  assert.match(vm.runInContext("runnerProfileEditor({fullName:'acme/app'},[pool],true)",ctx),/network: internet-only \+ 192\.168\.1\.10:5000, &lt;b&gt;/);
+  vm.runInContext('renderPools([pool],[],[],new Map())',ctx);
+  assert.match(element('pools').innerHTML,/<td>internet-only \+ 192\.168\.1\.10:5000, &lt;b&gt;<\/td>/);
+  assert.equal(vm.runInContext('poolEgressText({})',ctx),'open');
+
+  const read=(saved,policy,allow)=>{
+    const fields={policy:{value:policy},allow:{value:allow}};
+    const box={dataset:{egressPolicy:saved.policy,egressAllow:saved.allow},querySelector:selector=>fields[/field="(\w+)"/.exec(selector)[1]]};
+    ctx.panel={querySelector:()=>box};
+    return JSON.parse(vm.runInContext('JSON.stringify(readEgress(panel))',ctx));
+  };
+  const restricted={policy:'internet-only',allow:'10.0.0.1:53'};
+  assert.deepEqual(read({policy:'open',allow:''},'open',''),{});
+  assert.deepEqual(read(restricted,'internet-only','10.0.0.1:53'),{});
+  assert.deepEqual(read({policy:'',allow:''},'',''),{});
+  assert.deepEqual(read({policy:'',allow:''},'open',''),{egressPolicy:'open'});
+  assert.deepEqual(read(restricted,'open','10.0.0.1:53'),{egressPolicy:'open'});
+  assert.deepEqual(read(restricted,'internet-only',''),{egressPolicy:'internet-only',egressAllow:[]});
+  assert.deepEqual(read({policy:'open',allow:''},'internet-only','10.0.0.1:53, 10.1.0.0/16'),
+    {egressPolicy:'internet-only',egressAllow:['10.0.0.1:53','10.1.0.0/16']});
+});
+
+test('Docker hosts show whether they can enforce internet-only networking',()=>{
+  const {ctx}=createDashboard();
+  const text=tags=>{ctx.host={systemTags:tags};return vm.runInContext('hostEgressText(host)',ctx)};
+  assert.equal(text({'feature.egressInternetOnly':'true'}),'verified');
+  assert.equal(text({'docker.egress-unavailable-reason':'iptables_not_found_on_host'}),'unavailable (iptables not found on host)');
+  assert.match(text({'docker.egress-unavailable-reason':'not_checked'}),/^not checked \(runs when/);
+  assert.match(text({}),/not reported/);
+  const reason={'docker.egress-unavailable-reason':'iptables_rules_rejected'};
+  assert.equal(text({...reason,'docker.egress-isolation':'unprotected'}),'isolation lost, workers may be unrestricted (iptables rules rejected)');
+  assert.equal(text({...reason,'docker.egress-isolation':'workers_stopped'}),'isolation lost, workers stopped (iptables rules rejected)');
 });
 
 test('publisher with a missing mapping can be disabled even without a DinD host',async()=>{
@@ -2582,24 +2784,30 @@ test('alert delivery shows its state and last result, and offers the test only t
   const box=element('alert-delivery');
   const render=status=>{ctx.status=status;vm.runInContext('renderAlertDelivery(status)',ctx);return box.innerHTML};
   assert.match(render({configured:false,canTest:false}),/notifications are off/);
-  const base={configured:true,format:'ntfy',minSeverity:'critical',delaySeconds:300};
+  const to={name:'default',format:'ntfy',minSeverity:'critical'};
+  const base={configured:true,delaySeconds:300,destinations:[to]};
   let html=render({...base,canTest:false});
   assert.match(html,/Notifications on.*ntfy format · critical only · after 5 min · nothing sent yet/);
   assert.doesNotMatch(html,/data-alert-delivery-test/);
-  html=render({...base,canTest:true,endpoint:'https://ntfy.example',last:{event:'open',title:'<b>Host</b>',state:'pending',attempts:2,error:'HTTP 503',lastAttemptAt:'2026-12-22T10:00:00Z'}});
+  const last={event:'open',title:'<b>Host</b>',state:'pending',attempts:2,error:'HTTP 503',lastAttemptAt:'2026-12-22T10:00:00Z'};
+  html=render({...base,canTest:true,destinations:[{...to,endpoint:'https://ntfy.example',last}]});
   assert.match(html,/https:\/\/ntfy\.example/);
   assert.match(html,/&lt;b&gt;Host&lt;\/b&gt; attempt 2 failed \(HTTP 503\), retrying/);
   assert.match(html,/badge warn/);
   assert.match(html,/data-alert-delivery-test/);
+  assert.doesNotMatch(html,/default/);
+  html=render({...base,canTest:true,destinations:[to,{name:'chat',format:'slack',minSeverity:'warning',kinds:['host_offline','listener_error'],last}]});
+  assert.match(html,/badge warn/);
+  assert.match(html,/default · ntfy format.*<br>chat · slack format · warning and critical · only host_offline, listener_error · /);
   assert.equal(render(null),'');
 });
 
 test('send test notification posts once with CSRF and reports the result',async()=>{
   const path='/api/v1/fleet-alert-delivery/test';
   let release;
-  const {ctx,element,calls,requestOptions}=createDashboard({[path]:()=>new Promise(resolve=>{release=()=>resolve({state:'failed',error:'HTTP 403'})})});
+  const {ctx,element,calls,requestOptions}=createDashboard({[path]:()=>new Promise(resolve=>{release=()=>resolve({state:'failed',results:[{destination:'default',state:'failed',error:'HTTP 403'}]})})});
   await vm.runInContext('loadAuth()',ctx);
-  vm.runInContext("refresh=async()=>{};renderAlertDelivery({configured:true,canTest:true})",ctx);
+  vm.runInContext("refresh=async()=>{};renderAlertDelivery({configured:true,canTest:true,destinations:[]})",ctx);
   const click=()=>element('alert-delivery').handlers.click({target:{closest:s=>s==='button[data-alert-delivery-test]'?{}:null}});
   click();click();
   await new Promise(r=>setTimeout(r,5));
@@ -2611,6 +2819,8 @@ test('send test notification posts once with CSRF and reports the result',async(
   assert.equal(requestOptions.get(path).headers['X-RunnerHub-CSRF'],'csrf');
   assert.match(element('msg').textContent,/Test notification failed: HTTP 403/);
   assert.match(element('alert-delivery').innerHTML,/>Send test notification</);
+  ctx.result={state:'failed',results:[{destination:'default',state:'delivered',statusCode:204},{destination:'chat',state:'failed',statusCode:404,error:'HTTP 404'}]};
+  assert.equal(vm.runInContext('alertTestResultText(result)',ctx),'Test notifications: default delivered (HTTP 204) · chat failed: HTTP 404');
 });
 
 test('a severity rise after acknowledgement offers Acknowledge again',()=>{
@@ -2637,6 +2847,8 @@ test('the footer source link matches the running version and never trusts an une
 test('the footer source link works without JavaScript, follows sign-in and resets on sign-out',async()=>{
   const html=fs.readFileSync(require('node:path').join(__dirname,'index.html'),'utf8');
   assert.match(html,/AGPL-3\.0-only license\. <a id="source-link" href="https:\/\/github\.com\/eutelic\/runnerhub-public" [^>]*>Source code<\/a>/);
+  // The support link opens the public page, so the payment service can change without a new image.
+  assert.match(html,/Source code<\/a> · <a id="support-link" href="https:\/\/eutelic\.github\.io\/runnerhub-public\/#coffee" target="_blank" rel="noopener noreferrer">Buy the author a coffee<\/a>/);
   const commit='a'.repeat(40);
   const {ctx,element,calls,endpoints}=createDashboard({
     '/auth/github/status':{enabled:true,authenticated:false},
@@ -2653,4 +2865,86 @@ test('the footer source link works without JavaScript, follows sign-in and reset
   endpoints['/auth/github/status']={enabled:true,authenticated:false};
   await vm.runInContext('refresh(true)',ctx);
   assert.equal(element('source-link').href,'https://github.com/eutelic/runnerhub-public');
+});
+
+test('only the owner sees and changes access grants, with CSRF',async()=>{
+  const grant={id:'g1',kind:'team',name:'acme/<ops>',role:'viewer',createdAt:'2026-12-22T00:00:00Z'};
+  const {ctx,element,calls,requestOptions}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/api/v1/access-grants':[grant],'/api/v1/access-grants/g1':{}
+  });
+  ctx.confirm=()=>true;
+  await vm.runInContext('loadAuth()',ctx);
+  await vm.runInContext('loadAccessGrants()',ctx);
+  assert.equal(element('access-section').classList.contains('hidden'),false);
+  assert.equal(element('install').classList.contains('hidden'),false);
+  assert.equal(element('account').textContent,'@boss');
+  assert.match(element('access-grants').innerHTML,/acme\/&lt;ops&gt;/);
+  assert.match(element('access-grants').innerHTML,/data-access-remove="g1"/);
+  element('access-name').value=' octocat ';
+  element('access-kind').value='user';element('access-role').value='operator';
+  await vm.runInContext('addAccessGrant()',ctx);
+  const post=requestOptions.get('/api/v1/access-grants');
+  assert.equal(calls.filter(path=>path==='/api/v1/access-grants').length,3);
+  assert.equal(post.method,undefined); // The last call is the reload.
+  await vm.runInContext('removeAccessGrant({dataset:{accessRemove:"g1",accessName:"acme/ops"}})',ctx);
+  const del=requestOptions.get('/api/v1/access-grants/g1');
+  assert.equal(del.method,'DELETE');
+  assert.equal(del.headers['X-RunnerHub-CSRF'],'csrf');
+});
+
+test('adding access posts the chosen kind, name and role with CSRF',async()=>{
+  let sent=null;
+  const {ctx,element}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/api/v1/access-grants':(_path,options)=>{if(options.method==='POST')sent=options;return []}
+  });
+  await vm.runInContext('loadAuth()',ctx);
+  element('access-name').value=' acme ';
+  element('access-kind').value='org';element('access-role').value='viewer';
+  await vm.runInContext('addAccessGrant()',ctx);
+  assert.deepEqual(JSON.parse(sent.body),{kind:'org',name:'acme',role:'viewer'});
+  assert.equal(sent.headers['X-RunnerHub-CSRF'],'csrf');
+  assert.equal(element('access-name').value,'');
+});
+
+test('a granted user sees their role and no access section',async()=>{
+  const {ctx,element,calls}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'octocat',role:'viewer'}
+  });
+  await vm.runInContext('loadAuth()',ctx);
+  await vm.runInContext('loadAccessGrants()',ctx);
+  assert.equal(element('account').textContent,'@octocat · viewer');
+  assert.match(element('authstatus').textContent,/viewer access/);
+  assert.equal(element('install').classList.contains('hidden'),true);
+  assert.equal(element('access-section').classList.contains('hidden'),true);
+  assert.equal(calls.includes('/api/v1/access-grants'),false);
+});
+
+test('grants from a previous owner are marked inactive',async()=>{
+  const grants=[{id:'g1',kind:'user',name:'old',role:'admin',inactive:true},{id:'g2',kind:'user',name:'new',role:'viewer',inactive:false}];
+  const {ctx,element}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/api/v1/access-grants':()=>grants
+  });
+  await vm.runInContext('loadAuth()',ctx);
+  await vm.runInContext('loadAccessGrants()',ctx);
+  let html=element('access-grants').innerHTML;
+  assert.match(html,/admin \(inactive\)/);
+  assert.doesNotMatch(html,/viewer \(inactive\)/);
+  assert.match(html,/admit nobody/);
+  assert.match(html,/data-access-remove="g1"/);
+  grants.shift();
+  await vm.runInContext('loadAccessGrants()',ctx);
+  assert.doesNotMatch(element('access-grants').innerHTML,/inactive|admit nobody/i);
+});
+
+test('a host shows who enrolled it when that is known',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.hosts=[{id:'h1',name:'one',provider:'docker',state:'online',enrolledBy:'github:<octocat>',tags:{}}];
+  vm.runInContext('renderHosts(hosts)',ctx);
+  assert.match(element('hosts').innerHTML,/Enrolled by github:&lt;octocat&gt;/);
+  delete ctx.hosts[0].enrolledBy;
+  vm.runInContext('renderHosts(hosts)',ctx);
+  assert.doesNotMatch(element('hosts').innerHTML,/Enrolled by/);
 });

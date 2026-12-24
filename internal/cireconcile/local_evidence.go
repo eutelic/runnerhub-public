@@ -57,12 +57,11 @@ func localSnapshot(root *os.Root, run store.CIWorkflowRun) (*os.Root, error) {
 	return root.OpenRoot(path.Join(repository, "commits", run.HeadSHA))
 }
 
-func classifyWithSnapshot(snapshot *os.Root, run store.CIWorkflowRun, source []byte) (workflowparser.WorkflowClassification, error) {
+// snapshotMatches reports whether the snapshot holds the workflow GitHub
+// returned, so its local actions can be trusted as the same checkout.
+func snapshotMatches(snapshot *os.Root, run store.CIWorkflowRun, source []byte) bool {
 	local, err := readEvidenceFile(snapshot, run.Path, 1<<20)
-	if err != nil || !bytes.Equal(local, source) {
-		return workflowparser.ClassifyWorkflow(source)
-	}
-	return workflowparser.ClassifyWorkflowWithLocalActions(source, snapshotActionReader(snapshot))
+	return err == nil && bytes.Equal(local, source)
 }
 
 func snapshotActionReader(snapshot *os.Root) workflowparser.LocalActionReader {

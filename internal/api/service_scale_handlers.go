@@ -20,18 +20,46 @@ type scaleSetStatusResponse struct {
 	State     string    `json:"state"`
 	Detail    string    `json:"detail,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
+	// Jobs is nil if the listener did not say, as listeners from before
+	// automatic wake never do. That is not the same as no jobs.
+	Jobs *listenerJobs `json:"jobs,omitempty"`
 	// readySince is when the listener last became ready, as seen by this
 	// process. It is zero while the listener is in any other state.
 	readySince time.Time
 }
+
+// listenerJobs is what GitHub last told a pool's listener.
+type listenerJobs struct {
+	// Available is GitHub's count of jobs available to the scale set.
+	Available  int       `json:"available"`
+	ObservedAt time.Time `json:"observedAt"`
+}
+
 type scaleSetStatusRequest struct {
 	PoolID string `json:"poolId"`
 	State  string `json:"state"`
 	Detail string `json:"detail,omitempty"`
+	Jobs   *struct {
+		Available int `json:"available"`
+		// AgeSeconds is relative, so the two clocks need not agree.
+		AgeSeconds int `json:"ageSeconds"`
+	} `json:"jobs,omitempty"`
+}
+
+func (in scaleSetStatusRequest) listenerJobs(now time.Time) *listenerJobs {
+	if in.State != "ready" || in.Jobs == nil || in.Jobs.Available < 0 || in.Jobs.AgeSeconds < 0 {
+		return nil
+	}
+	age := time.Duration(min(in.Jobs.AgeSeconds, 24*60*60)) * time.Second
+	return &listenerJobs{Available: in.Jobs.Available, ObservedAt: now.Add(-age)}
 }
 
 func (s *Service) setScaleSetStatus(poolID, state, detail string) (scaleSetStatusResponse, bool) {
-	v := scaleSetStatusResponse{PoolID: strings.TrimSpace(poolID), State: strings.TrimSpace(state), Detail: truncate(strings.TrimSpace(detail)), UpdatedAt: time.Now().UTC()}
+	return s.recordListenerReport(poolID, state, detail, nil)
+}
+
+func (s *Service) recordListenerReport(poolID, state, detail string, jobs *listenerJobs) (scaleSetStatusResponse, bool) {
+	v := scaleSetStatusResponse{PoolID: strings.TrimSpace(poolID), State: strings.TrimSpace(state), Detail: truncate(strings.TrimSpace(detail)), Jobs: jobs, UpdatedAt: time.Now().UTC()}
 	s.scaleSetStatusMu.Lock()
 	if s.scaleSetStatuses == nil {
 		s.scaleSetStatuses = map[string]scaleSetStatusResponse{}
@@ -91,7 +119,7 @@ func (s *Service) scaleSetStatus(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusConflict, errors.New("scale set is disabled"))
 		return
 	}
-	v, changed := s.setScaleSetStatus(in.PoolID, in.State, in.Detail)
+	v, changed := s.recordListenerReport(in.PoolID, in.State, in.Detail, in.listenerJobs(time.Now().UTC()))
 	if changed {
 		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "scaleset_status", ResourceType: "pool", ResourceID: in.PoolID, Result: in.State, SafeDetail: v.Detail})
 	}

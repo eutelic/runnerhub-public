@@ -178,7 +178,9 @@ type Store interface {
 
 // CommandLeaseFilter tunes command leasing for concurrent agents.
 type CommandLeaseFilter struct {
-	Limit        int
+	Limit int
+	// InspectOnly means no mutation. Wake commands use inspect slots, ahead of
+	// inspects, so that a busy agent still gets them in time.
 	InspectOnly  bool
 	MaxMutations int
 	// ReserveMutationSlot prevents an extra inspect when no mutation is ready.

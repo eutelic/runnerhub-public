@@ -489,6 +489,18 @@ sudo_cmd() {
   echo "sudo requires authentication; provide a sudo password in Add machine" >&2
   exit 44
 }
+# sudo_as USER COMMAND... runs a command as another account. The user option
+# has to come before "--": after it, sudo would take -u as the command.
+sudo_as() {
+  sudo_as_user="$1"; shift
+  if sudo -n true >/dev/null 2>&1; then sudo -n -u "$sudo_as_user" -- "$@"; return; fi
+  if [ -n "$SUDO_PASSWORD" ]; then
+    printf '%s\n' "$SUDO_PASSWORD" | sudo -S -p '' -u "$sudo_as_user" -- "$@"
+    return
+  fi
+  echo "sudo requires authentication; provide a sudo password in Add machine" >&2
+  exit 44
+}
 docker_cmd() {
   if docker info >/dev/null 2>&1; then docker "$@"; return; fi
   if command -v sudo >/dev/null 2>&1 && sudo_try docker info >/dev/null 2>&1; then sudo_cmd docker "$@"; return; fi

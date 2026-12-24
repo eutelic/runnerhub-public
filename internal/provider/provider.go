@@ -17,9 +17,12 @@ type Capabilities struct {
 }
 
 type WorkerSpec struct {
-	TrustClass         core.TrustClass    `json:"trustClass,omitempty"`
-	PIDsLimit          int                `json:"pidsLimit,omitempty"`
+	TrustClass core.TrustClass `json:"trustClass,omitempty"`
+	PIDsLimit  int             `json:"pidsLimit,omitempty"`
+	// EgressPolicy is empty for the open default. A provider that cannot
+	// enforce a non-empty policy must refuse the worker; RequireTrusted does.
 	EgressPolicy       string             `json:"egressPolicy,omitempty"`
+	EgressAllow        []string           `json:"egressAllow,omitempty"`
 	WorkerID           string             `json:"workerId"`
 	PoolID             string             `json:"poolId"`
 	RunnerName         string             `json:"runnerName"`
@@ -48,6 +51,9 @@ func NewWorkerSpec(pool core.RunnerPool, w core.Worker, jit string) WorkerSpec {
 		s.Image = pool.Image
 		s.AggregateResources = w.AggregateResources
 		s.Metadata = map[string]string{"repository": w.Repository, "workflow": w.WorkflowRef}
+		if pool.RestrictsEgress() {
+			s.EgressPolicy, s.EgressAllow = pool.EgressPolicy, pool.EgressAllow
+		}
 	} else {
 		s.PIDsLimit = core.UntrustedPIDsLimit
 		s.EgressPolicy = pool.EgressPolicy
@@ -58,7 +64,7 @@ func NewWorkerSpec(pool core.RunnerPool, w core.Worker, jit string) WorkerSpec {
 // RequireTrusted rejects future or malformed profiles on today's providers,
 // including a redelivered command with a missing class but reserved fields.
 func (s WorkerSpec) RequireTrusted() error {
-	if (s.TrustClass != "" && s.TrustClass != core.TrustTrusted) || s.PIDsLimit != 0 || s.EgressPolicy != "" {
+	if (s.TrustClass != "" && s.TrustClass != core.TrustTrusted) || s.PIDsLimit != 0 || s.EgressPolicy != "" || len(s.EgressAllow) > 0 {
 		return core.ErrUntrustedIsolation
 	}
 	for _, label := range s.Labels {

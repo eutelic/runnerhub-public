@@ -91,6 +91,8 @@ type onboardingHostCapabilityCheck struct {
 	EffectiveRequest  core.Resources `json:"effectiveRequest,omitempty"`
 	AvailableCapacity core.Resources `json:"availableCapacity,omitempty"`
 	AggregateDinD     bool           `json:"aggregateDind,omitempty"`
+
+	Unavailable *core.HostUnavailability `json:"unavailable,omitempty"`
 }
 
 type onboardingProfilePreview struct {
@@ -798,6 +800,9 @@ func buildPoolRoute(pool core.RunnerPool, hosts []core.Host, workers []core.Work
 	case eligible == 0:
 		route.Status = "blocked"
 		route.Detail = "No online host currently matches this pool's capabilities and resource reservation."
+		if countEligibleHosts(core.IgnoreAvailability(hosts), workers, pool) > 0 {
+			route.Detail = "Matching hosts are outside their availability schedules or in maintenance windows."
+		}
 	case ev.ListenerState != "ready":
 		route.Status = "pending"
 		route.Detail = "Listener state is " + ev.ListenerState + "; wait for readiness before dispatching workflows."
@@ -853,12 +858,15 @@ func countEligibleHosts(hosts []core.Host, workers []core.Worker, pool core.Runn
 }
 
 func evaluateOnboardingHosts(hosts []core.Host, workers []core.Worker, pool core.RunnerPool, reqOS, reqArch string) ([]onboardingHostCapabilityCheck, int) {
+	unavailable := make(map[string]*core.HostUnavailability)
 	activeHosts := make([]core.Host, 0, len(hosts))
 	for _, h := range hosts {
 		if h.State != core.HostArchived {
 			activeHosts = append(activeHosts, h)
+			unavailable[h.ID] = h.Unavailable
 		}
 	}
+	activeHosts = core.IgnoreAvailability(activeHosts)
 	decisions := scheduler.EvaluateHosts(activeHosts, workers, pool)
 	accounting := scheduler.SummarizeHosts(activeHosts, workers)
 	checks := make([]onboardingHostCapabilityCheck, 0, len(decisions))
@@ -881,6 +889,7 @@ func evaluateOnboardingHosts(hosts []core.Host, workers []core.Worker, pool core
 			Architecture:      h.Architecture,
 			State:             h.State,
 			Eligible:          ok,
+			Unavailable:       unavailable[h.ID],
 			Mismatches:        mismatches,
 			Reason:            reason,
 			EffectiveRequest:  scheduler.EffectivePoolResources(h, pool),

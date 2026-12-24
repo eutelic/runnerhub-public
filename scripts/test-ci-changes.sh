@@ -55,6 +55,8 @@ run_case docs_only "mkdir -p docs; printf 'notes\n' > docs/README.md" \
   core=false minimum=false root_permission=false core_race=false scaleset=false agent=false docker_stack=false
 run_case readme_plus_ui "printf 'notes\n' >> README.md; printf 'x\n' > web/app.js" \
   core=true minimum=false root_permission=false core_race=false scaleset=false agent=false docker_stack=false
+run_case monitoring_assets "mkdir -p deploy/grafana deploy/prometheus; printf 'x\n' > deploy/grafana/runnerhub.json; printf 'x\n' > deploy/prometheus/alerts.yaml" \
+  core=true minimum=false root_permission=false core_race=false scaleset=false agent=false docker_stack=false
 run_case unknown_unsafe "mkdir -p random; printf 'x\n' > random/new-file.txt" \
   core=true minimum=true root_permission=true core_race=true scaleset=true agent=true docker_stack=true
 

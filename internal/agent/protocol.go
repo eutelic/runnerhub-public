@@ -21,6 +21,10 @@ type EnrollResponse struct {
 
 const ResourceAuditHeader = "X-RunnerHub-Host-Resource-Audit"
 
+// RegistryMirrorAuditHeader is set on heartbeat responses by controllers that
+// accept HostResourceAudit.RegistryMirror. Older controllers reject unknown fields.
+const RegistryMirrorAuditHeader = "X-RunnerHub-Registry-Mirror-Audit"
+
 // MachineFingerprintHeader is set on heartbeat responses by controllers that
 // accept Heartbeat.MachineFingerprints. Older controllers reject unknown
 // fields, so agents send fingerprints only after seeing it.
@@ -34,6 +38,21 @@ const CommandConcurrencyHeader = "X-RunnerHub-Command-Concurrency"
 // HostCPUHeader is set on heartbeat responses by controllers that accept
 // Heartbeat.HostCPUBusyPercent. Older controllers reject unknown fields.
 const HostCPUHeader = "X-RunnerHub-Host-CPU"
+
+// EgressCheckHeader is set on heartbeat responses while a pool that this host
+// could serve needs internet-only egress. The agent then verifies in the
+// background that it can enforce it and reports the result in its capabilities.
+const EgressCheckHeader = "X-RunnerHub-Egress-Check"
+
+// JobDiagnosticsHeader is set on heartbeat responses by controllers that accept
+// CommandResult.JobDiagnostics. Older controllers reject unknown fields.
+const JobDiagnosticsHeader = "X-RunnerHub-Job-Diagnostics"
+
+// UsesMutationSlot reports whether a command waits for other mutations and they
+// for it. Inspects and wake packets touch no worker, so they run alongside.
+func (t CommandType) UsesMutationSlot() bool {
+	return t != CommandInspect && t != CommandWakeHost
+}
 
 type Heartbeat struct {
 	HostID        string                          `json:"hostId"`
@@ -61,7 +80,12 @@ const (
 	CommandUpdateAgent     CommandType = "update-agent"
 	CommandHostPortProbe   CommandType = "host-port-probe"
 	CommandHostDiagnostics CommandType = "host-diagnostics"
+	CommandWakeHost        CommandType = "wake-host"
 )
+
+// UnsupportedCommandError is what an agent answers to a command type it does
+// not know. Released agents send this text, so it must not change.
+const UnsupportedCommandError = "unsupported command type"
 
 // AgentUpdateSpec is never an arbitrary Docker execution request. It is
 // generated only from a durable operation targeting the current host ID.
@@ -93,6 +117,12 @@ type HostDiagnosticsSpec struct {
 	HostID string `json:"hostId"`
 }
 
+// WakeHostSpec asks for one Wake-on-LAN packet. The agent decides where it
+// goes: the control plane cannot choose an address, port or payload.
+type WakeHostSpec struct {
+	MAC string `json:"mac"`
+}
+
 type HostNetworkProbeResult struct {
 	Target         string `json:"target"`
 	Status         string `json:"status"`
@@ -117,6 +147,7 @@ type Command struct {
 	AgentUpdate     *AgentUpdateSpec       `json:"agentUpdate,omitempty"`
 	HostPortProbe   *HostPortProbeSpec     `json:"hostPortProbe,omitempty"`
 	HostDiagnostics *HostDiagnosticsSpec   `json:"hostDiagnostics,omitempty"`
+	WakeHost        *WakeHostSpec          `json:"wakeHost,omitempty"`
 	CreatedAt       time.Time              `json:"createdAt"`
 }
 type CommandLeaseRenewal struct {
@@ -137,7 +168,10 @@ type CommandResult struct {
 	SafeError                   string                 `json:"safeError,omitempty"`
 	HostPortProbe               *HostPortProbeResult   `json:"hostPortProbe,omitempty"`
 	HostDiagnostics             *HostDiagnosticsResult `json:"hostDiagnostics,omitempty"`
-	At                          time.Time              `json:"at"`
+	// JobDiagnostics accompanies an inspect or delete result when the host opted
+	// in and the worker failed after it was given a job.
+	JobDiagnostics *core.JobDiagnostics `json:"jobDiagnostics,omitempty"`
+	At             time.Time            `json:"at"`
 }
 type HostView struct {
 	Host         core.Host             `json:"host"`

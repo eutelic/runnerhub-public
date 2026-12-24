@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"log"
 	"time"
 
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS provider_delete_summary(
 );
 CREATE INDEX IF NOT EXISTS idx_agent_commands_acked_at ON agent_commands(acked_at) WHERE acked_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_workers_host_non_deleted ON workers(json_extract(data,'$.hostId')) WHERE COALESCE(json_extract(data,'$.state'),'') != 'deleted' AND json_extract(data,'$.hostId') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_workers_job_diagnostics ON workers(json_extract(data,'$.jobDiagnostics.capturedAt'),id) WHERE json_extract(data,'$.jobDiagnostics.capturedAt') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_provider_delete_results_observed_at ON provider_delete_results(observed_at);
 `)
 	return err
@@ -68,6 +70,17 @@ const deleteClaimPrunable = `NOT EXISTS (
 // provider_delete_result rows into provider_delete_summary via SQL aggregates.
 func (s *SQLite) PruneRetention(ctx context.Context, now time.Time, opts RetentionOptions) (RetentionPruneResult, error) {
 	opts = opts.withDefaults()
+	// Neither sweep may keep the other from running.
+	cleared, diagnosticsErr := s.pruneJobDiagnostics(ctx, now, opts)
+	if diagnosticsErr != nil {
+		diagnosticsErr = fmt.Errorf("prune job diagnostics: %w", diagnosticsErr)
+	}
+	out, err := s.pruneAuditRetention(ctx, now, opts)
+	out.JobDiagnosticsCleared = cleared
+	return out, errors.Join(diagnosticsErr, err)
+}
+
+func (s *SQLite) pruneAuditRetention(ctx context.Context, now time.Time, opts RetentionOptions) (RetentionPruneResult, error) {
 	var out RetentionPruneResult
 
 	if opts.AuditRetention > 0 {
@@ -126,6 +139,44 @@ SELECT rid FROM (
 	}
 
 	return out, nil
+}
+
+// pruneJobDiagnostics clears captures past the age or row limit. It leaves
+// updated_at alone so that history order and date filters do not change.
+func (s *SQLite) pruneJobDiagnostics(ctx context.Context, now time.Time, opts RetentionOptions) (int64, error) {
+	const captured = `json_extract(data,'$.jobDiagnostics.capturedAt')`
+	var cleared int64
+	clearAll := func(query string, args ...any) error {
+		workers, err := s.queryWorkers(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		for _, before := range workers {
+			after := before
+			after.JobDiagnostics = nil
+			// A worker that changed meanwhile is picked up by the next sweep.
+			saved, err := s.UpdateWorkerIfUnchanged(ctx, before, after)
+			if err != nil {
+				return err
+			}
+			if saved {
+				cleared++
+			}
+		}
+		return nil
+	}
+	if opts.JobDiagnosticsRetention > 0 {
+		cutoff := now.Add(-opts.JobDiagnosticsRetention).UTC().Format(time.RFC3339)
+		if err := clearAll(`SELECT data FROM workers WHERE `+captured+` IS NOT NULL AND `+captured+` < ? ORDER BY `+captured+`,id LIMIT ?`, cutoff, opts.BatchSize); err != nil {
+			return cleared, err
+		}
+	}
+	if opts.JobDiagnosticsMaxRows > 0 {
+		if err := clearAll(`SELECT data FROM workers WHERE `+captured+` IS NOT NULL ORDER BY `+captured+` DESC,id DESC LIMIT ? OFFSET ?`, opts.BatchSize, opts.JobDiagnosticsMaxRows); err != nil {
+			return cleared, err
+		}
+	}
+	return cleared, nil
 }
 
 func (s *SQLite) pruneAuditCap(ctx context.Context, maxRows, batchSize int) (int64, error) {

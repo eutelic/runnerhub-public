@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,10 +34,12 @@ var detachedContainerIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var dockerBytePattern = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?i?b)$`)
 var workerStateNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 
-var diagnosticSecretPatterns = []struct {
+type secretPattern struct {
 	re   *regexp.Regexp
 	repl string
-}{
+}
+
+var diagnosticSecretPatterns = []secretPattern{
 	{regexp.MustCompile(`(?i)(authorization\s*:\s*(?:bearer|token|basic)\s+)\S+`), "$1[REDACTED]"},
 	{regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+`), "$1[REDACTED]"},
 	{regexp.MustCompile(`(?i)(github_pat_|gh[pousr]_)[A-Za-z0-9_]{12,}`), "$1[REDACTED]"},
@@ -75,6 +78,10 @@ type Config struct {
 	// cgroup hierarchy into per-worker budget containers
 	// (RUNNERHUB_DOCKER_BUDGET_CONTAINER). Off keeps legacy x2 accounting.
 	BudgetContainers bool
+	// EgressDNS lists the IPv4 resolvers of internet-only workers, which cannot
+	// reach a resolver on the LAN (RUNNERHUB_EGRESS_DNS).
+	EgressDNS      []string
+	RegistryMirror RegistryMirrorConfig
 }
 
 type Provider struct {
@@ -82,7 +89,12 @@ type Provider struct {
 	run           CommandRunner
 	allowed       map[string]struct{}
 	aggregate     *aggregateState
+	egress        *egressState
 	resourceAudit *resourceAuditCache
+	mirror        registryMirrorState
+	// Overridden by tests of the job diagnostics path.
+	stream       streamFunc
+	redactJobLog func(raw string, known []string) (string, bool, error)
 }
 
 func New(cfg Config) (*Provider, error) {
@@ -125,11 +137,19 @@ func newWithRunner(cfg Config, r CommandRunner) (*Provider, error) {
 			return nil, fmt.Errorf("Docker-in-Docker image must be digest-pinned when privileged workers are enabled: %w", err)
 		}
 	}
+	dns, err := parseEgressDNS(cfg.EgressDNS)
+	if err != nil {
+		return nil, err
+	}
+	cfg.EgressDNS = dns
+	if err := cfg.RegistryMirror.normalize(cfg.AllowPrivilegedWorkers); err != nil {
+		return nil, err
+	}
 	a := map[string]struct{}{}
 	for _, i := range cfg.AllowedImages {
 		a[i] = struct{}{}
 	}
-	return &Provider{cfg: cfg, run: r, allowed: a, aggregate: newAggregateState()}, nil
+	return &Provider{cfg: cfg, run: r, allowed: a, aggregate: newAggregateState(), egress: newEgressState(cfg.StateDir), stream: streamCommand, redactJobLog: redactJobLog}, nil
 }
 
 func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, error) {
@@ -137,6 +157,7 @@ func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, err
 		return provider.Capabilities{}, err
 	}
 	p.retryDinDStartupCleanup(ctx)
+	p.maintainRegistryMirror(ctx)
 	isolationModes := []core.IsolationMode{core.IsolationContainerTrusted}
 	features := map[string]bool{
 		"ephemeral":        true,
@@ -170,6 +191,18 @@ func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, err
 		} else if reason != "" {
 			labels["docker.aggregate-fallback-reason"] = reason
 		}
+		if p.cfg.RegistryMirror.Enabled {
+			labels["docker.registry-mirror"], _ = p.registryMirrorStatus()
+		}
+	}
+	egress := p.egressCapability()
+	if egress.supported {
+		features[egressFeature] = true
+	} else {
+		labels[core.EgressUnavailableReasonTag] = egress.reason
+	}
+	if egress.isolation != "" {
+		labels[core.EgressIsolationTag] = egress.isolation
 	}
 	return provider.Capabilities{
 		Provider:       "docker",
@@ -184,7 +217,7 @@ func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, err
 }
 
 func (p *Provider) Validate(_ context.Context, s provider.WorkerSpec) error {
-	if err := s.RequireTrusted(); err != nil {
+	if err := requireSupported(s); err != nil {
 		return err
 	}
 	if strings.TrimSpace(s.WorkerID) == "" || strings.TrimSpace(s.PoolID) == "" || strings.TrimSpace(s.RunnerName) == "" || s.JITConfig == "" {
@@ -273,7 +306,7 @@ func (p *Provider) workerStateDir(stateWorker string) string {
 }
 
 func (p *Provider) Create(ctx context.Context, s provider.WorkerSpec) (provider.WorkerHandle, error) {
-	if err := s.RequireTrusted(); err != nil {
+	if err := requireSupported(s); err != nil {
 		return provider.WorkerHandle{}, err
 	}
 	return p.create(ctx, s)
@@ -362,6 +395,7 @@ func (p *Provider) createWorker(ctx context.Context, s provider.WorkerSpec, secr
 		return "", err
 	}
 
+	defer p.egress.endStart(s.WorkerID)
 	if s.Isolation == core.IsolationContainerTrusted {
 		return p.createTrustedWorker(ctx, s, secretDir, jitPath)
 	}
@@ -406,7 +440,14 @@ func (e *trustedWorkerStartError) Unwrap() error { return e.cause }
 
 func (p *Provider) createTrustedWorker(ctx context.Context, s provider.WorkerSpec, secretDir, jitPath string) (string, error) {
 	name := workerContainerName(s.WorkerID)
-	args := p.runnerArgs(s, name, jitPath)
+	network, err := p.prepareEgress(ctx, s, secretDir)
+	if err != nil {
+		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), dindCleanupTimeout)
+		defer cancel()
+		p.discardWorkerState(rollback, secretDir)
+		return workerCleanupPrefix + s.WorkerID, err
+	}
+	args := append(p.runnerArgs(s, name, jitPath), network...)
 	size := s.Resources.DiskBytes
 	if size <= 0 {
 		size = p.cfg.DefaultWorkdirBytes
@@ -416,7 +457,10 @@ func (p *Provider) createTrustedWorker(ctx context.Context, s provider.WorkerSpe
 		s.Image,
 		"/bin/bash", "-lc", `exec /home/runner/run.sh --jitconfig "$(cat /run/runnerhub/jitconfig)"`,
 	)
-	out, err := p.run.Run(ctx, p.cfg.DockerBinary, args...)
+	var out string
+	if err = p.egress.startAllowed(s.WorkerID); err == nil {
+		out, err = p.run.Run(ctx, p.cfg.DockerBinary, args...)
+	}
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), dindCleanupTimeout)
 	defer cancel()
 	id := detachedContainerIDFromOutput(out)
@@ -433,13 +477,16 @@ func (p *Provider) createTrustedWorker(ctx context.Context, s provider.WorkerSpe
 			err = os.WriteFile(filepath.Join(secretDir, "provider-id"), []byte(id), 0o600)
 		}
 		if err == nil {
+			err = p.egress.startAllowed(s.WorkerID)
+		}
+		if err == nil {
 			return id, nil
 		}
 		err = errors.Join(err, p.removeWorkerContainer(rollback, id))
 	}
 	// A cancelled Docker client can exit before the daemon publishes the container.
 	// Preserve a retry target even when inspection found nothing.
-	_ = os.RemoveAll(secretDir)
+	p.discardWorkerState(rollback, secretDir)
 	return workerCleanupPrefix + s.WorkerID, &trustedWorkerStartError{name: name, cause: err, jitConfig: s.JITConfig}
 }
 
@@ -481,11 +528,14 @@ func (p *Provider) createDinDWorker(ctx context.Context, s provider.WorkerSpec, 
 		return "", err
 	}
 
-	if err := startup.publish(); err != nil {
+	network, err := p.prepareDinDStart(ctx, startup, s, secretDir)
+	if err != nil {
 		return "", err
 	}
 	name := workerContainerName(s.WorkerID)
-	runnerArgs := p.runnerArgs(s, name, jitPath)
+	mirror := p.registryMirrorForWorker(ctx, s, secretDir)
+	runnerArgs := append(p.runnerArgs(s, name, jitPath), mirror.runner...)
+	runnerArgs = append(runnerArgs, network...)
 	runnerBootstrap := `set -eu
 while [ ! -f /run/runnerhub-docker/ready ]; do sleep 0.1; done
 attempts="${RUNNER_WAIT_FOR_DOCKER_IN_SECONDS:-120}"
@@ -548,13 +598,16 @@ exit 1`
 	if s.Resources.MemoryBytes > 0 {
 		dindArgs = append(dindArgs, "--memory", strconv.FormatInt(s.Resources.MemoryBytes, 10))
 	}
+	dindArgs = append(dindArgs, mirror.sidecar...)
 	dindArgs = append(dindArgs,
 		p.cfg.DinDImage,
 		"dockerd",
 		"--host=unix://"+dindSocketPath,
 		"--group="+runnerDockerGroup,
-		"--registry-mirror=https://mirror.gcr.io",
 	)
+	dindArgs = append(dindArgs, p.dindDNSArgs(s)...)
+	dindArgs = append(dindArgs, mirror.daemon...)
+	dindArgs = append(dindArgs, "--registry-mirror=https://mirror.gcr.io")
 	dindID, err := p.startDinDContainer(ctx, startup, dindName, "dind", runnerID, dindArgs)
 	if err != nil {
 		return "", fmt.Errorf("start Docker-in-Docker sidecar: %w", err)
@@ -567,7 +620,7 @@ exit 1`
 		}
 	}
 
-	return runnerID, nil
+	return runnerID, p.egress.startAllowed(s.WorkerID)
 }
 
 func (p *Provider) prepareDinDPaths(ctx context.Context, image, jitPath, workDir, runDir, externalsDir string) (string, error) {
@@ -709,6 +762,9 @@ func (p *Provider) Inspect(ctx context.Context, h provider.WorkerHandle) (provid
 		return provider.WorkerState{}, err
 	}
 	_, stateWorker := p.workerIdentityForHandle(ctx, h.ProviderID)
+	if p.egressLost(stateWorker) {
+		return provider.WorkerState{State: core.WorkerFailed, SafeDetail: "network isolation lost: the internet-only firewall rules could not be restored, so the worker was stopped"}, nil
+	}
 	var agg aggregateInspection
 	if stateWorker != "" && p.workerCgroupParent(stateWorker) != "" {
 		if agg = p.inspectAggregate(ctx, h.ProviderID, stateWorker, state.Running); agg.failed != nil {
@@ -858,6 +914,13 @@ func (p *Provider) collectDiagnostics(ctx context.Context, id string) string {
 	return sanitizeDiagnostics(out)
 }
 
+func redactSecrets(s string, patterns []secretPattern) string {
+	for _, pattern := range patterns {
+		s = pattern.re.ReplaceAllString(s, pattern.repl)
+	}
+	return s
+}
+
 func sanitizeDiagnostics(s string) string {
 	s = strings.ReplaceAll(s, "\x00", "")
 	lines := strings.Split(s, "\n")
@@ -872,11 +935,7 @@ func sanitizeDiagnostics(s string) string {
 		}
 		safeLines = append(safeLines, line)
 	}
-	s = strings.Join(safeLines, "\n")
-	for _, pattern := range diagnosticSecretPatterns {
-		s = pattern.re.ReplaceAllString(s, pattern.repl)
-	}
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(redactSecrets(strings.Join(safeLines, "\n"), diagnosticSecretPatterns))
 	if len(s) > maxDiagnosticsBytes {
 		s = "[truncated]\n" + s[len(s)-maxDiagnosticsBytes:]
 	}
@@ -1006,6 +1065,9 @@ func (p *Provider) Delete(ctx context.Context, h provider.WorkerHandle) error {
 			// Keep local state so the retried delete can find the group.
 			return err
 		}
+		if err := p.releaseEgress(ctx, p.workerStateDir(stateWorker)); err != nil {
+			return err
+		}
 		_ = os.RemoveAll(p.workerStateDir(stateWorker))
 	}
 	return nil
@@ -1030,7 +1092,20 @@ func (p *Provider) deleteIncompleteWorker(ctx context.Context, workerID string) 
 	if err := p.cleanupWorkerAggregate(ctx, workerID, stateWorker, false, true); err != nil {
 		return err
 	}
+	if err := p.releaseEgress(ctx, p.workerStateDir(stateWorker)); err != nil {
+		return err
+	}
 	return os.RemoveAll(p.workerStateDir(stateWorker))
+}
+
+// discardWorkerState drops the state of a failed create, unless its network
+// still has to be removed: then Delete needs the record.
+func (p *Provider) discardWorkerState(ctx context.Context, secretDir string) {
+	if err := p.releaseEgress(ctx, secretDir); err != nil {
+		log.Printf("docker: internet-only egress cleanup pending: %s", sanitizeDiagnostics(err.Error()))
+		return
+	}
+	_ = os.RemoveAll(secretDir)
 }
 
 func (p *Provider) findOwnedWorkerContainer(ctx context.Context, name, workerID, role string) (string, error) {

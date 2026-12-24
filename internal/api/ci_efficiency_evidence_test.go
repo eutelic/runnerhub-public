@@ -280,3 +280,8 @@ func TestSupersededSavingsRejectsConflictingRunIdentity(t *testing.T) {
 		}
 	}
 }
+
+func criticalPathSavings(run store.CIWorkflowRun, workers []core.Worker, findings []ciEfficiencyFindingDetail) (*float64, []string) {
+	savings, removal := pathSavings(newCIRunTimings([]store.CIWorkflowRun{run}, workers), ciRunAttempt{run.RunID, run.Attempt}, findings)
+	return savings, removal.emptied
+}

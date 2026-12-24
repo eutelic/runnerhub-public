@@ -80,7 +80,7 @@ else
         migrations/*)
           control=true
           ;;
-        deploy/truenas/*|docs/*|scripts/*|tests/*|README.md|ROADMAP.md|.gitignore)
+        deploy/grafana/*|deploy/prometheus/*|deploy/truenas/*|docs/*|scripts/*|tests/*|README.md|ROADMAP.md|.gitignore)
           # These files are not copied into any published image.
           ;;
         *)

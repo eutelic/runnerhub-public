@@ -27,6 +27,8 @@ Both settings are required. The control plane rejects a DinD pool when privilege
 
 The private DinD daemon is started with Google's documented `mirror.gcr.io` Docker Hub cache as a registry mirror. Cached public Docker Hub pulls avoid Docker Hub pull-rate quota, while uncached images can fall back to Docker Hub.
 
+A host can also run its own cache in front of `mirror.gcr.io`; see [Local registry mirror](#local-registry-mirror).
+
 For every DinD worker, RunnerHub creates:
 
 - the normal ephemeral Actions runner container;
@@ -48,6 +50,38 @@ RUNNERHUB_DIND_IMAGE=docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a
 ```
 
 For reproducible installations, pin this to a tested Docker DinD version/digest rather than relying indefinitely on the moving tag.
+
+### Local registry mirror
+
+Off by default. With it on, the agent runs one pull-through cache of Docker Hub on the host, so DinD workers pull a given image over the internet once instead of once per job.
+
+```dotenv
+RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true          # required: only DinD workers use the mirror
+RUNNERHUB_DOCKER_REGISTRY_MIRROR=true
+RUNNERHUB_DOCKER_REGISTRY_MIRROR_MAX_GIB=20      # default
+# RUNNERHUB_DOCKER_REGISTRY_MIRROR_IMAGE=registry:3.1.5@sha256:...   # optional override, must be digest-pinned
+```
+
+**Who benefits.** Docker Hub images pulled by a DinD worker's private daemon: `services:`, `container:`, Docker actions, `docker pull` and `docker build` base images. Nothing else can use it:
+
+- `container-trusted` workers have no Docker daemon, so they pull no images.
+- Workers with the [`internet-only`](#network-profiles) profile do not use it, because their firewall rules block the mirror's address. They use `mirror.gcr.io`, then Docker Hub.
+- The agent's own pulls go through the host's Docker daemon, whose mirrors are set in the host's `daemon.json`. RunnerHub does not change that file. The default runner image is on `ghcr.io`, which Docker's mirror setting does not cover, and it is pinned by digest, so it is downloaded once per host anyway.
+- Images from `ghcr.io`, `quay.io` and other registries are pulled directly, as before.
+
+These pulls happen while a job runs. Expect shorter jobs, not a shorter queue-to-start time.
+
+**Fallback.** When a worker starts, the agent checks that the mirror is running and healthy. If not, the worker starts exactly as it would with the feature off. A worker that has the mirror tries it first, then `mirror.gcr.io`, then Docker Hub, so losing the mirror mid-job slows pulls but does not fail them. If the mirror container is removed while a worker is running, each request to its old address waits about 3 seconds first; in a test, pulling a small image took about a minute.
+
+**What the agent creates.** A container and a volume, both named `runnerhub-registry-mirror-<id>` and labeled `io.runnerhub.role=registry-mirror`, plus `registry-mirror/` in the agent's state directory. The agent checks them about once a minute, adopts a running mirror after a restart, and starts a stopped one again. If the mirror stays broken, the agent restarts it in place, then also empties its cache, then replaces the container; after that it waits an hour before trying again. It also replaces a container that cannot start or whose configuration is out of date, which keeps the cache unless too little disk is free. It never touches a container or volume with that name that lacks its labels. Setting the variable back to `false` and restarting the agent removes all three.
+
+**Size limit.** Images expire a week after they were cached, even if they are still used. The agent empties the whole cache when it passes the limit, or when less than 10 GiB is free on its disk. After that, or after an agent restart, new workers get the mirror only once 15 GiB is free. With less than 15 GiB free, the agent does not start the mirror; it deletes any old cache and checks again every 10 minutes. If the cache size or free space cannot be measured, new workers start without the mirror. The checks run once a minute while the agent is running, so a burst of pulls can go past them for a moment. The scheduler does not reserve disk for the cache.
+
+**Exposure.** No host port is published. The mirror listens only on Docker's default bridge, where other containers on that bridge can also reach it. It is read-only for them and holds no Docker Hub credentials, so it only ever contains public images; private images skip it and are pulled from Docker Hub with the job's own login. Those containers can also list which images are cached. It runs without privileges or capabilities, with a read-only root filesystem and with CPU, memory and process limits. Connections use TLS, because containers on one bridge can spoof each other's addresses and could otherwise feed images to another job. The certificate authority that workers trust is limited to the mirror's name, and its key is discarded after use. Each worker gets its own copy of that certificate, because a privileged DinD job can write to files mounted into it. If the bridge blocks traffic between containers (`icc=false`), the mirror stays off.
+
+**Status.** The host tag `docker.registry-mirror` is `healthy`, `starting`, `low-disk-space` or `unavailable`; the agent log has the reason. The Docker resource audit reports the same status, the container state, cache size and limit under `registryMirror`, and flags a mirror container or volume that is still there after being turned off.
+
+The trust rules for caches that hold job output are in [Job cache trust model](../JOB_CACHE_TRUST_MODEL.md).
 
 ### Aggregate DinD resource budgets
 
@@ -130,6 +164,74 @@ Budget-container acceptance checklist, per host, before setting `RUNNERHUB_DOCKE
 - [ ] Rollback is tested: unsetting the variable and restarting the agent returns the host to legacy x2 with the host-cgroup reason.
 
 DinD work and daemon storage remain bind-backed and are reserved against host disk capacity; hard aggregate per-worker disk quotas are not part of this CPU/RAM change. This remains a trusted-workload compatibility mode, not an untrusted-code sandbox.
+
+## Network profiles
+
+Each Docker pool has a network profile. An admin sets it as **Network access** on the pool, publisher or runner-profile form in the dashboard, or through the pool API:
+
+| `egressPolicy` | A job can reach |
+| --- | --- |
+| `open` (default) | Everything the Docker host can reach, including the LAN |
+| `internet-only` | Public IPv4 addresses, plus the pool's `egressAllow` list |
+
+```json
+{"egressPolicy": "internet-only", "egressAllow": ["192.168.1.10:5000", "10.0.5.0/24"]}
+```
+
+Send this to `PATCH /api/v1/pools/{id}/resources`. An entry is an IPv4 address or CIDR (`/8` or smaller) with an optional port; a port covers TCP and UDP. A pool can have 32 entries. Host names and IPv6 are not accepted. Leaving `egressPolicy` out of an update keeps the current profile, so set `open` explicitly to lift a restriction.
+
+Only an exact `address:port` entry can open the Docker host itself, including ports published on it. A broader entry such as `192.168.1.0/24`, or an address without a port, does not include the host's own addresses. If the control plane or another service on the host must be reachable, list it as `192.168.1.10:8080`.
+
+A changed profile applies to newly created runners. When it becomes stricter, the listener also replaces the pool's idle runners that have the looser one. It first removes them from GitHub, which refuses if a runner has a job. Busy runners keep their profile until the job ends. This needs a `runnerhub-scaleset` image of the same release as the control plane: an older listener leaves the idle runners in place, and the pool's row in the dashboard keeps showing how many there are.
+
+There is no "no network" profile, because a runner has to reach GitHub to receive its job. [Network access of Docker jobs](../SECURITY.md#network-access-of-docker-jobs) lists what `internet-only` blocks and what it cannot protect against.
+
+### How `internet-only` is enforced
+
+RunnerHub creates a bridge network for each restricted worker. The DinD sidecar and nested containers share the runner's network namespace, so all of their traffic enters the host through that bridge.
+
+The agent then adds one chain per worker to the host's `raw` iptables table, attached to that bridge only. The `raw` table runs before Docker's, Tailscale's and the host's own filter rules, and also sees traffic to the host itself. An `ip6tables` chain drops all IPv6.
+
+To change the host's rules, the agent starts a short-lived helper container with the host's network and the `NET_ADMIN`, `NET_RAW` and `SYS_CHROOT` capabilities, and runs the host's own `iptables` in it. The helper does not use `--privileged`, but it is as trusted as the agent: it runs as root on the host's network, sees the host's file system read-only and can write to `/run`, so it could use the Docker socket. Its image comes from the agent's own configuration and must be pinned by digest. A pool or workflow cannot change it.
+
+Everything RunnerHub adds is recognizable: networks are named `runnerhub-egress-*` and chains `RH-EGRESS-*`. Both are removed with the worker. RunnerHub never changes or removes other rules.
+
+### Host requirements
+
+The host needs `/bin/sh`, `iptables` and `iptables-restore`, plus `ip6tables` and `ip6tables-restore` if it has IPv6. The agent checks this by installing and removing a test rule. If that works, the host reports `feature.egressInternetOnly=true`.
+
+The check runs only on hosts that need it:
+
+- **A restricted pool could use the host:** every ten minutes while the pool is enabled.
+- **An admin saves a restricted runner profile and no host is verified yet:** the save is refused and the hosts that match are checked. Try again after a minute.
+- **Restricted workers exist on the host:** every minute, which also restores their rules after a firewall reload.
+- **Workers were stopped because their rules could not be restored:** every minute until the host can enforce the profile again.
+- **Docker did not answer while creating a worker's network:** every ten minutes for an hour, to remove the network if it still appears.
+- **Rules of a removed worker could not be deleted:** every minute for ten minutes, then every ten minutes. Such rules no longer match any traffic.
+
+It runs in the background and never delays enrollment or heartbeats. The first check can take longer, because it may have to pull the runner image.
+
+If the rules of running workers are missing, the check restores them and the agent log names the workers. If restoring fails three times in a row, the agent stops the restricted workers that are still running on that host. Restricted workers that are just starting are not created. Their running jobs fail with `network isolation lost`. From the first failure until the host can enforce the profile again, the host's row shows `isolation lost` and a critical incident is raised after the usual five minutes, even if the workers have been stopped by then. If every job had already ended, nothing is stopped and the incident ends.
+
+Until a check succeeds, restricted pools are not placed on that host. The host's row in the dashboard and the pool's placement reason show why:
+
+| Reason | Meaning |
+| --- | --- |
+| `not_checked` | No restricted pool needed this host recently, or its first check is still running. |
+| `iptables_not_found_on_host`, `ip6tables_not_found_on_host` | Install the missing tool on the host. |
+| `iptables_raw_table_unavailable`, `ip6tables_raw_table_unavailable` | The kernel has no `raw` table, or access was denied. |
+| `iptables_rules_rejected`, `ip6tables_rules_rejected` | The host's iptables refused the rules. |
+| `no_pinned_helper_image` | Neither the runner image nor the DinD image is pinned by digest. |
+| `firewall_helper_failed` | The helper container did not run. See the agent log. |
+| `docker_address_pools_exhausted` | Docker has no free network for another restricted worker. The host is tried again after five minutes, or as soon as a restricted worker on it is removed. |
+| `worker_records_unreadable` | The agent cannot tell which restricted workers exist, because it can read neither their state directory nor Docker's network list. |
+
+### DNS and other limits
+
+- **DNS:** restricted workers use `1.1.1.1` and `8.8.8.8`, because the host's resolver is usually on the LAN. Set `RUNNERHUB_EGRESS_DNS` on the agent to a comma-separated list of IPv4 addresses to change this. A resolver on a private address also needs an exact exception on each pool, such as `192.168.1.1:53`. A broader one such as `192.168.1.0/24` is not enough, because it leaves out the Docker host, which may be the resolver. Without the exact entry, the pool's runners are not created. The agent refuses to start with a loopback, link-local or multicast resolver.
+- **Search domains:** restricted workers do not get the host's DNS search domains, so use full names.
+- **Timeouts:** blocked connections are dropped, so a job sees a timeout, not a refusal.
+- **Number of workers:** each restricted worker uses one of Docker's address pools. Docker's defaults allow about 30 networks per host, including those of your other containers. Add `default-address-pools` to the Docker daemon configuration for more.
 
 ## Publisher runners
 

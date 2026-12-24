@@ -93,6 +93,14 @@ type ciEfficiencyFindingDetail struct {
 	EstimatedSavings   *ciaudit.ResourceTotals `json:"estimatedSavings,omitempty"`
 	SavingsKind        string                  `json:"savingsKind,omitempty"`
 	SavingsUnavailable string                  `json:"savingsUnavailable,omitempty"`
+	// CriticalPathSavingsSeconds is how much shorter the run attempt's
+	// execution critical path would be without this execution alone, with
+	// queueing excluded. Zero means the execution is not on that path; queue
+	// effects are not measured, so it does not prove the run would finish no
+	// sooner. It is set only on provably avoidable findings; otherwise
+	// CriticalPathUnavailable names why.
+	CriticalPathSavingsSeconds *float64 `json:"criticalPathSavingsSeconds,omitempty"`
+	CriticalPathUnavailable    string   `json:"criticalPathUnavailable,omitempty"`
 }
 
 type ciEfficiencyExecutionPath struct {
@@ -105,6 +113,9 @@ type ciEfficiencyExecutionPath struct {
 	// when no such job exists or the run's timing evidence is incomplete.
 	CriticalPathSavingsSeconds *float64 `json:"criticalPathSavingsSeconds,omitempty"`
 	AvoidableJobIDs            []string `json:"avoidableJobIds,omitempty"`
+	// PartlyAvoidableJobIDs are matrix jobs with some avoidable legs, which
+	// can account for part or all of the saving.
+	PartlyAvoidableJobIDs []string `json:"partlyAvoidableJobIds,omitempty"`
 }
 
 type ciEfficiencyExecutionPaths struct {
@@ -127,6 +138,9 @@ type ciEfficiencyResponse struct {
 	Analyzer        ciEfficiencyAnalyzerStatus  `json:"analyzer"`
 	ExecutionPaths  *ciEfficiencyExecutionPaths `json:"executionPaths,omitempty"`
 	Findings        []ciEfficiencyFindingDetail `json:"findings,omitempty"`
+	// CriticalPath is the wall-clock counterpart of Waste.ProvablyAvoidable,
+	// present only when workflow metadata is persisted.
+	CriticalPath *ciEfficiencyCriticalPath `json:"criticalPath,omitempty"`
 	// Workflows and Advisories are present only when workflow metadata is
 	// persisted; nil means static workflow analysis is unavailable.
 	Workflows  *ciEfficiencyWorkflowCoverage `json:"workflows,omitempty"`
@@ -233,7 +247,10 @@ func attachWorkflowEvidence(response *ciEfficiencyResponse, runs, coverageRuns [
 			repoWorkers = append(repoWorkers, worker)
 		}
 	}
-	response.ExecutionPaths = summarizeExecutionPaths(response.Repository, runs, repoWorkers, response.Findings)
+	// Findings can belong to older runs that were re-run inside the window.
+	timings := newCIRunTimings(coverageRuns, repoWorkers)
+	response.ExecutionPaths = summarizeExecutionPaths(response.Repository, runs, timings, response.Findings)
+	response.CriticalPath = attributeCriticalPath(timings, response.Findings)
 	response.Coverage.Optimizer = summarizeOptimizerCoverage(coverageRuns, repoWorkers, response.WindowStart, response.WindowEnd)
 	coverage, latest := summarizeWorkflowCoverage(response.Repository, runs)
 	response.Workflows = coverage
@@ -249,7 +266,7 @@ func attachWorkflowEvidence(response *ciEfficiencyResponse, runs, coverageRuns [
 
 // CIMetadataStore returns runs oldest first. Report the denominator for the
 // entire window while bounding the number of individual paths in the response.
-func summarizeExecutionPaths(repository string, runs []store.CIWorkflowRun, workers []core.Worker, findings []ciEfficiencyFindingDetail) *ciEfficiencyExecutionPaths {
+func summarizeExecutionPaths(repository string, runs []store.CIWorkflowRun, timings *ciRunTimings, findings []ciEfficiencyFindingDetail) *ciEfficiencyExecutionPaths {
 	result := &ciEfficiencyExecutionPaths{ObservedAttempts: len(runs)}
 	for i := len(runs) - 1; i >= 0; i-- {
 		run := runs[i]
@@ -258,10 +275,11 @@ func summarizeExecutionPaths(repository string, runs []store.CIWorkflowRun, work
 		}
 		result.MeasuredAttempts++
 		if len(result.Recent) < 5 {
-			savings, avoidable := criticalPathSavings(run, workers, findings)
+			savings, removal := pathSavings(timings, ciRunAttempt{run.RunID, run.Attempt}, findings)
 			result.Recent = append(result.Recent, ciEfficiencyExecutionPath{
 				RunID: run.RunID, Attempt: run.Attempt, EvidenceURL: githubRunURL(repository, run.RunID, run.Attempt),
-				CIExecutionPath: *run.ExecutionPath, CriticalPathSavingsSeconds: savings, AvoidableJobIDs: avoidable,
+				CIExecutionPath: *run.ExecutionPath, CriticalPathSavingsSeconds: savings,
+				AvoidableJobIDs: removal.emptied, PartlyAvoidableJobIDs: removal.partial,
 			})
 		}
 	}

@@ -58,7 +58,7 @@ func (s *SQLite) ReleaseLostHostWorker(_ context.Context, r LostWorkerRelease) (
 	s.workers[r.Before.ID] = plan.Worker
 	s.hosts[host.ID] = host
 	plan.Saved = true
-	if !r.QuarantineOnly && r.Before.HostLostAt.IsZero() {
+	if !r.QuarantineOnly && !r.Unassigned && r.Before.HostLostAt.IsZero() {
 		plan.CommandsExpired = s.expireHostCommands(host.ID, r.Before.ID, r.Now)
 	}
 	return plan, nil
@@ -125,6 +125,13 @@ func (s *SQLite) archiveHost(_ context.Context, id, targetID string, now time.Ti
 		if cmd.HostID == id && cmd.AckedAt.IsZero() {
 			return core.Host{}, report, fmt.Errorf("%w: unacknowledged agent commands remain", ErrHostNotArchivable)
 		}
+	}
+	if a := host.WakeAttempt; a != nil {
+		if cmd, ok := s.commands[a.CommandID]; ok && cmd.AckedAt.IsZero() {
+			cmd.AckedAt, cmd.LeaseUntil = now.UTC(), time.Time{}
+			s.commands[a.CommandID] = cmd
+		}
+		host.WakeAttempt = nil
 	}
 	host.State = core.HostArchived
 	host.ArchivedAt = now.UTC()

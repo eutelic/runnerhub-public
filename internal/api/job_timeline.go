@@ -16,7 +16,8 @@ import (
 // row, retained agent commands and worker audit events). It copies no
 // timestamps, so it survives a control-plane restart and stays consistent with
 // the worker ledger. Raw audit details and command payloads are never exposed:
-// every event summary is composed server-side from allowlisted values.
+// every event summary is composed server-side from allowlisted values. The one
+// exception is opt-in job diagnostics, which only operators receive.
 
 const (
 	stageRecorded    = "recorded"
@@ -76,6 +77,8 @@ type jobTimeline struct {
 	Stages               []jobTimelineStage `json:"stages"`
 	Events               []jobTimelineEvent `json:"events"`
 	EventsTruncated      bool               `json:"eventsTruncated"`
+	// JobDiagnostics is present only for operators and administrators.
+	JobDiagnostics *core.JobDiagnostics `json:"jobDiagnostics,omitempty"`
 }
 
 type jobTimelineResponse struct {
@@ -393,6 +396,8 @@ func classifyTimelineEvent(e core.AuditEvent, hostID string) (string, string, bo
 		return "control-error", "The control plane recorded an error while handling this worker.", true
 	case "worker_deleted":
 		return "cleanup", "The worker record was marked deleted.", true
+	case "unassigned_worker_released":
+		return "host-lost", "The host stayed offline before the runner took a job. GitHub confirmed that the runner's registration is gone, so its job can start on another host.", true
 	case "worker_host_lost":
 		return "host-lost", "The host stayed unreachable past the lost-host threshold; the worker reservation was released without verified physical cleanup.", true
 	}
@@ -522,7 +527,10 @@ func (s *Service) workerJobTimeline(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusInternalServerError, errors.New("cannot read worker timeline records"))
 		return
 	}
-	writeJSON(w, http.StatusOK, buildJobTimeline(wk, records))
+	timeline := buildJobTimeline(wk, records)
+	timeline.JobDiagnostics = visibleJobDiagnostics(r.Context(), wk)
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, timeline)
 }
 
 var githubJobIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -552,7 +560,9 @@ func (s *Service) githubJobTimeline(w http.ResponseWriter, r *http.Request) {
 			problem(w, http.StatusInternalServerError, errors.New("cannot read worker timeline records"))
 			return
 		}
-		out.Attempts = append(out.Attempts, buildJobTimeline(wk, records))
+		attempt := buildJobTimeline(wk, records)
+		attempt.JobDiagnostics = visibleJobDiagnostics(r.Context(), wk)
+		out.Attempts = append(out.Attempts, attempt)
 	}
 	if unmatchedReader, ok := s.Store.(store.UnmatchedScaleEventReader); ok {
 		attemptIDs := make([]string, 0, len(out.Attempts))
@@ -570,5 +580,6 @@ func (s *Service) githubJobTimeline(w http.ResponseWriter, r *http.Request) {
 		out.Note = "No RunnerHub worker is recorded for this job. It may still be queued in GitHub, " +
 			"may target labels no RunnerHub pool serves, or ran before job correlation was recorded."
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
 }

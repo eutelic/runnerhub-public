@@ -28,20 +28,31 @@ def api(path, payload=None):
     return data
 
 
-def preflight(repo):
+def read(path):
+    """GET that survives a short GitHub or network error. Never use it to change anything."""
+    for delay in (5, 10, 20):
+        try:
+            return api(path)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            print(f"GitHub did not answer. Trying again in {delay} seconds.", flush=True)
+            time.sleep(delay)
+    return api(path)
+
+
+def preflight(repo, path=WORKFLOW, template=TEMPLATE):
     metadata = api(repo)
     if not metadata["private"] or metadata["archived"]:
         raise ValueError("Use a private, unarchived tester repository.")
     if metadata["full_name"].lower() != repo.removeprefix("repos/").lower():
         raise ValueError("Repository moved. Specify its current owner and name.")
     branch = metadata["default_branch"]
-    remote = api(f"{repo}/contents/{WORKFLOW}")
-    if base64.b64decode(remote["content"]) != TEMPLATE.read_bytes():
-        raise ValueError(f"Expected an unchanged copy of {WORKFLOW} on {branch}.")
-    workflow = api(f"{repo}/actions/workflows/runnerhub-smoke.yml")
-    if workflow["state"] != "active" or workflow["path"] != WORKFLOW:
-        raise ValueError(f"Enable {WORKFLOW} on {branch} first.")
-    print(f"{metadata['full_name']} @ {branch} • smoke workflow active • runs-on: runnerhub")
+    remote = api(f"{repo}/contents/{path}")
+    if base64.b64decode(remote["content"]) != template.read_bytes():
+        raise ValueError(f"Expected an unchanged copy of {path} on {branch}.")
+    workflow = api(f"{repo}/actions/workflows/{Path(path).name}")
+    if workflow["state"] != "active" or workflow["path"] != path:
+        raise ValueError(f"Enable {path} on {branch} first.")
+    print(f"{metadata['full_name']} @ {branch} • {Path(path).stem} workflow active • runs-on: runnerhub")
     return branch
 
 
@@ -113,14 +124,14 @@ def watch(repo, run_id, timeout, daemon=None):
     deadline = time.monotonic() + timeout
     previous = None
     while True:
-        run = api(path)
+        run = read(path)
         if run["path"] != WORKFLOW or run["event"] != "workflow_dispatch":
             raise ValueError("Expected a manually dispatched RunnerHub smoke run.")
         if run["status"] != previous:
             previous = run["status"]
             print(previous, flush=True)
         if previous == "completed":
-            jobs = api(f"{path}/jobs")["jobs"]
+            jobs = read(f"{path}/jobs")["jobs"]
             for job in jobs:
                 print(f"{job['name']}: {job['conclusion']} (runner: {job['runner_name'] or 'unassigned'})")
             if run["conclusion"] != "success":

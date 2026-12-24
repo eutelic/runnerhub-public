@@ -341,12 +341,217 @@ func TestReconcilePersistsValidationCoverageExclusions(t *testing.T) {
 }
 
 func TestReconcileDetectsEquivalentValidationAcrossDifferentCommitSHAs(t *testing.T) {
+	st := reconcileSameTreeRuns(t, "push", "push")
+	ctx := context.Background()
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+
+	first, err := st.GetWorker(ctx, "first-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := st.GetWorker(ctx, "second-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ValidationKey == "" || first.ValidationKey != second.ValidationKey {
+		t.Fatalf("validation keys differ: first=%q second=%q", first.ValidationKey, second.ValidationKey)
+	}
+	if first.ValidationInputHash == "" || first.ValidationInputHash != second.ValidationInputHash {
+		t.Fatalf("input hashes differ: first=%q second=%q", first.ValidationInputHash, second.ValidationInputHash)
+	}
+
+	findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundEquivalent := false
+	for _, finding := range findings {
+		if finding.JobID == "second-job" && finding.DetectorID == "equivalent-validation" {
+			foundEquivalent = true
+			if finding.Class != "input-equivalent" {
+				t.Fatalf("equivalent finding class=%q", finding.Class)
+			}
+		}
+	}
+	if !foundEquivalent {
+		t.Fatalf("expected equivalent validation finding, got %+v", findings)
+	}
+}
+
+// A pull_request run tests a merge with its base, not the head tree, so it must
+// neither issue nor match a certificate, whichever run comes first.
+func TestReconcileDoesNotCompareRunsWithUnverifiedCheckout(t *testing.T) {
+	for _, events := range [][2]string{
+		{"pull_request", "push"},
+		{"push", "pull_request"},
+		{"pull_request", "pull_request"},
+		{"pull_request_target", "push"},
+		{"push", "pull_request_review"},
+	} {
+		t.Run(events[0]+" then "+events[1], func(t *testing.T) {
+			st := reconcileSameTreeRuns(t, events[0], events[1])
+			ctx := context.Background()
+			now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+			for i, id := range []string{"first-job", "second-job"} {
+				worker, err := st.GetWorker(ctx, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if events[i] == "push" {
+					if worker.ValidationKey == "" {
+						t.Fatalf("push job has no identity: %+v", worker)
+					}
+				} else if worker.ValidationKey != "" || worker.ValidationExclusionReason != validationExclusionUnverifiedCheckout ||
+					worker.ValidationExclusionAnalysisVersion != ciaudit.AnalyzerVersion {
+					t.Fatalf("%s job key=%q exclusion=%q", events[i], worker.ValidationKey, worker.ValidationExclusionReason)
+				}
+			}
+			findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, finding := range findings {
+				if finding.DetectorID == "equivalent-validation" {
+					t.Fatalf("unexpected finding: %+v", finding)
+				}
+			}
+		})
+	}
+}
+
+// An upgraded control plane may hold a worker identity and a certificate that
+// an earlier analyzer derived from a head tree. Neither may be used.
+func TestReconcileIgnoresPreUpgradeIdentityAndCertificate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+	for _, event := range []string{"pull_request", "push"} {
+		t.Run(event, func(t *testing.T) {
+			source := reconcileSameTreeRuns(t, "push", "push")
+			worker, err := source.GetWorker(ctx, "second-job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old := ciaudit.ValidationIdentity{AnalyzerVersion: "ci-efficiency-v3",
+				DefinitionHash: worker.ValidationDefinitionHash, InputHash: worker.ValidationInputHash,
+				ContextHash: worker.ValidationContextHash, Freshness: ciaudit.FreshnessContentAddressed}
+			oldKey, err := old.Key()
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.ValidationAnalysisVersion, worker.ValidationKey = old.AnalyzerVersion, oldKey
+
+			st := reconcileSameTreeRuns(t, event, event, func(st *store.SQLite, workers []core.Worker) {
+				workers[1].ValidationAnalysisVersion = worker.ValidationAnalysisVersion
+				workers[1].ValidationDefinitionHash = worker.ValidationDefinitionHash
+				workers[1].ValidationInputHash = worker.ValidationInputHash
+				workers[1].ValidationContextHash = worker.ValidationContextHash
+				workers[1].ValidationFreshness = worker.ValidationFreshness
+				workers[1].ValidationKey = oldKey
+				workers[0].JobResult = "failure" // Only the old certificate could match.
+				if err := st.UpsertCIValidationCertificate(ctx, "eutelic/runnerhub", ciaudit.ValidationCertificate{
+					Key: oldKey, Result: "success", CompletedAt: now.Add(-time.Hour),
+					DefinitionHash: old.DefinitionHash, InputHash: old.InputHash, ContextHash: old.ContextHash,
+					Freshness: old.Freshness,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, finding := range findings {
+				if finding.DetectorID == "equivalent-validation" {
+					t.Fatalf("pre-upgrade certificate was used: %+v", finding)
+				}
+			}
+			got, err := st.GetWorker(ctx, "second-job")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event == "push" {
+				if got.ValidationAnalysisVersion != ciaudit.AnalyzerVersion || got.ValidationKey == oldKey {
+					t.Fatalf("identity was not recomputed: %+v", got)
+				}
+			} else if got.ValidationExclusionReason != validationExclusionUnverifiedCheckout {
+				t.Fatalf("exclusion=%q", got.ValidationExclusionReason)
+			}
+		})
+	}
+}
+
+// A restored or edited row can hold a current identity on a pull_request job.
+func TestReconcileIgnoresCurrentIdentityForUnverifiedCheckout(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+	source := reconcileSameTreeRuns(t, "push", "push")
+	cached, err := source.GetWorker(ctx, "second-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := reconcileSameTreeRuns(t, "pull_request", "pull_request", func(st *store.SQLite, workers []core.Worker) {
+		workers[1].ValidationAnalysisVersion = cached.ValidationAnalysisVersion
+		workers[1].ValidationDefinitionHash = cached.ValidationDefinitionHash
+		workers[1].ValidationInputHash = cached.ValidationInputHash
+		workers[1].ValidationContextHash = cached.ValidationContextHash
+		workers[1].ValidationFreshness = cached.ValidationFreshness
+		workers[1].ValidationKey = cached.ValidationKey
+		workers[1].ValidationWorkflowBlobSHA = cached.ValidationWorkflowBlobSHA
+		if err := st.UpsertCIValidationCertificate(ctx, "eutelic/runnerhub", ciaudit.ValidationCertificate{
+			Key: cached.ValidationKey, Result: "success", CompletedAt: now.Add(-time.Hour),
+			DefinitionHash: cached.ValidationDefinitionHash, InputHash: cached.ValidationInputHash,
+			ContextHash: cached.ValidationContextHash, Freshness: ciaudit.FreshnessClass(cached.ValidationFreshness),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, finding := range findings {
+		if finding.DetectorID == "equivalent-validation" {
+			t.Fatalf("cached identity was used: %+v", finding)
+		}
+	}
+	got, err := st.GetWorker(ctx, "second-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ValidationExclusionReason != validationExclusionUnverifiedCheckout {
+		t.Fatalf("exclusion=%q", got.ValidationExclusionReason)
+	}
+	if got.ValidationAnalysisVersion+got.ValidationDefinitionHash+got.ValidationInputHash+got.ValidationContextHash+
+		got.ValidationFreshness+got.ValidationKey+got.ValidationWorkflowBlobSHA != "" {
+		t.Fatalf("identity fields not cleared: %+v", got)
+	}
+}
+
+func TestChecksOutHeadTree(t *testing.T) {
+	for event, want := range map[string]bool{
+		"push": true, "merge_group": true, "workflow_dispatch": true, "schedule": true,
+		" Push ": true, "MERGE_GROUP": true,
+		"": false, "unknown": false, "workflow_run": false, "release": false,
+		"pull_request": false, "pull_request_target": false, "pull_request_review": false,
+		" Pull_Request ": false,
+	} {
+		if got := checksOutHeadTree(event); got != want {
+			t.Errorf("checksOutHeadTree(%q)=%t, want %t", event, got, want)
+		}
+	}
+}
+
+// reconcileSameTreeRuns reconciles two runs of one job over the same head tree.
+func reconcileSameTreeRuns(t *testing.T, firstEvent, secondEvent string, seed ...func(*store.SQLite, []core.Worker)) *store.SQLite {
+	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer st.Close()
+	t.Cleanup(func() { st.Close() })
 
 	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
 	if err := st.UpsertHost(ctx, core.Host{
@@ -359,19 +564,22 @@ func TestReconcileDetectsEquivalentValidationAcrossDifferentCommitSHAs(t *testin
 	secondStart := now.Add(-10 * time.Minute)
 	workers := []core.Worker{
 		{
-			ID: "pr-job", HostID: "host-1", Repository: "eutelic/runnerhub",
+			ID: "first-job", HostID: "host-1", Repository: "eutelic/runnerhub",
 			WorkflowRunID: 501, WorkflowRunAttempt: 1, JobID: "5001", JobName: "test",
 			GitHubRunnerOS: "linux", Isolation: core.IsolationContainerTrusted, Image: images.DefaultRunnerImage,
 			StartedAt: firstStart, CompletedAt: firstStart.Add(2 * time.Minute), JobResult: "success",
 			Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30},
 		},
 		{
-			ID: "main-job", HostID: "host-1", Repository: "eutelic/runnerhub",
+			ID: "second-job", HostID: "host-1", Repository: "eutelic/runnerhub",
 			WorkflowRunID: 502, WorkflowRunAttempt: 1, JobID: "5002", JobName: "test",
 			GitHubRunnerOS: "linux", Isolation: core.IsolationContainerTrusted, Image: images.DefaultRunnerImage,
 			StartedAt: secondStart, CompletedAt: secondStart.Add(2 * time.Minute), JobResult: "success",
 			Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30},
 		},
+	}
+	for _, prepare := range seed {
+		prepare(st, workers)
 	}
 	for _, worker := range workers {
 		if err := st.UpsertWorker(ctx, worker); err != nil {
@@ -392,27 +600,27 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - run: go test ./...
 `
-	prRun := githubrunner.WorkflowRunMetadata{
+	firstRun := githubrunner.WorkflowRunMetadata{
 		ID: 501, Attempt: 1, Name: "ci", Path: ".github/workflows/ci.yml",
-		Event: "pull_request", Status: "completed", Conclusion: "success",
-		HeadBranch: "feature", HeadSHA: "commit-pr", HeadTreeSHA: "same-tree",
+		Event: firstEvent, Status: "completed", Conclusion: "success",
+		HeadBranch: "feature", HeadSHA: "commit-first", HeadTreeSHA: "same-tree",
 		CreatedAt: firstStart.Add(-time.Minute), PullRequestNumbers: []int{21},
 	}
-	mainRun := githubrunner.WorkflowRunMetadata{
+	secondRun := githubrunner.WorkflowRunMetadata{
 		ID: 502, Attempt: 1, Name: "ci", Path: ".github/workflows/ci.yml",
-		Event: "push", Status: "completed", Conclusion: "success",
-		HeadBranch: "main", HeadSHA: "commit-main", HeadTreeSHA: "same-tree",
-		CreatedAt: secondStart.Add(-time.Minute),
+		Event: secondEvent, Status: "completed", Conclusion: "success",
+		HeadBranch: "main", HeadSHA: "commit-second", HeadTreeSHA: "same-tree",
+		CreatedAt: secondStart.Add(-time.Minute), PullRequestNumbers: []int{21},
 	}
 	gh := fakeGitHub{
-		runs:     map[int64]githubrunner.WorkflowRunMetadata{501: prRun, 502: mainRun},
-		attempts: map[string]githubrunner.WorkflowRunMetadata{"501:1": prRun, "502:1": mainRun},
+		runs:     map[int64]githubrunner.WorkflowRunMetadata{501: firstRun, 502: secondRun},
+		attempts: map[string]githubrunner.WorkflowRunMetadata{"501:1": firstRun, "502:1": secondRun},
 		prs: map[int]githubrunner.PullRequestMetadata{
-			21: {Number: 21, State: "open", HeadRef: "feature", HeadSHA: "commit-pr", BaseRef: "main"},
+			21: {Number: 21, State: "open", HeadRef: "feature", HeadSHA: "commit-first", BaseRef: "main"},
 		},
 		files: map[string]githubrunner.RepositoryFile{
-			"commit-pr:.github/workflows/ci.yml":   {SHA: "workflow-blob", Content: []byte(workflow)},
-			"commit-main:.github/workflows/ci.yml": {SHA: "workflow-blob", Content: []byte(workflow)},
+			"commit-first:.github/workflows/ci.yml":  {SHA: "workflow-blob", Content: []byte(workflow)},
+			"commit-second:.github/workflows/ci.yml": {SHA: "workflow-blob", Content: []byte(workflow)},
 		},
 	}
 
@@ -420,38 +628,7 @@ jobs:
 	if err := rec.Once(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	first, err := st.GetWorker(ctx, "pr-job")
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := st.GetWorker(ctx, "main-job")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.ValidationKey == "" || first.ValidationKey != second.ValidationKey {
-		t.Fatalf("validation keys differ: pr=%q main=%q", first.ValidationKey, second.ValidationKey)
-	}
-	if first.ValidationInputHash == "" || first.ValidationInputHash != second.ValidationInputHash {
-		t.Fatalf("input hashes differ: pr=%q main=%q", first.ValidationInputHash, second.ValidationInputHash)
-	}
-
-	findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundEquivalent := false
-	for _, finding := range findings {
-		if finding.JobID == "main-job" && finding.DetectorID == "equivalent-validation" {
-			foundEquivalent = true
-			if finding.Class != "input-equivalent" {
-				t.Fatalf("equivalent finding class=%q", finding.Class)
-			}
-		}
-	}
-	if !foundEquivalent {
-		t.Fatalf("expected equivalent validation finding, got %+v", findings)
-	}
+	return st
 }
 
 func TestReconcileDoesNotReuseWhenWorkflowReadsGitHubSHA(t *testing.T) {
@@ -755,6 +932,7 @@ func TestCachedWorkerIdentityRequiresImplicitConditionAnalysis(t *testing.T) {
 		want    bool
 	}{
 		{"ci-efficiency-v1", false}, // Could omit context referenced by an unwrapped if condition.
+		{"ci-efficiency-v3", false}, // Used the head tree for pull_request runs.
 		{ciaudit.AnalyzerVersion, true},
 	} {
 		id := ciaudit.ValidationIdentity{AnalyzerVersion: tc.version, DefinitionHash: "definition",
@@ -860,7 +1038,8 @@ jobs:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if complete.ValidationKey == "" || complete.ValidationExclusionReason != "" {
+		// A pull_request run gets no identity, but must keep its own reason.
+		if complete.ValidationKey != "" || complete.ValidationExclusionReason != validationExclusionUnverifiedCheckout {
 			t.Fatalf("%s: complete worker poisoned: %+v", pass, complete)
 		}
 		excluded, err := st.GetWorker(ctx, "job-missing-metadata")

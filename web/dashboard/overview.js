@@ -79,16 +79,26 @@ function renderAlertDelivery(status){
   alertDeliveryStatus=status;
   let html='';
   if(status&&status.configured===true){
-    const bad=status.last&&status.last.error&&status.last.state!=='delivered';
-    html='<span class="badge '+(bad?'warn':'neutral')+'">Notifications on</span><span class="muted small">'+
-      esc([status.endpoint,(status.format||'json')+' format',status.minSeverity==='critical'?'critical only':'warning and critical',
-        'after '+Math.round(Number(status.delaySeconds||0)/60)+' min',alertDeliveryResultText(status.last)].filter(Boolean).join(' · '))+'</span>'+
+    const destinations=Array.isArray(status.destinations)?status.destinations:[];
+    const failed=to=>Boolean(to.last&&to.last.error&&to.last.state!=='delivered');
+    const line=to=>esc([destinations.length>1||to.name!=='default'?to.name:'',to.endpoint,(to.format||'json')+' format',
+      to.minSeverity==='critical'?'critical only':'warning and critical',Array.isArray(to.kinds)&&to.kinds.length?'only '+to.kinds.join(', '):'',
+      'after '+Math.round(Number(status.delaySeconds||0)/60)+' min',alertDeliveryResultText(to.last)].filter(Boolean).join(' · '));
+    html='<span class="badge '+(destinations.some(failed)?'warn':'neutral')+'">Notifications on</span><span class="muted small">'+
+      destinations.map(line).join('<br>')+'</span>'+
       (status.canTest?'<button type="button" class="secondary compact" data-focus-key="alert-delivery:test" data-alert-delivery-test'+
         (alertTestPending?' disabled>Sending…':'>Send test notification')+'</button>':'');
   }else if(status&&status.configured===false){
-    html='<span class="muted small">Alert notifications are off. Set RUNNERHUB_ALERT_WEBHOOK_URL on the control plane to send alerts to a webhook or ntfy.</span>';
+    html='<span class="muted small">Alert notifications are off. Set RUNNERHUB_ALERT_WEBHOOK_URL on the control plane to send alerts to a webhook, ntfy, Slack or Discord.</span>';
   }
   if(container.innerHTML!==html)renderPreservingTableScroll(container,html);
+}
+function alertTestResultText(result){
+  const results=Array.isArray(result?.results)?result.results:[];
+  const outcome=r=>r.state==='delivered'?'delivered'+(r.statusCode?' (HTTP '+r.statusCode+')':''):'failed: '+(r.error||'unknown error');
+  if(!results.length)return 'Test notification failed: unknown error';
+  if(results.length===1)return 'Test notification '+outcome(results[0]);
+  return 'Test notifications: '+results.map(r=>r.destination+' '+outcome(r)).join(' · ');
 }
 async function sendAlertDeliveryTest(){
   if(alertTestPending)return;
@@ -96,8 +106,7 @@ async function sendAlertDeliveryTest(){
   renderAlertDelivery(alertDeliveryStatus);
   try{
     const result=await j('/api/v1/fleet-alert-delivery/test',{method:'POST'});
-    if(result?.state==='delivered')message('Test notification delivered.','success');
-    else message('Test notification failed: '+(result?.error||'unknown error'),'error');
+    message(alertTestResultText(result),result?.state==='delivered'?'success':'error');
   }catch(error){message(error.message,'error')}
   finally{
     alertTestPending=false;

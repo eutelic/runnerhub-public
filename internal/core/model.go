@@ -90,6 +90,9 @@ type Host struct {
 	PendingLostCleanup []LostWorkerCleanup `json:"pendingLostCleanup,omitempty"`
 	ArchivedAt         time.Time           `json:"archivedAt,omitempty"`
 	MergedIntoHostID   string              `json:"mergedIntoHostId,omitempty"`
+	// EnrolledBy is the audit name of whoever started the SSH enrollment. It is
+	// empty for agents that joined with the shared enrollment token.
+	EnrolledBy string `json:"enrolledBy,omitempty"`
 	// CPUOvercommitPercent is an admin setting: schedulable CPU as a
 	// percentage of physical CPU. Zero means 100. Read it via CPUOvercommit.
 	CPUOvercommitPercent int `json:"cpuOvercommitPercent,omitempty"`
@@ -98,6 +101,21 @@ type Host struct {
 	CPUBusyPercent *int `json:"cpuBusyPercent,omitempty"`
 	// CPUSaturated is stored so a controller restart keeps the hysteresis.
 	CPUSaturated bool `json:"cpuSaturated,omitempty"`
+	// AvailabilitySchedule and MaintenanceWindow are operator settings that keep
+	// new work off the host at certain times. Nil means no restriction.
+	AvailabilitySchedule *AvailabilitySchedule `json:"availabilitySchedule,omitempty"`
+	MaintenanceWindow    *MaintenanceWindow    `json:"maintenanceWindow,omitempty"`
+	// WakeSettings is an admin setting and WakeAttempt the latest wake request.
+	WakeSettings *WakeSettings `json:"wakeSettings,omitempty"`
+	WakeAttempt  *WakeAttempt  `json:"wakeAttempt,omitempty"`
+	// LastAutoWake explains why a host that is awake was woken by RunnerHub.
+	LastAutoWake *AutoWakeRecord `json:"lastAutoWake,omitempty"`
+	// WokeAt is the first heartbeat after the latest wake request.
+	WokeAt time.Time `json:"wokeAt,omitzero"`
+	// Unavailable is the effect of the schedule and maintenance window right
+	// now. The store derives it from its clock on every read and never saves
+	// it; nil means they allow new work.
+	Unavailable *HostUnavailability `json:"unavailable,omitempty"`
 	// MachineFingerprints is agent-reported evidence of the underlying
 	// machine; see MachineFingerprint. It is never serialized in API
 	// responses: the store persists it through its own host record, and
@@ -148,6 +166,7 @@ func MergeHostTags(system, user map[string]string) map[string]string {
 type RunnerPool struct {
 	TrustClass           TrustClass        `json:"trustClass,omitempty"`
 	EgressPolicy         string            `json:"egressPolicy,omitempty"`
+	EgressAllow          []string          `json:"egressAllow,omitempty"`
 	ID                   string            `json:"id"`
 	Name                 string            `json:"name"`
 	Scope                GitHubScope       `json:"scope"`
@@ -176,6 +195,10 @@ type GitHubDeregistrationRetry struct {
 	Attempts      int       `json:"attempts"`
 	NextAttemptAt time.Time `json:"nextAttemptAt"`
 	Failed        bool      `json:"failed,omitempty"`
+	// JobPossible is saved before GitHub is asked about a runner that is still
+	// waiting for a job. It stays set if GitHub refuses the deletion or its
+	// answer could not be saved, and then rules out an early release.
+	JobPossible bool `json:"jobPossible,omitempty"`
 }
 
 // ProviderCleanupRetry is the persisted backoff schedule for a failing provider
@@ -218,31 +241,41 @@ type Worker struct {
 	FailedAt             time.Time   `json:"failedAt,omitempty"`
 	State                WorkerState `json:"state"`
 	FailureReason        string      `json:"failureReason,omitempty"`
+	// ForcedUpdateAt is when a forced agent update cancelled the worker. It is
+	// kept apart from FailedAt, which counts as a failure in metrics and health.
+	ForcedUpdateAt time.Time `json:"forcedUpdateAt,omitzero"`
 	// InspectFailures counts consecutive provider inspections that could not
 	// observe the worker. It resets on any successful inspection.
 	InspectFailures int `json:"inspectFailures,omitempty"`
 	// LastInspectFailureCommandID is the inspect command most recently counted
 	// in InspectFailures, so a redelivered result is not counted twice.
-	LastInspectFailureCommandID string        `json:"lastInspectFailureCommandId,omitempty"`
-	ProviderExitCode            *int          `json:"providerExitCode,omitempty"`
-	ProviderOOMKilled           bool          `json:"providerOomKilled,omitempty"`
-	ProviderDiagnostics         string        `json:"providerDiagnostics,omitempty"`
-	ProviderID                  string        `json:"providerId,omitempty"`
-	ProviderHandle              string        `json:"providerHandle,omitempty"`
-	Isolation                   IsolationMode `json:"isolation,omitempty"`
-	Scope                       GitHubScope   `json:"scope"`
-	Labels                      []string      `json:"labels,omitempty"`
-	Resources                   Resources     `json:"resources"`
-	AggregateResources          bool          `json:"aggregateResources,omitempty"`
-	Image                       string        `json:"image,omitempty"`
-	Repository                  string        `json:"repository,omitempty"`
-	WorkflowRef                 string        `json:"workflowRef,omitempty"`
-	WorkflowRunID               int64         `json:"workflowRunId,omitempty"`
-	WorkflowRunAttempt          int           `json:"workflowRunAttempt,omitempty"`
-	JobID                       string        `json:"jobId,omitempty"`
-	GitHubJobID                 string        `json:"githubJobId,omitempty"` // Verified REST ID when JobID is a broker UUID.
-	JobName                     string        `json:"jobName,omitempty"`
-	QueuedAt                    time.Time     `json:"queuedAt,omitempty"`
+	LastInspectFailureCommandID string `json:"lastInspectFailureCommandId,omitempty"`
+	ProviderExitCode            *int   `json:"providerExitCode,omitempty"`
+	ProviderOOMKilled           bool   `json:"providerOomKilled,omitempty"`
+	ProviderDiagnostics         string `json:"providerDiagnostics,omitempty"`
+	// JobDiagnostics is left out of the worker's JSON so that no API returns it
+	// by accident. The store persists it, and only responses that check for the
+	// operator role add it back.
+	JobDiagnostics     *JobDiagnostics `json:"-"`
+	ProviderID         string          `json:"providerId,omitempty"`
+	ProviderHandle     string          `json:"providerHandle,omitempty"`
+	Isolation          IsolationMode   `json:"isolation,omitempty"`
+	Scope              GitHubScope     `json:"scope"`
+	Labels             []string        `json:"labels,omitempty"`
+	Resources          Resources       `json:"resources"`
+	AggregateResources bool            `json:"aggregateResources,omitempty"`
+	Image              string          `json:"image,omitempty"`
+	// EgressPolicy and EgressAllow are the profile the worker was created with.
+	EgressPolicy       string    `json:"egressPolicy,omitempty"`
+	EgressAllow        []string  `json:"egressAllow,omitempty"`
+	Repository         string    `json:"repository,omitempty"`
+	WorkflowRef        string    `json:"workflowRef,omitempty"`
+	WorkflowRunID      int64     `json:"workflowRunId,omitempty"`
+	WorkflowRunAttempt int       `json:"workflowRunAttempt,omitempty"`
+	JobID              string    `json:"jobId,omitempty"`
+	GitHubJobID        string    `json:"githubJobId,omitempty"` // Verified REST ID when JobID is a broker UUID.
+	JobName            string    `json:"jobName,omitempty"`
+	QueuedAt           time.Time `json:"queuedAt,omitempty"`
 	// GitHubStartedAt is the verified REST job start for queue reporting.
 	// StartedAt retains the original lifecycle observation.
 	GitHubStartedAt time.Time `json:"githubStartedAt,omitzero"`
@@ -260,8 +293,14 @@ type Worker struct {
 	CleanupRetry *ProviderCleanupRetry `json:"cleanupRetry,omitempty"`
 	// HostLostAt fences automatic cleanup after host loss or quarantine
 	// of an expired create, even if the host is now online.
-	HostLostAt                         time.Time            `json:"hostLostAt,omitzero"`
-	ProviderGoneBeforeCleanup          bool                 `json:"providerGoneBeforeCleanup,omitempty"` // provider inspection found the worker gone before cleanup was queued
+	HostLostAt                time.Time `json:"hostLostAt,omitzero"`
+	ProviderGoneBeforeCleanup bool      `json:"providerGoneBeforeCleanup,omitempty"` // provider inspection found the worker gone before cleanup was queued
+	// ProviderSeenAt is the last inspection that still found the provider worker,
+	// running or not. ProviderGoneAt is the one that set ProviderGoneBeforeCleanup,
+	// if the job had no result yet. Together they show whether the worker was
+	// already gone when its host came back from an outage.
+	ProviderSeenAt                     time.Time            `json:"providerSeenAt,omitzero"`
+	ProviderGoneAt                     time.Time            `json:"providerGoneAt,omitzero"`
 	ValidationAnalysisVersion          string               `json:"validationAnalysisVersion,omitempty"`
 	ValidationDefinitionHash           string               `json:"validationDefinitionHash,omitempty"`
 	ValidationInputHash                string               `json:"validationInputHash,omitempty"`

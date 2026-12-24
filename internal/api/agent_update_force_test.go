@@ -175,7 +175,7 @@ func TestAgentUpdateGracefulByDefaultAndForceRequiresMatchingConfirmation(t *tes
 		t.Fatalf("unexpected force response: %+v", resp)
 	}
 	wk, _ := h.st.GetWorker(context.Background(), busy.ID)
-	if wk.State != core.WorkerCleanupPending || !strings.Contains(wk.FailureReason, resp.Operation.OperationID) {
+	if wk.State != core.WorkerCleanupPending || !strings.Contains(wk.FailureReason, resp.Operation.OperationID) || wk.ForcedUpdateAt.IsZero() || !wk.FailedAt.IsZero() {
 		t.Fatalf("forced worker not routed to provider cleanup: %+v", wk)
 	}
 	// Cleanup goes through the normal provider delete command. The agent

@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 var hostTransitions = map[HostState]map[HostState]struct{}{
 	HostEnrolling: {HostOnline: {}, HostOffline: {}, HostError: {}}, HostOnline: {HostDraining: {}, HostOffline: {}, HostError: {}},
@@ -43,6 +46,17 @@ func (w *Worker) ConfirmProviderRemoval() {
 // because its host stayed unreachable.
 const HostLostReason = "host unreachable; worker lost"
 
+// Failure reasons that the infrastructure retry watchdog reads. The first two
+// are evidence that RunnerHub's own infrastructure removed the worker.
+const (
+	ForcedAgentUpdateReasonPrefix = "cancelled by admin-forced agent update "
+	InspectionLostReasonPrefix    = "provider inspection failed "
+	// A native runner or microVM stopped after its agent was restarted, so
+	// nothing recorded how. The job may have caused it: this is not evidence.
+	NativeRunnerUnverifiedReason = "could not verify native runner identity or exit status"
+	MicroVMUnverifiedReason      = "could not verify microvm identity or exit status"
+)
+
 // MarkHostLost abandons a worker whose host will not return. A live worker
 // gets a failure reason (a recorded job outcome or earlier failure reason is
 // kept). The store retains unverified physical reservations in quarantine.
@@ -64,6 +78,29 @@ func (w *Worker) MarkHostLost(now time.Time) {
 	w.CleanupOutcome = CleanupOutcomeUnverified
 	w.HostLostAt = now.UTC()
 	w.UpdatedAt = now.UTC()
+}
+
+// AwaitingFirstJob reports whether a host created this worker's container and
+// GitHub knows its runner, but nothing shows that it was ever given a job.
+func (w Worker) AwaitingFirstJob() bool {
+	switch w.State {
+	case WorkerRegistering, WorkerReady:
+		return w.GitHubRunnerID > 0 && strings.TrimSpace(w.ProviderHandle) != "" && w.HostLostAt.IsZero() && !w.HasJobEvidence()
+	}
+	return false
+}
+
+// AbandonUnassigned moves a worker whose host is offline to cleanup after GitHub
+// confirmed that its registration is gone. The provider handle stays, so the
+// container is deleted if the host returns.
+func (w *Worker) AbandonUnassigned(now time.Time) {
+	w.State = WorkerCleanupPending
+	w.CleanupOutcome = CleanupOutcomePending
+	w.FailureReason = HostLostReason
+	w.FailedAt = now.UTC()
+	w.UpdatedAt = now.UTC()
+	w.GitHubDeregistered = true
+	w.GitHubDeregistrationRetry = nil
 }
 
 // MaxPendingLostCleanup bounds the host record even across repeated losses.

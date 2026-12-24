@@ -2,6 +2,7 @@ package alertwebhook
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -17,8 +18,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
@@ -42,11 +43,9 @@ const (
 
 var errBlockedAddress = errors.New("destination address is not allowed")
 
-// ErrTestInProgress is returned while another test notification is being sent.
-var ErrTestInProgress = errors.New("a test notification is already being sent")
-
-// Notifier sends queued events from the durable outbox. All HTTP happens on
-// its own goroutine (or a test request's), never inside a store transaction.
+// Notifier sends one destination's queued events from the durable outbox. All
+// HTTP happens on its own goroutine (or a test request's), never inside a store
+// transaction.
 type Notifier struct {
 	cfg    Config
 	target string // final request URL
@@ -54,12 +53,14 @@ type Notifier struct {
 	store  store.FleetAlertDeliveryStore
 	client *http.Client
 	wake   chan struct{}
-	testMu sync.Mutex
 	now    func() time.Time
 }
 
-// New validates cfg and returns a Notifier. Call Run to start delivery.
-func New(cfg Config, st store.Store) (*Notifier, error) {
+// String keeps secrets out of logs if a Notifier is ever formatted.
+func (*Notifier) String() string   { return "alertwebhook.Notifier{redacted}" }
+func (*Notifier) GoString() string { return "alertwebhook.Notifier{redacted}" }
+
+func newNotifier(cfg Config, st store.Store) (*Notifier, error) {
 	cfg, err := cfg.validate()
 	if err != nil {
 		return nil, err
@@ -68,13 +69,20 @@ func New(cfg Config, st store.Store) (*Notifier, error) {
 	if !ok {
 		return nil, errors.New("alert webhook delivery requires the durable store")
 	}
-	u, err := parseEndpoint(cfg.URL)
+	u, err := cfg.endpoint()
 	if err != nil {
 		return nil, err
 	}
 	n := &Notifier{cfg: cfg, target: u.String(), store: outbox, wake: make(chan struct{}, 1), now: func() time.Time { return time.Now().UTC() }}
 	if cfg.Format == FormatNtfy {
 		n.target, n.topic = splitTopic(u)
+	}
+	if cfg.Format == FormatDiscord {
+		// Without wait, Discord answers 204 even if it drops the message.
+		q := u.Query()
+		q.Set("wait", "true")
+		u.RawQuery = q.Encode()
+		n.target = u.String()
 	}
 	requireLocal := u.Scheme == "http" && !cfg.AllowHTTP
 	dialer := &net.Dialer{Timeout: requestTimeout, Control: func(_, address string, _ syscall.RawConn) error {
@@ -96,9 +104,22 @@ func New(cfg Config, st store.Store) (*Notifier, error) {
 	return n, nil
 }
 
-func (n *Notifier) MinSeverity() string  { return n.cfg.MinSeverity }
-func (n *Notifier) Delay() time.Duration { return n.cfg.Delay }
-func (n *Notifier) Format() string       { return n.cfg.Format }
+// Name identifies the destination in stored events; it is empty for the one in
+// RUNNERHUB_ALERT_WEBHOOK_URL.
+func (n *Notifier) Name() string        { return n.cfg.Name }
+func (n *Notifier) MinSeverity() string { return n.cfg.MinSeverity }
+func (n *Notifier) Format() string      { return n.cfg.Format }
+
+// Kinds are the alert causes to send; empty means all.
+func (n *Notifier) Kinds() []string { return n.cfg.Kinds }
+
+// DisplayName is Name for people.
+func (n *Notifier) DisplayName() string { return cmp.Or(n.cfg.Name, DefaultName) }
+
+// Wants reports whether alerts with this cause and severity go here.
+func (n *Notifier) Wants(cause, severity string) bool {
+	return SeverityRank(severity) >= SeverityRank(n.cfg.MinSeverity) && (len(n.cfg.Kinds) == 0 || slices.Contains(n.cfg.Kinds, cause))
+}
 
 // Endpoint is the scheme and host only; the path and query may be secret.
 func (n *Notifier) Endpoint() string {
@@ -117,17 +138,15 @@ func (n *Notifier) Wake() {
 	}
 }
 
-// Run delivers due events until ctx ends. It returns only once the result of a
-// request in flight is saved, so wait for it before closing the store. While
-// held reports true, events stay queued; held may be nil.
-func (n *Notifier) Run(ctx context.Context, held func(context.Context) bool) {
+// run delivers due events until ctx ends; see Dispatcher.Run.
+func (n *Notifier) run(ctx context.Context, held func(context.Context) bool) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
 		for ctx.Err() == nil && (held == nil || !held(ctx)) {
 			sent, err := n.deliverNext(ctx)
 			if err != nil && ctx.Err() == nil {
-				log.Printf("alert webhook: delivery state: %v", err)
+				log.Printf("alert webhook %s: delivery state: %v", n.DisplayName(), err)
 			}
 			if err != nil || !sent {
 				break
@@ -137,9 +156,6 @@ func (n *Notifier) Run(ctx context.Context, held func(context.Context) bool) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := n.store.PruneFleetAlertDeliveries(ctx, n.now(), store.FleetAlertDeliveryHistory); err != nil && ctx.Err() == nil {
-				log.Printf("alert webhook: prune history: %v", err)
-			}
 		case <-n.wake:
 		}
 	}
@@ -149,7 +165,7 @@ func (n *Notifier) deliverNext(ctx context.Context) (bool, error) {
 	now := n.now()
 	// The claim is a lease longer than the request, so a crash or a failed
 	// write below ends in a retry of the same event ID.
-	d, ok, err := n.store.ClaimFleetAlertDelivery(ctx, now, now.Add(firstBackoff+requestTimeout))
+	d, ok, err := n.store.ClaimFleetAlertDelivery(ctx, n.cfg.Name, now, now.Add(firstBackoff+requestTimeout))
 	if err != nil || !ok {
 		return false, err
 	}
@@ -169,7 +185,7 @@ func (n *Notifier) deliverNext(ctx context.Context) (bool, error) {
 		}
 	}
 	if d.State != store.DeliveryDelivered {
-		log.Printf("alert webhook: event %s attempt %d of %d failed: %s", d.ID, d.Attempts, maxAttempts, d.LastError)
+		log.Printf("alert webhook %s: event %s attempt %d of %d failed: %s", n.DisplayName(), d.ID, d.Attempts, maxAttempts, d.LastError)
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
@@ -189,17 +205,13 @@ func backoff(attempts int) time.Duration {
 	return min(firstBackoff<<max(attempts-1, 0), maxBackoff)
 }
 
-// SendTest makes one attempt to send a test event and records its outcome.
-func (n *Notifier) SendTest(ctx context.Context) (store.FleetAlertDelivery, error) {
-	if !n.testMu.TryLock() {
-		return store.FleetAlertDelivery{}, ErrTestInProgress
-	}
-	defer n.testMu.Unlock()
+// sendTest makes one attempt to send a test event and records its outcome.
+func (n *Notifier) sendTest(ctx context.Context) (store.FleetAlertDelivery, error) {
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	now := n.now()
 	d := store.FleetAlertDelivery{
-		ID: hex.EncodeToString(id), IncidentID: "test", Event: store.FleetAlertEventTest, State: store.DeliveryFailed,
+		ID: hex.EncodeToString(id), Destination: n.cfg.Name, IncidentID: "test", Event: store.FleetAlertEventTest, State: store.DeliveryFailed,
 		CreatedAt: now, LastAttemptAt: now, Attempts: 1,
 		Alert: store.FleetAlert{ID: "test", Title: "RunnerHub test notification", Severity: "warning", Cause: "test",
 			Detail: "Fleet alert delivery is working. No action is needed.", FirstSeenAt: now},
@@ -338,7 +350,12 @@ func (n *Notifier) body(d store.FleetAlertDelivery) ([]byte, error) {
 	if n.cfg.PublicURL != "" {
 		link = n.cfg.PublicURL + "/"
 	}
-	if n.cfg.Format == FormatNtfy {
+	switch n.cfg.Format {
+	case FormatSlack:
+		return json.Marshal(slackBody(d, link))
+	case FormatDiscord:
+		return json.Marshal(discordBody(d, link))
+	case FormatNtfy:
 		msg := ntfyMessage{Topic: n.topic, Title: d.Alert.Title, Message: d.Alert.Detail, Priority: 4, Tags: []string{"warning"}, Click: link}
 		switch {
 		case d.Event == store.FleetAlertEventResolve:

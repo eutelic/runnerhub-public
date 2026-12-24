@@ -59,9 +59,13 @@ func (s *Service) poolHealth(w http.ResponseWriter, r *http.Request) {
 		fleet.Health
 		poolWarmStatus
 		AdmissionFairness bool `json:"admissionFairness,omitempty"`
+		// The listener retires these runners if GitHub confirms they have no job.
+		RetireRunners         []retireRunner `json:"retireRunners,omitempty"`
+		OutdatedEgressWorkers []string       `json:"outdatedEgressWorkers,omitempty"`
 	}{
-		Health: health, AdmissionFairness: s.AdmissionFairness,
+		Health: health, AdmissionFairness: s.AdmissionFairness, OutdatedEgressWorkers: outdatedEgressWorkers(p, workers),
 		poolWarmStatus: status,
+		RetireRunners:  runnersToRetire(p, hosts, workers),
 	})
 }
 func (s *Service) runtimeHealth(w http.ResponseWriter, r *http.Request) {
@@ -85,10 +89,13 @@ func (s *Service) runtimeHealth(w http.ResponseWriter, r *http.Request) {
 	type runtimeHealthView struct {
 		fleet.RuntimeHealth
 		RoutingConflicts []string `json:"routingConflicts,omitempty"`
+		// These stay if the listener is too old to retire them.
+		OutdatedEgressWorkers []string `json:"outdatedEgressWorkers,omitempty"`
 	}
 	out := make([]runtimeHealthView, 0, len(health))
 	for _, h := range health {
-		out = append(out, runtimeHealthView{RuntimeHealth: h, RoutingConflicts: poolRoutingConflicts(byID[h.PoolID], pools)})
+		out = append(out, runtimeHealthView{RuntimeHealth: h, RoutingConflicts: poolRoutingConflicts(byID[h.PoolID], pools),
+			OutdatedEgressWorkers: outdatedEgressWorkers(byID[h.PoolID], workers)})
 	}
 	writeJSON(w, 200, out)
 }
@@ -406,6 +413,10 @@ func (s *Service) createPool(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusForbidden, err)
 		return
 	}
+	if err := s.keepPoolEgress(r, before, &p); err != nil {
+		problem(w, http.StatusForbidden, err)
+		return
+	}
 	if exists {
 		err = core.ValidateRunnerPoolUpdate(before, p)
 	} else {
@@ -436,6 +447,6 @@ func (s *Service) createPool(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, err)
 		return
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "create_pool", ResourceType: "pool", ResourceID: p.ID, Result: "ok"})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "create_pool", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: egressAuditDetail(p)})
 	writeJSON(w, 201, p)
 }

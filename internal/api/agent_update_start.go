@@ -220,8 +220,9 @@ func (s *Service) forceDrainAgentUpdateHost(ctx context.Context, op store.AgentU
 		}
 		failed := wk
 		failed.State = core.WorkerFailed
-		failed.FailureReason = "cancelled by admin-forced agent update " + op.OperationID
+		failed.FailureReason = core.ForcedAgentUpdateReasonPrefix + op.OperationID
 		failed.UpdatedAt = time.Now().UTC()
+		failed.ForcedUpdateAt = failed.UpdatedAt
 		saved, err := s.Store.UpdateWorkerIfUnchanged(ctx, wk, failed)
 		if err != nil || !saved {
 			continue

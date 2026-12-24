@@ -26,6 +26,7 @@ func TestSessionAuthenticationRequiresCSRFForMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{Login: "octouser", Token: "token", CSRF: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
 
 	get := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/api/v1/hosts", nil)
@@ -63,13 +64,13 @@ func TestClaimOwnerPersistsSingleGitHubOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("Octouser", ""); err != nil {
+	if err := m.claimOwner("Octouser", 0, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("octouser", ""); err != nil {
+	if err := m.claimOwner("octouser", 0, ""); err != nil {
 		t.Fatalf("same owner case-insensitive rejected: %v", err)
 	}
-	if err := m.claimOwner("other-user", ""); err == nil {
+	if err := m.claimOwner("other-user", 0, ""); err == nil {
 		t.Fatal("second GitHub owner unexpectedly accepted")
 	}
 }
@@ -89,23 +90,23 @@ func TestPendingOwnerClaimAdmitsOnlyTheSetupBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A different (or typo'd) account without the setup token cannot own it.
-	if err := m.claimOwner("stranger", ""); err == nil {
+	if err := m.claimOwner("stranger", 0, ""); err == nil {
 		t.Fatal("sign-in without the claim token acquired ownership")
 	}
-	if err := m.claimOwner("stranger", "wrong-token"); err == nil {
+	if err := m.claimOwner("stranger", 0, "wrong-token"); err == nil {
 		t.Fatal("sign-in with a wrong claim token acquired ownership")
 	}
 	if _, err := os.Stat(filepath.Join(dir, OwnerFileName)); !os.IsNotExist(err) {
 		t.Fatalf("owner file exists after refused claims: %v", err)
 	}
-	if err := m.claimOwner("operator", token); err != nil {
+	if err := m.claimOwner("operator", 0, token); err != nil {
 		t.Fatalf("setup browser could not claim: %v", err)
 	}
 	if _, err := os.Stat(claimPath); !os.IsNotExist(err) {
 		t.Fatal("claim not consumed")
 	}
 	// Ownership is final; the token (even if replayed) cannot take it over.
-	if err := m.claimOwner("stranger", token); err == nil {
+	if err := m.claimOwner("stranger", 0, token); err == nil {
 		t.Fatal("owner replaced after claim")
 	}
 }
@@ -121,13 +122,13 @@ func TestExpiredOrMalformedOwnerClaimFailsClosed(t *testing.T) {
 	if err := ownerclaim.Write(claimPath, rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("operator", token); err == nil {
+	if err := m.claimOwner("operator", 0, token); err == nil {
 		t.Fatal("expired claim granted ownership")
 	}
 	if err := os.WriteFile(claimPath, []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.claimOwner("anyone", ""); err == nil {
+	if err := m.claimOwner("anyone", 0, ""); err == nil {
 		t.Fatal("malformed claim reopened first-come ownership")
 	}
 }
@@ -140,6 +141,7 @@ func TestSessionsPersistAcrossManagerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{Login: "octouser", Token: "token", CSRF: "csrf", ExpiresAt: time.Now().Add(24 * time.Hour)}
 	if err := m.persistSessionsLocked(); err != nil {
 		m.mu.Unlock()
@@ -181,6 +183,7 @@ func TestExpiredGitHubAccessTokenRefreshesAndPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{
 		Login: "octouser", Token: "old-token", RefreshToken: "old-refresh", CSRF: "csrf",
 		ExpiresAt: time.Now().Add(30 * 24 * time.Hour), TokenExpiresAt: time.Now().Add(-time.Minute), RefreshExpiresAt: time.Now().Add(30 * 24 * time.Hour),
@@ -252,6 +255,7 @@ func TestAccessibleInstallationsIncludePersonalAndOrganizationAccounts(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{Login: "octouser", Token: "user-token", CSRF: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
 	req := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/api/v1/github/installations", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sid"})
@@ -290,6 +294,7 @@ func TestConnectedRepositoriesComeFromAccessibleInstallations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{Login: "octouser", Token: "user-token", CSRF: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
 	req := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/api/v1/github/connected-repositories", nil)
 	req = req.WithContext(context.Background())
@@ -327,6 +332,7 @@ func TestDiscoveryCacheSharesInstallationsAcrossDashboardRequests(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	m.sessions["sid"] = session{Login: "octouser", Token: "user-token", CSRF: "csrf", ExpiresAt: time.Now().Add(time.Hour)}
 	req := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/api/v1/github/installations", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sid"})

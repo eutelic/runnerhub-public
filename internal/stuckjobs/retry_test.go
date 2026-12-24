@@ -1128,3 +1128,15 @@ func (c cancelAfterList) ListStuckJobActions(ctx context.Context) ([]store.Stuck
 	defer c.stop()
 	return c.StuckJobStore.ListStuckJobActions(ctx)
 }
+
+func TestRetryWaitsForWokenHost(t *testing.T) {
+	r := newRig(t)
+	r.st.hosts[0].WokeAt = r.now
+	r.mustTick(0)
+	r.mustTick(settleTime - time.Minute)
+	if got := r.actions(store.StuckJobRefresh); len(got) != 0 {
+		t.Fatalf("acted just after a wake: %+v", got)
+	}
+	r.mustTick(time.Minute)
+	r.wantState(store.StuckJobRefresh, statePending)
+}

@@ -18,7 +18,8 @@ import (
 // Fixed limits for retry mode. At most one new action starts per scan.
 const (
 	// settleTime is how long a listener must have been ready before a job is
-	// called stuck. A new session may still be delivering its backlog.
+	// called stuck. A new session may still be delivering its backlog. A host
+	// that was woken gets the same time to be given the jobs that waited for it.
 	settleTime = 10 * time.Minute
 	// listenerFresh is the oldest usable listener report. Listeners report
 	// every 10 seconds.

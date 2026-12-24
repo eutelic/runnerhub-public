@@ -141,12 +141,13 @@ func testManagerRecovery(t *testing.T, failedDelete bool) {
 		close(deliveryAcked)
 	})
 	mux.HandleFunc("POST /api/v1/scalesets/status", func(w http.ResponseWriter, r *http.Request) {
-		var status map[string]string
-		if err := json.NewDecoder(r.Body).Decode(&status); err != nil {
+		var report scaleSetStatusReport
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
 			t.Error(err)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		status := map[string]string{"poolId": report.PoolID, "state": report.State, "detail": report.Detail}
 		// Inspect before replying so a late readiness update after the
 		// status POST cannot make this assertion pass.
 		if status["state"] == "backing_off" {

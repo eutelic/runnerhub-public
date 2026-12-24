@@ -47,6 +47,8 @@ type PoolAdmission struct {
 	Workers         AdmissionWorkers  `json:"workers"`
 	EligibleDomains []AdmissionDomain `json:"eligibleDomains"`
 	WaitReason      string            `json:"waitReason"`
+	// WaitDetail names the hosts behind a host_waking or wake_blocked reason.
+	WaitDetail string `json:"waitDetail,omitempty"`
 }
 
 func NewAdmissionDiagnostics(pools []core.RunnerPool, hosts []core.Host, workers []core.Worker, demand map[string]AdmissionDemand, fairness bool, now time.Time) AdmissionDiagnostics {
@@ -116,7 +118,7 @@ func (d AdmissionDiagnostics) waitReason(pool core.RunnerPool, row *PoolAdmissio
 	return "none"
 }
 
-// A draining or scheduling-disabled host with a fresh heartbeat that would
+// A draining, disabled or scheduled-off host with a fresh heartbeat that would
 // otherwise accept the pool is a temporary operator pause, not a mismatch.
 // Paused hosts contribute no domain capacity, so test against their own.
 func (d AdmissionDiagnostics) hasPausedCompatibleHost(pool core.RunnerPool) bool {
@@ -124,11 +126,11 @@ func (d AdmissionDiagnostics) hasPausedCompatibleHost(pool core.RunnerPool) bool
 		return false
 	}
 	for _, h := range d.hosts {
-		paused := h.SchedulingDisabled || h.State == core.HostDraining
+		paused := h.SchedulingDisabled || h.Unavailable != nil || h.State == core.HostDraining
 		if !paused || d.now.Sub(h.LastSeenAt) >= time.Minute {
 			continue
 		}
-		h.SchedulingDisabled, h.State = false, core.HostOnline
+		h.SchedulingDisabled, h.Unavailable, h.State = false, nil, core.HostOnline
 		if HostRejectionReasonWithCapacity(h, pool, core.Resources{}, h.Capacity) == "" {
 			return true
 		}

@@ -76,7 +76,10 @@ label to a workflow accepting arbitrary fork commits.
   Generic tag inputs reserve that namespace. Operators cannot change the
   flag, and it survives agent heartbeats. A flag
   alone never certifies a host: no provider attests isolation yet.
-- The egress name is a policy reference. It installs no firewall rules.
+- An `untrusted-*` egress name is a policy reference. It installs no firewall
+  rules. The enforced `internet-only` profile is for trusted Docker pools and
+  cannot be used here; see
+  [Docker network profiles](providers/docker.md#network-profiles).
   Neither VM provider verifies the network and process limits today. The
   controller refuses discovery and JIT, the scheduler reports zero compatible
   hosts and every provider rejects untrusted commands, even with the host tag.

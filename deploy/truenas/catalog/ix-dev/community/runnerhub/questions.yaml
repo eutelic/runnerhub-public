@@ -159,7 +159,7 @@ questions:
       attrs:
         - variable: enabled
           label: Send Fleet Alerts to a Webhook
-          description: Notifies an HTTPS endpoint or ntfy topic when a fleet alert persists, and again when it resolves.
+          description: Notifies an HTTPS endpoint, ntfy topic, or Slack or Discord channel when a fleet alert persists, and again when it resolves.
           schema:
             type: boolean
             default: false
@@ -184,6 +184,10 @@ questions:
                 description: JSON
               - value: ntfy
                 description: ntfy
+              - value: slack
+                description: Slack
+              - value: discord
+                description: Discord
         - variable: token
           label: Access Token
           description: Optional. Sent as an Authorization Bearer header.

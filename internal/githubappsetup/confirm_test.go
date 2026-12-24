@@ -40,8 +40,12 @@ func postConfirm(m *Manager, form url.Values, cookie *http.Cookie) *httptest.Res
 }
 
 func shortenLockWait(t *testing.T) {
+	setLockWait(t, 50*time.Millisecond)
+}
+
+func setLockWait(t *testing.T, wait time.Duration) {
 	old := saveLockWait
-	saveLockWait = 50 * time.Millisecond
+	saveLockWait = wait
 	t.Cleanup(func() { saveLockWait = old })
 }
 
@@ -277,8 +281,11 @@ func TestExpiredLinkStillConfirms(t *testing.T) {
 
 // Whichever comes first wins: never a new link and an App from the old one.
 func TestIssueAndSaveAreSerialized(t *testing.T) {
+	// Exercise lock ordering, not the CLI timeout while the winner syncs files.
+	setLockWait(t, 30*time.Second)
+	gh := newFakeGitHub(t)
 	for i := 0; i < 30; i++ {
-		m, dir := newTestManager(t, newFakeGitHub(t), nil)
+		m, dir := newTestManager(t, gh, nil)
 		form, cookie, _ := awaitConfirm(t, m, withToken(issue(t, dir, time.Now())))
 		var wg sync.WaitGroup
 		var issueErr error

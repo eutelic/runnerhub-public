@@ -140,3 +140,36 @@ func TestStuckJobsEndpointIsReadOnlyHistory(t *testing.T) {
 		t.Fatalf("POST = %d, want 405", w.Code)
 	}
 }
+
+func TestInfraRetriesEndpointIsReadOnlyHistory(t *testing.T) {
+	svc, db := setupScaleJITTestService(t)
+	for _, e := range []core.AuditEvent{{Actor: "admin", Action: "x"}, {Actor: store.InfraRetryActor, Action: "infra_retry_decision", Result: "skipped"}} {
+		if err := db.AppendAudit(t.Context(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got struct {
+		Mode   string
+		Events []core.AuditEvent
+	}
+	get := func() {
+		t.Helper()
+		w := httptest.NewRecorder()
+		svc.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/infra-retries", nil))
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
+			t.Fatalf("%d %s", w.Code, w.Body)
+		}
+	}
+	if get(); got.Mode != "off" || len(got.Events) != 1 || got.Events[0].Result != "skipped" {
+		t.Fatalf("got %+v", got)
+	}
+	svc.InfraRetryMode = "retry"
+	if get(); got.Mode != "retry" {
+		t.Fatalf("mode = %q", got.Mode)
+	}
+	w := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/infra-retries", nil))
+	if w.Code != 405 {
+		t.Fatalf("POST = %d, want 405", w.Code)
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/githubauth"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/images"
+	"github.com/eutelic/runnerhub/internal/infraretry"
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
 	"github.com/eutelic/runnerhub/internal/mcpaccess"
 	"github.com/eutelic/runnerhub/internal/policy"
@@ -40,6 +41,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // Host schedules need time zones; the image has no zoneinfo files.
 )
 
 var version = "dev"
@@ -97,7 +99,8 @@ func main() {
 	if !appSetupMode {
 		githubBrowser = newGitHubBrowserAuth(appClientID, clientSecret, appSlug, publicURL, dbPath, appDir, dashboardApp, queueTokens)
 	}
-	allowed := allowedImages()
+	allowed, err := allowedImages()
+	must(err)
 	var cacheStore *cachepkg.Store
 	if root := os.Getenv("RUNNERHUB_CACHE_DIR"); root != "" {
 		cacheStore = &cachepkg.Store{Root: root, MaxBytes: int64Env("RUNNERHUB_CACHE_MAX_OBJECT_BYTES", 8<<30)}
@@ -114,6 +117,7 @@ func main() {
 	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth, apiKeys)
 	if githubBrowser != nil {
 		githubBrowser.SetAdminAuthorizer(adminKeyAuthorizer(authm))
+		githubBrowser.SetAccessAuditor(apihttp.AuditGitHubAccess(st))
 	}
 	var appSetup *githubappsetup.Manager
 	if appSetupMode {
@@ -153,11 +157,14 @@ func main() {
 			}
 		}()
 	}
+	svc.WakeTimeout = durationEnv("RUNNERHUB_WAKE_TIMEOUT", core.DefaultWakeTimeout)
+	svc.AutoWakeCooldown = durationEnv("RUNNERHUB_AUTO_WAKE_COOLDOWN", core.DefaultAutoWakeCooldown)
 	svc.AdmissionFairness = boolEnv("RUNNERHUB_ADMISSION_FAIRNESS", false)
 	hub.SetResultHandler(svc.HandleAgentResult)
 	// Deferred after st.Close, so it runs first.
 	defer startAlertWebhook(ctx, svc, st, publicURL)()
 	go svc.RunFleetAlertMonitor(ctx, time.Minute)
+	go svc.RunAutoWake(ctx)
 	go backups.Run(ctx, st)
 	go svc.RunWorkerQueueBackfill(ctx)
 	go svc.RunInstallationRecovery(ctx)
@@ -177,6 +184,8 @@ func main() {
 		AuditMaxRows:          retentionCapEnv("RUNNERHUB_AUDIT_MAX_ROWS", store.DefaultAuditMaxRows),
 		DeleteResultRetention: retentionDaysEnv("RUNNERHUB_DELETE_RESULT_RETENTION_DAYS", 90),
 		DeleteResultMaxRows:   retentionCapEnv("RUNNERHUB_DELETE_RESULT_MAX_ROWS", store.DefaultDeleteResultMaxRows),
+
+		JobDiagnosticsRetention: retentionDaysEnv("RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS", 14),
 	}
 	go func() {
 		if err := rec.Run(ctx); err != nil && ctx.Err() == nil {
@@ -198,6 +207,7 @@ func main() {
 	}
 	// Deferred after the store's close, so it runs first.
 	defer startStuckJobWatchdog(ctx, st, gh, svc)()
+	defer startInfraRetryWatchdog(ctx, st, gh, svc)()
 	addr := env("RUNNERHUB_HTTP_ADDR", "127.0.0.1:8080")
 	certFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_CERT_FILE"))
 	keyFile := strings.TrimSpace(os.Getenv("RUNNERHUB_TLS_KEY_FILE"))
@@ -576,14 +586,19 @@ func noGitHubAppConfigured(values ...string) bool {
 	return true
 }
 
-func allowedImages() map[string]struct{} {
+// allowedImages returns the runner images that pools may use. The policy engine
+// takes an empty list to mean any image, so a value that names none is refused.
+func allowedImages() (map[string]struct{}, error) {
 	allowed := map[string]struct{}{}
 	for _, x := range strings.Split(env("RUNNERHUB_ALLOWED_IMAGES", images.DefaultRunnerImage), ",") {
 		if x = strings.TrimSpace(x); x != "" {
 			allowed[x] = struct{}{}
 		}
 	}
-	return allowed
+	if len(allowed) == 0 {
+		return nil, errors.New("RUNNERHUB_ALLOWED_IMAGES names no image: list at least one, or remove the setting to use the built-in runner image")
+	}
+	return allowed, nil
 }
 
 // newGitHubBackend builds the GitHub App backed clients, or returns nils when
@@ -707,33 +722,61 @@ func startStuckJobWatchdog(ctx context.Context, st *store.SQLite, gh githubrunne
 	}
 	svc.StuckJobMode = cfg.Mode
 	log.Printf("stuck-job watchdog enabled in %s mode; %d repositories allow run retries", cfg.Mode, len(cfg.Repositories))
+	return runWatchdog(ctx, "stuck-job watchdog", wd.Run)
+}
+
+// startInfraRetryWatchdog starts re-running jobs that failed because their host
+// or worker was lost, in the mode set by RUNNERHUB_INFRA_RETRY. The returned
+// function stops it and waits, as for startStuckJobWatchdog.
+func startInfraRetryWatchdog(ctx context.Context, st *store.SQLite, gh githubrunner.Backend, svc *apihttp.Service) func() {
+	cfg, err := infraretry.ParseConfig(os.Getenv)
+	must(err)
+	if cfg.Mode == stuckjobs.ModeOff {
+		return func() {}
+	}
+	runs, ok := gh.(infraretry.GitHub)
+	if !ok {
+		log.Printf("infrastructure retries disabled: GitHub App is not configured")
+		return func() {}
+	}
+	wd := &infraretry.Watchdog{Store: st, GitHub: runs, DryRun: cfg.Mode == stuckjobs.ModeDryRun, Repositories: cfg.Repositories}
+	svc.InfraRetryMode = cfg.Mode
+	log.Printf("infrastructure retries enabled in %s mode; %d repositories allow re-runs", cfg.Mode, len(cfg.Repositories))
+	return runWatchdog(ctx, "infrastructure retry watchdog", wd.Run)
+}
+
+// runWatchdog runs a watchdog in the background. The returned function stops it
+// and waits until it has saved its state.
+func runWatchdog(ctx context.Context, name string, run func(context.Context) error) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := wd.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("stuck-job watchdog stopped: %v", err)
+		if err := run(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("%s stopped: %v", name, err)
 		}
 	}()
-	wait := waitAfterStop(ctx, done, "stuck-job watchdog")
+	wait := waitAfterStop(ctx, done, name)
 	return func() {
 		cancel()
 		wait()
 	}
 }
 
-// startAlertWebhook starts outbound fleet alert delivery if
-// RUNNERHUB_ALERT_WEBHOOK_URL is set. After ctx ends, the returned function
+// startAlertWebhook starts outbound fleet alert delivery if a destination is
+// set by RUNNERHUB_ALERT_WEBHOOK_URL or RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS. After ctx ends, the returned function
 // waits until the last delivery result is saved; the store must stay open.
 func startAlertWebhook(ctx context.Context, svc *apihttp.Service, st store.Store, publicURL string) func() {
-	cfg, enabled, err := alertwebhook.ConfigFromEnv(publicURL)
+	cfgs, err := alertwebhook.ConfigFromEnv(publicURL)
 	must(err)
-	if !enabled {
+	if len(cfgs) == 0 {
 		return func() {}
 	}
-	notifier, err := alertwebhook.New(cfg, st)
+	notifier, err := alertwebhook.New(cfgs, st)
 	must(err)
-	log.Printf("alert webhook enabled: %s endpoint, minimum severity %s, delay %s", notifier.Format(), notifier.MinSeverity(), notifier.Delay())
+	for _, to := range notifier.Destinations() {
+		log.Printf("alert webhook %s enabled: %s format, minimum severity %s, delay %s", to.DisplayName(), to.Format(), to.MinSeverity(), notifier.Delay())
+	}
 	svc.AlertNotifier = notifier
 	done := make(chan struct{})
 	go func() {

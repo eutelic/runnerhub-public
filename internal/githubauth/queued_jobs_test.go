@@ -50,6 +50,7 @@ func queuedJobsTestManager(t *testing.T, private bool, transport http.RoundTripp
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	s := session{Login: "octouser", Token: "user-token", CSRF: "csrf",
 		ExpiresAt: time.Now().Add(time.Hour)}
 	m.sessions["sid"] = s
@@ -318,10 +319,10 @@ func TestQueuedJobsChecksKnownInstallationActionsPermissionBeforeAnyNetworkRead(
 		return &http.Response{StatusCode: 500, Header: make(http.Header),
 			Body: io.NopCloser(strings.NewReader("unexpected request")), Request: req}, nil
 	}))
-	entry := m.repositoriesCache["octouser"]
+	entry := m.repositoriesCache["login:octouser"]
 	entry.Items[0].PermissionsKnown = true
 	entry.Items[0].ActionsPermission = ""
-	m.repositoriesCache["octouser"] = entry
+	m.repositoriesCache["login:octouser"] = entry
 	_, err := m.QueuedJobs(r, "eutelic/private")
 	var classified *QueueInspectionError
 	if !errors.As(err, &classified) || classified.Code != "github-installation-actions-permission" ||

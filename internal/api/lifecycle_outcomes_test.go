@@ -455,6 +455,40 @@ func TestProviderVanishedBeforeJobStartedIsWorded(t *testing.T) {
 	}
 }
 
+// The infrastructure-retry watchdog uses these times as proof that a worker was
+// gone before its host came back.
+func TestInspectionsRecordWhenTheWorkerWasSeen(t *testing.T) {
+	inspect := func(t *testing.T, wk core.Worker, state core.WorkerState) core.Worker {
+		t.Helper()
+		st := openOutcomeStore(t)
+		if err := st.UpsertWorker(t.Context(), wk); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Service{Store: st}).HandleAgentResult(t.Context(), "host-1", agent.CommandResult{WorkerID: wk.ID, OK: true,
+			State: &provider.WorkerState{State: state}}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.GetWorker(t.Context(), wk.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for _, state := range []core.WorkerState{core.WorkerReady, core.WorkerCompleted, core.WorkerFailed} {
+		if got := inspect(t, outcomeWorker(core.WorkerBusy), state); got.ProviderSeenAt.IsZero() || !got.ProviderGoneAt.IsZero() {
+			t.Errorf("%s: seen %v, gone %v", state, got.ProviderSeenAt, got.ProviderGoneAt)
+		}
+	}
+	if got := inspect(t, outcomeWorker(core.WorkerBusy), core.WorkerDeleted); !got.ProviderSeenAt.IsZero() || got.ProviderGoneAt.IsZero() || !got.ProviderGoneBeforeCleanup {
+		t.Errorf("absent: %+v", got)
+	}
+	reported := outcomeWorker(core.WorkerCompleted)
+	reported.JobResult = "failed"
+	if got := inspect(t, reported, core.WorkerDeleted); !got.ProviderGoneAt.IsZero() || !got.ProviderGoneBeforeCleanup {
+		t.Errorf("absent after the job's result: %+v", got)
+	}
+}
+
 func TestVanishedWorkerWithFailedDeleteStillRecordsJobOutcome(t *testing.T) {
 	ctx := context.Background()
 	st := openOutcomeStore(t)

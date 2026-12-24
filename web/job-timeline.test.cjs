@@ -100,6 +100,26 @@ test('job lookup distinguishes workers in update order and keeps unmatched callb
   assert.match(lines(root,'li').at(-1),/audit #24, job 9001, runner runner-other/);
 });
 
+test('job diagnostics show exit metadata and log text without interpreting it',()=>{
+  const log='[2026-11-04 12:00:00Z ERR  JobDispatcher] <img src=x onerror=alert(1)>';
+  const root=render(doc,{...timeline,events:[],jobDiagnostics:{trigger:'job-process-crashed',capturedAt:'2026-11-04T12:00:09Z',
+    runner:{status:'exited',exitCode:0,finishedAt:'2026-11-04T12:00:04Z'},dind:{status:'running',finishedAt:'0001-01-01T00:00:00Z'},
+    runnerLog:log,workerLog:'worker tail',truncated:true}});
+  assert.deepEqual(lines(root,'summary'),['Runner diagnostics: job process crashed (older lines omitted)']);
+  assert.deepEqual(lines(root,'pre'),[log,'worker tail']);
+  const text=lines(root,'p').join('\n');
+  assert.match(text,/Runner container: exited · exit code 0 · finished 2026-11-04T12:00:04Z/);
+  assert.match(text,/Docker-in-Docker container: running$/m);
+  assert.match(text,/the job could have changed it\. Treat it as evidence, not proof\..*check for remaining secrets before sharing/);
+});
+
+test('dropped diagnostics say why and a viewer response shows nothing',()=>{
+  const root=render(doc,{...timeline,events:[],jobDiagnostics:{trigger:'oom-killed',runner:{status:'exited',exitCode:137,oomKilled:true},dropped:'redaction-failed'}});
+  assert.deepEqual(lines(root,'pre'),[]);
+  assert.match(lines(root,'p').join('\n'),/Log tails were discarded: redaction failed\./);
+  assert.doesNotMatch(lines(render(doc,timeline),'summary').join(),/Runner diagnostics/);
+});
+
 test('an unmatched callback alone does not create a worker attempt',()=>{
   const note='No RunnerHub worker is recorded for this job. It may still be queued in GitHub.';
   const root=renderJob(doc,{jobId:'9001',attempts:[],note,uncorrelatedEvents:[

@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 290" role="img" aria-labelledby="t d">
+<title id="t">Installing RunnerHub on TrueNAS SCALE</title>
+<desc id="d">Ten steps: create a GitHub App, run preflight-host.sh, check-images.sh and prepare-compose.sh, install via YAML in TrueNAS Apps, run verify.sh, sign in with GitHub in the RunnerHub dashboard, select repositories, connect, then use runs-on: runnerhub in a workflow.</desc>
+<defs><linearGradient id="brand" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#34d399"/></linearGradient></defs>
+<style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e8edf3}.m{fill:#8f9ba8}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.pill{fill:#141a21;stroke:#2a323d;stroke-width:1.5}.wire{fill:none;stroke:#3b4654;stroke-width:1.5}.on{opacity:0;animation-duration:16s;animation-iteration-count:infinite;animation-timing-function:ease-out}@keyframes s0{0%,4%{opacity:0}6%,94%{opacity:1}97%,100%{opacity:0}}.s0{animation-name:s0}@keyframes s1{0%,12%{opacity:0}14%,94%{opacity:1}97%,100%{opacity:0}}.s1{animation-name:s1}@keyframes s2{0%,20%{opacity:0}22%,94%{opacity:1}97%,100%{opacity:0}}.s2{animation-name:s2}@keyframes s3{0%,28%{opacity:0}30%,94%{opacity:1}97%,100%{opacity:0}}.s3{animation-name:s3}@keyframes s4{0%,36%{opacity:0}38%,94%{opacity:1}97%,100%{opacity:0}}.s4{animation-name:s4}@keyframes s5{0%,44%{opacity:0}46%,94%{opacity:1}97%,100%{opacity:0}}.s5{animation-name:s5}@keyframes s6{0%,52%{opacity:0}54%,94%{opacity:1}97%,100%{opacity:0}}.s6{animation-name:s6}@keyframes s7{0%,60%{opacity:0}62%,94%{opacity:1}97%,100%{opacity:0}}.s7{animation-name:s7}@keyframes s8{0%,68%{opacity:0}70%,94%{opacity:1}97%,100%{opacity:0}}.s8{animation-name:s8}@keyframes s9{0%,76%{opacity:0}78%,94%{opacity:1}97%,100%{opacity:0}}.s9{animation-name:s9}@media (prefers-reduced-motion:reduce){.on{animation:none;opacity:1}}</style>
+<rect x="1" y="1" width="958" height="288" rx="16" fill="#0b0f14" stroke="#2a323d" stroke-width="2"/>
+<text class="m" x="480" y="34" text-anchor="middle" font-size="12" letter-spacing="2">TRUENAS SCALE, FROM AN EMPTY DATASET TO A FIRST JOB</text>
+<path class="wire" d="M856 142V166H104V190"/><path class="on s5" d="M856 142V166H104V190" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="20" y="78" width="168" height="64" rx="12"/>
+<rect class="on s0" x="20" y="78" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="42" cy="110" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="42" y="114" text-anchor="middle" font-size="11">1</text>
+<g class="on s0"><circle cx="42" cy="110" r="11" fill="url(#brand)"/><path d="M37 110l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="60" y="107" font-size="12" font-weight="600">Create GitHub App</text><text class="m" x="60" y="125" font-size="11">github.com</text></g>
+<path class="wire" d="M188 110h20"/><path class="on s1" d="M188 110h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="208" y="78" width="168" height="64" rx="12"/>
+<rect class="on s1" x="208" y="78" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="230" cy="110" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="230" y="114" text-anchor="middle" font-size="11">2</text>
+<g class="on s1"><circle cx="230" cy="110" r="11" fill="url(#brand)"/><path d="M225 110l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="mono" x="248" y="107" font-size="10.5" font-weight="600">preflight-host.sh</text><text class="m" x="248" y="125" font-size="11">NAS shell</text></g>
+<path class="wire" d="M376 110h20"/><path class="on s2" d="M376 110h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="396" y="78" width="168" height="64" rx="12"/>
+<rect class="on s2" x="396" y="78" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="418" cy="110" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="418" y="114" text-anchor="middle" font-size="11">3</text>
+<g class="on s2"><circle cx="418" cy="110" r="11" fill="url(#brand)"/><path d="M413 110l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="mono" x="436" y="107" font-size="10.5" font-weight="600">check-images.sh</text><text class="m" x="436" y="125" font-size="11">NAS shell</text></g>
+<path class="wire" d="M564 110h20"/><path class="on s3" d="M564 110h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="584" y="78" width="168" height="64" rx="12"/>
+<rect class="on s3" x="584" y="78" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="606" cy="110" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="606" y="114" text-anchor="middle" font-size="11">4</text>
+<g class="on s3"><circle cx="606" cy="110" r="11" fill="url(#brand)"/><path d="M601 110l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="mono" x="624" y="107" font-size="10.5" font-weight="600">prepare-compose.sh</text><text class="m" x="624" y="125" font-size="11">NAS shell</text></g>
+<path class="wire" d="M752 110h20"/><path class="on s4" d="M752 110h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="772" y="78" width="168" height="64" rx="12"/>
+<rect class="on s4" x="772" y="78" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="794" cy="110" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="794" y="114" text-anchor="middle" font-size="11">5</text>
+<g class="on s4"><circle cx="794" cy="110" r="11" fill="url(#brand)"/><path d="M789 110l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="812" y="107" font-size="12" font-weight="600">Install via YAML</text><text class="m" x="812" y="125" font-size="11">TrueNAS Apps</text></g>
+<g><rect class="pill" x="20" y="190" width="168" height="64" rx="12"/>
+<rect class="on s5" x="20" y="190" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="42" cy="222" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="42" y="226" text-anchor="middle" font-size="11">6</text>
+<g class="on s5"><circle cx="42" cy="222" r="11" fill="url(#brand)"/><path d="M37 222l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="mono" x="60" y="219" font-size="10.5" font-weight="600">verify.sh</text><text class="m" x="60" y="237" font-size="11">NAS shell</text></g>
+<path class="wire" d="M188 222h20"/><path class="on s6" d="M188 222h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="208" y="190" width="168" height="64" rx="12"/>
+<rect class="on s6" x="208" y="190" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="230" cy="222" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="230" y="226" text-anchor="middle" font-size="11">7</text>
+<g class="on s6"><circle cx="230" cy="222" r="11" fill="url(#brand)"/><path d="M225 222l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="248" y="219" font-size="12" font-weight="600">Sign in with GitHub</text><text class="m" x="248" y="237" font-size="11">dashboard</text></g>
+<path class="wire" d="M376 222h20"/><path class="on s7" d="M376 222h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="396" y="190" width="168" height="64" rx="12"/>
+<rect class="on s7" x="396" y="190" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="418" cy="222" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="418" y="226" text-anchor="middle" font-size="11">8</text>
+<g class="on s7"><circle cx="418" cy="222" r="11" fill="url(#brand)"/><path d="M413 222l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="436" y="219" font-size="12" font-weight="600">Pick repositories</text><text class="m" x="436" y="237" font-size="11">dashboard</text></g>
+<path class="wire" d="M564 222h20"/><path class="on s8" d="M564 222h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="584" y="190" width="168" height="64" rx="12"/>
+<rect class="on s8" x="584" y="190" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="606" cy="222" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="606" y="226" text-anchor="middle" font-size="11">9</text>
+<g class="on s8"><circle cx="606" cy="222" r="11" fill="url(#brand)"/><path d="M601 222l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="624" y="219" font-size="12" font-weight="600">Connect</text><text class="m" x="624" y="237" font-size="11">dashboard</text></g>
+<path class="wire" d="M752 222h20"/><path class="on s9" d="M752 222h20" fill="none" stroke="#34d399" stroke-width="2"/>
+<g><rect class="pill" x="772" y="190" width="168" height="64" rx="12"/>
+<rect class="on s9" x="772" y="190" width="168" height="64" rx="12" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+<circle cx="794" cy="222" r="11" fill="#0b0f14" stroke="#3b4654"/><text class="m" x="794" y="226" text-anchor="middle" font-size="11">10</text>
+<g class="on s9"><circle cx="794" cy="222" r="11" fill="url(#brand)"/><path d="M789 222l4 4 7-8" fill="none" stroke="#06261c" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text class="mono" x="812" y="219" font-size="10.5" font-weight="600">runs-on: runnerhub</text><text class="m" x="812" y="237" font-size="11">your workflow</text></g>
+</svg>

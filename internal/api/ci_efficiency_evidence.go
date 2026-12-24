@@ -3,13 +3,11 @@ package api
 import (
 	"fmt"
 	"net/url"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/eutelic/runnerhub/internal/ciaudit"
-	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -273,100 +271,4 @@ func ciAdvisorySuggestedFix(detectorID string) string {
 	default:
 		return ""
 	}
-}
-
-// criticalPathSavings computes how much shorter a measured execution path
-// would be if jobs proven fully avoidable had not run. It reports nothing
-// unless the run's graph, every job duration, and at least one whole-job
-// provable finding are available, so compute savings are never presented as
-// latency savings.
-func criticalPathSavings(run store.CIWorkflowRun, workers []core.Worker, findings []ciEfficiencyFindingDetail) (*float64, []string) {
-	if len(run.ExecutionGraph) == 0 || run.ExecutionPath == nil {
-		return nil, nil
-	}
-	// Retry metadata may arrive after the path was persisted. As in the
-	// reconciler, even an incomplete retry can claim a measured REST job.
-	var attempt []core.Worker
-	otherJobs := make(map[int64]bool)
-	seenWorkers := make(map[string]bool)
-	for _, worker := range workers {
-		if worker.WorkflowRunID != run.RunID {
-			continue
-		}
-		if worker.WorkflowRunAttempt != run.Attempt {
-			if id, err := strconv.ParseInt(strings.TrimSpace(worker.RESTJobID()), 10, 64); err == nil && id > 0 {
-				otherJobs[id] = true
-			}
-			continue
-		}
-		if worker.ID == "" || seenWorkers[worker.ID] {
-			return nil, nil
-		}
-		seenWorkers[worker.ID] = true
-		attempt = append(attempt, worker)
-	}
-	for _, worker := range attempt {
-		if id, err := strconv.ParseInt(strings.TrimSpace(worker.RESTJobID()), 10, 64); err == nil && otherJobs[id] {
-			return nil, nil
-		}
-	}
-	durations, ok := ciaudit.AttemptJobDurations(attempt)
-	if !ok {
-		return nil, nil
-	}
-	jobs, nodeByName, ok := ciaudit.MatchExecutionGraph(run.ExecutionGraph, durations)
-	if !ok {
-		return nil, nil
-	}
-	removable := avoidableNodes(attempt, nodeByName, findings)
-	if len(removable) == 0 {
-		return nil, nil
-	}
-	report, err := ciaudit.AnalyzeCriticalPath(jobs, removable)
-	// The API displays the persisted path alongside these savings. A later
-	// worker correction can invalidate that baseline between reconciliations.
-	path := run.ExecutionPath
-	if err != nil || path.JobCount != len(jobs) || path.Seconds != report.TotalSeconds || !slices.Equal(path.JobIDs, report.Path) {
-		return nil, nil
-	}
-	ids := make([]string, 0, len(removable))
-	for id := range removable {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return &report.PotentialSavingsSeconds, ids
-}
-
-// avoidableNodes returns graph nodes whose every execution is covered end to
-// end by a provable finding.
-func avoidableNodes(workers []core.Worker, nodeByName map[string]string, findings []ciEfficiencyFindingDetail) map[string]bool {
-	covered := map[string]bool{}
-	for _, finding := range findings {
-		if ciaudit.SavingsKind(finding.Class) == "provable" {
-			for _, worker := range workers {
-				if worker.ID == finding.JobID && !finding.Interval.Start.After(worker.StartedAt) && !finding.Interval.End.Before(worker.CompletedAt) {
-					covered[worker.ID] = true
-				}
-			}
-		}
-	}
-	executions := map[string]int{}
-	avoidable := map[string]int{}
-	for _, worker := range workers {
-		node, ok := nodeByName[strings.TrimSpace(worker.JobName)]
-		if !ok {
-			continue
-		}
-		executions[node]++
-		if covered[worker.ID] {
-			avoidable[node]++
-		}
-	}
-	out := map[string]bool{}
-	for node, count := range executions {
-		if count > 0 && avoidable[node] == count {
-			out[node] = true
-		}
-	}
-	return out
 }

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" role="img" aria-labelledby="t d">
+<title id="t">How RunnerHub runs one GitHub Actions job</title>
+<desc id="d">A queued job is picked up by the RunnerHub listener over an outbound connection. The scheduler chooses a host, the agent on that host starts an ephemeral worker with a short-lived JIT configuration, the worker registers with GitHub, runs the one job and is deleted.</desc>
+<defs>
+<linearGradient id="brand" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#34d399"/></linearGradient>
+<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+</defs>
+<style>text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e8edf3}.m{fill:#8f9ba8}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.box{fill:#141a21;stroke:#2a323d;stroke-width:1.5}.row{fill:#0b0f14;stroke:#2a323d}.wire{fill:none;stroke:#3b4654;stroke-width:1.5;stroke-dasharray:4 6}.a{animation-duration:14s;animation-iteration-count:infinite;animation-timing-function:ease-in-out}@keyframes job{0%,3%{opacity:0}6%,92%{opacity:1}95%,100%{opacity:0}}@keyframes queued{0%,3%{opacity:0}5%,56%{opacity:1}58%,100%{opacity:0}}@keyframes running{0%,58%{opacity:0}60%,78%{opacity:1}80%,100%{opacity:0}}@keyframes done{0%,80%{opacity:0}83%,92%{opacity:1}95%,100%{opacity:0}}@keyframes pa{0%,10%{opacity:0}11%,22%{opacity:1}23%,100%{opacity:0}}@keyframes pb{0%,40%{opacity:0}41%,50%{opacity:1}51%,100%{opacity:0}}@keyframes pc{0%,57%{opacity:0}58%,66%{opacity:1}67%,100%{opacity:0}}@keyframes g1{0%,20%{opacity:0}22%,30%{opacity:1}32%,100%{opacity:0}}@keyframes g2{0%,30%{opacity:0}32%,40%{opacity:1}42%,100%{opacity:0}}@keyframes g3{0%,38%{opacity:0}40%,50%{opacity:1}52%,100%{opacity:0}}@keyframes g4{0%,48%{opacity:0}50%,58%{opacity:1}60%,100%{opacity:0}}@keyframes arc{0%,56%{opacity:0}58%,80%{opacity:1}82%,100%{opacity:0}}@keyframes worker{0%,52%{opacity:0}56%,84%{opacity:1}88%,100%{opacity:0}}@keyframes bar{0%,58%{transform:scaleX(0)}78%,100%{transform:scaleX(1)}}@keyframes c1{0%,2%{opacity:0}4%,20%{opacity:1}22%,100%{opacity:0}}@keyframes c2{0%,22%{opacity:0}24%,36%{opacity:1}38%,100%{opacity:0}}@keyframes c3{0%,38%{opacity:0}40%,50%{opacity:1}52%,100%{opacity:0}}@keyframes c4{0%,52%{opacity:0}54%,76%{opacity:1}78%,100%{opacity:0}}@keyframes c5{0%,78%{opacity:0}80%,95%{opacity:1}97%,100%{opacity:0}}@keyframes pulse{0%,100%{opacity:.35}50%{opacity:1}}.job{opacity:0;animation-name:job}.queued{opacity:0;animation-name:queued}.running{opacity:0;animation-name:running}.done{opacity:0;animation-name:done}.pa{opacity:0;animation-name:pa}.pb{opacity:0;animation-name:pb}.pc{opacity:0;animation-name:pc}.g1{opacity:0;animation-name:g1}.g2{opacity:0;animation-name:g2}.g3{opacity:0;animation-name:g3}.g4{opacity:0;animation-name:g4}.arc{opacity:0;animation-name:arc}.worker{opacity:0;animation-name:worker}.c1{opacity:0;animation-name:c1}.c2{opacity:0;animation-name:c2}.c3{opacity:0;animation-name:c3}.c4{opacity:0;animation-name:c4}.c5{opacity:0;animation-name:c5}.bar{transform:scaleX(0);transform-origin:704px 0;animation-name:bar;animation-timing-function:linear}.live{animation:pulse 2s ease-in-out infinite}@media (prefers-reduced-motion:reduce){.a,.live{animation:none}.job,.running,.worker,.arc,.c4{opacity:1}.bar{transform:scaleX(.6)}}</style>
+<rect x="1" y="1" width="958" height="438" rx="16" fill="#0b0f14" stroke="#2a323d" stroke-width="2"/>
+<text class="m" x="480" y="30" text-anchor="middle" font-size="12" letter-spacing="2">ONE JOB, START TO FINISH</text>
+<text class="a c1" x="480" y="58" text-anchor="middle" font-size="17" font-weight="600">A job is queued for <tspan class="mono" fill="#5eead4">runs-on: runnerhub</tspan></text><text class="a c2" x="480" y="58" text-anchor="middle" font-size="17" font-weight="600">The listener picks it up over an outbound connection. No webhook, no public endpoint.<tspan class="mono" fill="#5eead4"></tspan></text><text class="a c3" x="480" y="58" text-anchor="middle" font-size="17" font-weight="600">The scheduler picks a host with room. Its agent gets a short-lived JIT config.<tspan class="mono" fill="#5eead4"></tspan></text><text class="a c4" x="480" y="58" text-anchor="middle" font-size="17" font-weight="600">An ephemeral worker starts, registers with GitHub and runs that one job.<tspan class="mono" fill="#5eead4"></tspan></text><text class="a c5" x="480" y="58" text-anchor="middle" font-size="17" font-weight="600">Done. The worker is deleted by its exact ID, and the host is clean again.<tspan class="mono" fill="#5eead4"></tspan></text>
+
+<!-- wires -->
+<path class="wire" d="M232 210H330"/><path class="wire" d="M570 210H668"/>
+<path class="wire" d="M798 330C798 404 132 404 132 310"/>
+<path class="a arc" d="M798 330C798 404 132 404 132 310" fill="none" stroke="url(#brand)" stroke-width="2"/>
+<text class="m" x="281" y="196" text-anchor="middle" font-size="11">outbound poll</text>
+<text class="m" x="619" y="196" text-anchor="middle" font-size="11">agent dials out</text>
+<text class="m" x="465" y="412" text-anchor="middle" font-size="11">runner registers and takes the job</text>
+
+<!-- GitHub -->
+<rect class="box" x="32" y="110" width="200" height="200" rx="12"/>
+<text x="52" y="142" font-size="15" font-weight="600">GitHub Actions</text>
+<text class="m mono" x="52" y="164" font-size="12">runs-on: runnerhub</text>
+<rect class="row" x="48" y="184" width="168" height="54" rx="8" stroke-dasharray="4 5"/>
+<g class="a job">
+ <rect x="48" y="184" width="168" height="54" rx="8" fill="#141a21" stroke="#3b4654"/>
+ <text x="62" y="207" font-size="13" font-weight="600">build #128</text>
+ <g class="a queued"><circle cx="66" cy="223" r="4" fill="#d29922"/><text x="78" y="227" font-size="12" fill="#d29922">queued</text></g>
+ <g class="a running"><circle class="live" cx="66" cy="223" r="4" fill="#58a6ff"/><text x="78" y="227" font-size="12" fill="#58a6ff">running on your host</text></g>
+ <g class="a done"><path d="M61 223l4 4 7-8" fill="none" stroke="#3fb950" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="78" y="227" font-size="12" fill="#3fb950">passed</text></g>
+</g>
+<text class="m" x="52" y="270" font-size="11">Holds the queue and the logs.</text>
+<text class="m" x="52" y="286" font-size="11">Never reaches into your network.</text>
+
+<!-- Control plane -->
+<rect class="box" x="330" y="90" width="240" height="240" rx="12"/>
+<rect x="330" y="90" width="240" height="4" rx="2" fill="url(#brand)"/>
+<text x="350" y="124" font-size="15" font-weight="600">RunnerHub control plane</text>
+<text class="m" x="350" y="144" font-size="11">The GitHub App key stays in here.</text>
+<g font-size="13">
+ <rect class="row" x="346" y="160" width="208" height="40" rx="8"/><rect class="a g1" x="346" y="160" width="208" height="40" rx="8" fill="none" stroke="#5eead4" stroke-width="2" filter="url(#glow)"/><text x="360" y="185">Scale-set listener</text>
+ <rect class="row" x="346" y="210" width="208" height="40" rx="8"/><rect class="a g2" x="346" y="210" width="208" height="40" rx="8" fill="none" stroke="#5eead4" stroke-width="2" filter="url(#glow)"/><text x="360" y="235">Scheduler</text>
+ <rect class="row" x="346" y="260" width="208" height="40" rx="8"/><rect class="a g3" x="346" y="260" width="208" height="40" rx="8" fill="none" stroke="#5eead4" stroke-width="2" filter="url(#glow)"/><text x="360" y="285">JIT runner config</text>
+</g>
+
+<!-- Host -->
+<rect class="box" x="668" y="90" width="260" height="240" rx="12"/>
+<text x="688" y="124" font-size="15" font-weight="600">Your NAS or server</text>
+<rect class="row" x="688" y="140" width="220" height="40" rx="8"/><rect class="a g4" x="688" y="140" width="220" height="40" rx="8" fill="none" stroke="#5eead4" stroke-width="2" filter="url(#glow)"/>
+<circle class="live" cx="704" cy="160" r="4" fill="#3fb950"/><text x="716" y="165" font-size="13">RunnerHub agent</text>
+<rect x="688" y="196" width="220" height="114" rx="8" fill="none" stroke="#2a323d" stroke-dasharray="4 5"/>
+<text class="m" x="798" y="258" text-anchor="middle" font-size="11">no worker, nothing idle</text>
+<g class="a worker">
+ <rect x="688" y="196" width="220" height="114" rx="8" fill="#10261d" stroke="#34d399" stroke-width="1.5"/>
+ <text x="704" y="222" font-size="13" font-weight="600">Ephemeral worker</text>
+ <text class="m mono" x="704" y="242" font-size="11">JIT config only, one job</text>
+ <rect x="704" y="262" width="188" height="8" rx="4" fill="#0b0f14"/>
+ <rect class="a bar" x="704" y="262" width="188" height="8" rx="4" fill="url(#brand)"/>
+ <g class="a running"><text class="mono" x="704" y="294" font-size="11" fill="#58a6ff">go test ./...</text></g>
+ <g class="a done"><text class="mono" x="704" y="294" font-size="11" fill="#3fb950">ok, cleaning up</text></g>
+</g>
+
+<!-- packets -->
+<circle class="a pa" r="6" fill="#d29922" filter="url(#glow)"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1;0.22;1" keyPoints="0;0;1;1" path="M232 210H330"/></circle>
+<circle class="a pb" r="6" fill="#5eead4" filter="url(#glow)"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4;0.5;1" keyPoints="0;0;1;1" path="M570 210H668"/></circle>
+<circle class="a pc" r="6" fill="#5eead4" filter="url(#glow)"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.57;0.66;1" keyPoints="0;0;1;1" path="M798 330C798 404 132 404 132 310"/></circle>
+</svg>

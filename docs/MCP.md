@@ -54,13 +54,13 @@ client calls the API.
 | `runnerhub_pool_health` | Eligible capacity, scheduler blockers, and measured seven-day queue delays, with sample coverage. |
 | `runnerhub_scale_sets` | Listener state, last heartbeat, and heartbeat freshness. |
 | `runnerhub_list_workers` | Paginated history filtered by repository, pool, host, state, or UTC date range. |
-| `runnerhub_get_worker` | Exact worker lookup, lifecycle timestamps, GitHub links, and sanitized startup signals. |
+| `runnerhub_get_worker` | Exact worker lookup, lifecycle timestamps, GitHub links, and sanitized startup signals. With operator access, also [job failure diagnostics](DIAGNOSTICS.md#job-failure-diagnostics) if the host keeps them. |
 | `runnerhub_check_github_access` | Check repository access and each pool’s configured GitHub App installation for Actions:read, with pagination. |
 | `runnerhub_get_job_diagnostics` | Match one worker to its exact GitHub job and failed steps; includes bounded, redacted pre-job provider evidence. Workflow logs are not fetched. |
 | `runnerhub_get_host_diagnostics` | Inspect provider capabilities, fixed GitHub/GHCR TCP checks, capacity accounting, recent startup failures, and pool fit for a host. |
 | `runnerhub_host_resource_audit` | Read the latest Docker inventory and cleanup verdict per host. Pass `host` to select a host ID or exact name. |
 | `runnerhub_validate_pool` | Check pool configuration and host eligibility, optionally requiring capabilities such as GPU, KVM, or microVM. |
-| `runnerhub_ci_efficiency` | CI runtime, resource usage and waste findings, queue delay, and coverage for a repository over 7, 30, or 90 days. `coverage.gaps` lists each blind spot (blocking first) with its fix, `hotspots` ranks workflow jobs by runner time, and `rightsizing` compares reserved CPU/RAM with measured use. |
+| `runnerhub_ci_efficiency` | CI runtime, resource usage and waste findings, queue delay, and coverage for a repository over 7, 30, or 90 days. `coverage.gaps` lists each blind spot (blocking first) with its fix, `criticalPath` reports the [wall-clock effect](DIAGNOSTICS.md#ci-efficiency-compute-and-pipeline-savings) of provably avoidable work apart from its compute savings, `hotspots` ranks workflow jobs by runner time, and `rightsizing` compares reserved CPU/RAM with measured use. |
 | `runnerhub_latency` | Queue-to-start latency p50/p90/p95/p99 per pool and repository over 7, 30 and 90 days, split into lifecycle stages, with evidence coverage and the top bottleneck stage. Pass `poolId`, `repository`, or `window` to narrow it. |
 | `runnerhub_deployer_status` | Read the standalone TrueNAS deployer URL, bootstrap status, outdated reasons, locally inferred capabilities, and recent deployment results when available. |
 | `runnerhub_live_queue` | Sample live GitHub Actions jobs, requested labels, matching pool candidates, and observed listener or capacity blockers. |
@@ -171,7 +171,7 @@ already queued GitHub Actions job.
 ### Approving a worker start
 
 The `approval_url` opens **MCP connections** at
-`/mcp/connections?worker_approval=<id>`. Sign in as a RunnerHub administrator (if
+`/mcp/connections?worker_approval=<id>`. Sign in as the RunnerHub owner (if
 you are signed out and GitHub sign-in is enabled, opening the link redirects
 through GitHub sign-in and back to that request).
 The page shows the device, pool, repository, workflow, whether the repository is

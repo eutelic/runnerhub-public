@@ -48,8 +48,8 @@ func (b removalBudget) spend(ctx context.Context, call func(context.Context) err
 	return call(ctx)
 }
 
-// tryRemoval puts a runner behind all others for the next attempt, so that one
-// that keeps failing cannot use up every pass.
+// tryRemoval puts a runner last in its group for the next attempt.
+// Named idle runners still go before unnamed ones.
 func (s *scaler) tryRemoval(id int64) {
 	if s.removalTried == nil {
 		s.removalTried = map[int64]int{}
@@ -150,13 +150,38 @@ func (s *scaler) settleRemoval(ctx context.Context, r registration, worker worke
 	return false
 }
 
-// retireIdleWorkers removes up to excess idle workers, oldest first. Workers
-// whose removal is still unsettled are part of that number.
-func (s *scaler) retireIdleWorkers(ctx context.Context, workers []workerResponse, excess, maxAgeSeconds int, budget removalBudget) {
-	now := time.Now()
+// retireIdleWorkers removes up to excess idle workers: those that the control
+// plane named first, whatever their age, then the oldest. Workers whose removal
+// is still unsettled are part of that number.
+func (s *scaler) retireIdleWorkers(ctx context.Context, workers []workerResponse, named []retireRunner, excess, maxAgeSeconds int, budget removalBudget) {
 	detail := "scale-set desired capacity decreased"
 	if maxAgeSeconds > 0 {
 		detail = "scale-set runner exceeded maximum idle age"
+	}
+	s.retireWorkers(ctx, workers, named, excess, maxAgeSeconds, detail, budget)
+}
+
+// retireOutdatedWorkers removes the idle workers that the control plane names,
+// whatever the current demand, because their network profile is too loose for
+// the pool. They are replaced like any other missing runner. It returns the
+// workers that the rest of the pass still has to consider.
+func (s *scaler) retireOutdatedWorkers(ctx context.Context, workers []workerResponse, ids []string, budget removalBudget) []workerResponse {
+	outdated := func(w workerResponse) bool { return idleWorker(w) && slices.Contains(ids, w.ID) }
+	idle := slices.DeleteFunc(slices.Clone(workers), func(w workerResponse) bool { return !outdated(w) })
+	s.retireWorkers(ctx, idle, nil, len(idle), 0, "network profile of the pool became stricter", budget)
+	return slices.DeleteFunc(slices.Clone(workers), func(w workerResponse) bool {
+		return outdated(w) && !s.journal.has(w.GitHubRunnerID)
+	})
+}
+
+func (s *scaler) retireWorkers(ctx context.Context, workers []workerResponse, named []retireRunner, excess, maxAgeSeconds int, detail string, budget removalBudget) {
+	now := time.Now()
+	// 0 sorts before 1.
+	unnamed := func(w workerResponse) int {
+		if slices.Contains(named, retireRunner{WorkerID: w.ID, GitHubRunnerID: w.GitHubRunnerID}) {
+			return 0
+		}
+		return 1
 	}
 	candidates := make([]workerResponse, 0)
 	for _, worker := range workers {
@@ -168,18 +193,22 @@ func (s *scaler) retireIdleWorkers(ctx context.Context, workers []workerResponse
 			continue
 		}
 		since := worker.RegisteredAt
-		if maxAgeSeconds == 0 || (!since.IsZero() && int64(now.Sub(since)/time.Second) >= int64(maxAgeSeconds)) {
+		if maxAgeSeconds == 0 || unnamed(worker) == 0 || (!since.IsZero() && int64(now.Sub(since)/time.Second) >= int64(maxAgeSeconds)) {
 			candidates = append(candidates, worker)
 		}
 	}
 	slices.SortStableFunc(candidates, func(a, b workerResponse) int {
-		return cmp.Or(cmp.Compare(s.removalTried[a.GitHubRunnerID], s.removalTried[b.GitHubRunnerID]), idleSince(a).Compare(idleSince(b)))
+		return cmp.Or(cmp.Compare(unnamed(a), unnamed(b)), cmp.Compare(s.removalTried[a.GitHubRunnerID], s.removalTried[b.GitHubRunnerID]), idleSince(a).Compare(idleSince(b)))
 	})
 	for _, worker := range candidates {
 		if excess <= 0 || ctx.Err() != nil || !budget.allows(1) {
 			return
 		}
-		if s.retireIdleWorker(ctx, worker, detail, budget) {
+		why := detail
+		if unnamed(worker) == 0 {
+			why = "scale-set runner's host takes no new work"
+		}
+		if s.retireIdleWorker(ctx, worker, why, budget) {
 			excess--
 		}
 	}

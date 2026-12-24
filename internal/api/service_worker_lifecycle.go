@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/agent"
+	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 	"github.com/eutelic/runnerhub/internal/telemetry"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,6 +30,8 @@ func (s *Service) handleSpecialAgentResult(ctx context.Context, hostID string, r
 		return true, s.handleHostPortProbeResult(ctx, rec, hostID, res)
 	case agent.CommandHostDiagnostics:
 		return true, s.handleHostDiagnosticsResult(ctx, rec, hostID, res)
+	case agent.CommandWakeHost:
+		return true, s.handleWakeHostResult(ctx, rec, hostID, res)
 	}
 	return false, nil
 }
@@ -82,7 +86,7 @@ func (s *Service) handleInspectUnavailable(ctx context.Context, hostID string, w
 		failing := next.InspectFailures >= maxConsecutiveInspectFailures
 		if failing {
 			next.State = core.WorkerFailed
-			next.FailureReason = truncate(fmt.Sprintf("provider inspection failed %d consecutive times: %s", next.InspectFailures, res.SafeError))
+			next.FailureReason = truncate(fmt.Sprintf(core.InspectionLostReasonPrefix+"%d consecutive times: %s", next.InspectFailures, res.SafeError))
 			next.FailedAt = now
 		}
 		saved, err := s.Store.UpdateWorkerIfUnchanged(ctx, wk, next)
@@ -173,6 +177,7 @@ func (s *Service) applyAgentWorkerResult(ctx context.Context, hostID string, wk 
 		return s.handleInspectUnavailable(ctx, hostID, wk, res, now)
 	}
 	wk.UpdatedAt = now
+	recordJobDiagnostics(&wk, res.JobDiagnostics, now)
 	if res.OK && res.State != nil {
 		wk.InspectFailures = 0
 		wk.LastInspectFailureCommandID = ""
@@ -211,6 +216,37 @@ func (s *Service) applyAgentWorkerResult(ctx context.Context, hostID string, wk 
 	return nil
 }
 
+// recordJobDiagnostics keeps the first usable capture for a worker that was
+// given a job. A later delete result can replace a capture without logs.
+func recordJobDiagnostics(wk *core.Worker, d *core.JobDiagnostics, now time.Time) {
+	if d == nil || wk.JobDiagnostics != nil && (wk.JobDiagnostics.Dropped == "" || d.Dropped != "") {
+		return
+	}
+	if !d.JobProcessSeen && wk.StartedAt.IsZero() && wk.State != core.WorkerBusy {
+		return
+	}
+	kept := *d
+	if !kept.Valid() {
+		kept = core.JobDiagnostics{Trigger: core.JobDiagnosticsRunnerLost}
+		if slices.Contains([]string{core.JobDiagnosticsNonZeroExit, core.JobDiagnosticsOOMKilled, core.JobDiagnosticsDinDExited, core.JobDiagnosticsWorkerCrashed}, d.Trigger) {
+			kept.Trigger = d.Trigger
+		}
+		kept.Drop(core.JobDiagnosticsRejected)
+	}
+	// Whole seconds keep the stored text sortable for retention.
+	kept.CapturedAt = now.UTC().Truncate(time.Second)
+	wk.JobDiagnostics = &kept
+}
+
+// visibleJobDiagnostics returns a worker's capture only to operators and
+// administrators. Redaction cannot recognize every secret.
+func visibleJobDiagnostics(ctx context.Context, wk core.Worker) *core.JobDiagnostics {
+	if !auth.PrincipalFrom(ctx).AtLeast(auth.RoleOperator) {
+		return nil
+	}
+	return wk.JobDiagnostics
+}
+
 func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult, now time.Time) (terminal, absentBeforeCleanup bool) {
 	if res.Handle != nil {
 		if core.CanTransitionWorker(wk.State, core.WorkerStarting) {
@@ -224,6 +260,9 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 		}
 	}
 	if res.State != nil {
+		if res.State.State != core.WorkerDeleted {
+			wk.ProviderSeenAt = now
+		}
 		terminalSample := res.State.State == core.WorkerCompleted || res.State.State == core.WorkerFailed
 		recordWorkerUsage(wk, res.State.Usage, now, (wk.State == core.WorkerBusy && wk.CompletedAt.IsZero()) || (terminalSample && !wk.StartedAt.IsZero()))
 		preJob := wk.StartedAt.IsZero() && wk.State != core.WorkerBusy && wk.State != core.WorkerCompleted
@@ -365,6 +404,9 @@ func applyProviderAbsent(wk *core.Worker, now time.Time) bool {
 	// Kept separately from FailureReason, which a later cleanup error may
 	// overwrite, so a matching listener completion can still record the job.
 	wk.ProviderGoneBeforeCleanup = true
+	if wk.JobResult == "" {
+		wk.ProviderGoneAt = now
+	}
 	wk.CleanupOutcome = core.CleanupOutcomeAlreadyGone
 	wk.CleanupError = ""
 	wk.CleanupRetry = nil
@@ -683,9 +725,10 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 	candidate.Resources.CPUMillis = rec.Recommended.CPUMillis
 	candidate.Resources.MemoryBytes = rec.Recommended.MemoryBytes
 	// Use admission's placement-domain capacity (not one agent's raw report)
-	// so a learned size is never saved that the scheduler cannot place.
+	// so a learned size is never saved that the scheduler cannot place. A host
+	// that is only closed by its schedule can run it later.
 	fits := false
-	for _, decision := range scheduler.EvaluateHosts(hosts, nil, candidate) {
+	for _, decision := range scheduler.EvaluateHosts(core.IgnoreAvailability(hosts), nil, candidate) {
 		if decision.Reason == "" {
 			fits = true
 			break

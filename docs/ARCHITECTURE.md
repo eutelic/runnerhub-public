@@ -87,6 +87,57 @@ To catch two agents on one machine (for example a Docker agent and a native KVM 
 
 Set `RUNNERHUB_MACHINE_FINGERPRINT_DISABLED=true` to report nothing. The control plane keeps at most one hash per source and never returns hashes from its API; clients see only derived findings. The evidence is agent-reported and unverified. Live (online or draining) hosts that share a fingerprint form a group; if any source has more than one hash anywhere in the group (for example a bridge host linking two hosts with different DMI UUIDs), the whole group is ambiguous and is not reported. If the group spans more than one placement domain, the control plane raises the `shared_machine_placement_domain` fleet alert and adds `sharedMachine` to `GET /api/v1/hosts`. Nothing changes until an admin calls `POST /api/v1/hosts/shared-machines/{group}/placement-domain` (body `{}` for the suggested ID, or `{"placementDomainId":"..."}`), or uses the Compute panel button. The suggested ID reuses a member's explicit domain only when no host outside the group uses it; otherwise it is derived from the group's host IDs, skipping any ID another host uses, so separate groups never get the same suggestion. The call runs as one store write transaction: it re-reads hosts (with stored fingerprints) and live workers, re-derives the group from its ID (404 if it no longer exists), refuses (409) any domain used by a host outside the group or any move that would leave a domain still shared with outside hosts holding workers or reservations, and then moves all members or none. Enrollments, heartbeats and reservations commit entirely before (and are seen) or after (and are accounted under the new domains). Omit `placementDomainId` to let the server choose the suggestion inside the transaction. Heartbeats never change a stored placement domain; only host PATCH and this action do. Also set `RUNNERHUB_PLACEMENT_DOMAIN_ID` on each agent so the domain survives re-enrollment. A cloned VM image can share `/etc/machine-id`; regenerate it instead of grouping.
 
+## Host availability schedules and maintenance windows
+
+An operator can restrict when a host takes new work, on the Hosts page (**Capacity and scheduling settings**) or through the API. A host with neither setting is always available.
+
+```
+PUT /api/v1/hosts/{id}/availability-schedule
+{"timeZone":"Europe/Berlin","windows":[{"days":["mon","tue","wed","thu","fri"],"start":"22:00","end":"06:00"}]}
+
+PUT /api/v1/hosts/{id}/maintenance-window
+{"start":"2027-01-09T20:00:00Z","end":"2027-01-09T23:00:00Z","reason":"Replace a disk"}
+```
+
+`DELETE` on the same path removes the setting. A host has at most one maintenance window; saving another replaces it, and it takes precedence over the schedule.
+
+- Schedule times are wall-clock times in the given IANA time zone. An `end` before `start` is on the next day, and `24:00` is midnight at the end of the day. Windows may touch but not overlap.
+- When clocks go forward, a skipped time counts as the moment of the change; a window that lies entirely in the skipped hour does not open that day. When clocks go back, a repeated time counts at its first occurrence, so a window across the change lasts an hour longer. For example, when clocks move from midnight back to 23:00, a `23:30-24:00` window lasts 90 minutes.
+- When a host becomes unavailable, running jobs finish and no worker, including a warm one, is created there. The controller names the idle runners on that host, and the listener removes them once they are not needed for assigned jobs; warm runners on other hosts stay, and the reserve is rebuilt on hosts that are available. A job that GitHub assigns to an idle runner before it is retired still runs.
+- The host stays `online` and raises no alert. If it goes offline during its maintenance window, the offline alert waits until the window ends; a weekly schedule does not hold that alert back. Backdating a new or existing window leaves earlier outages visible. Extending an active window or editing its reason keeps planned downtime covered. Its free capacity is left out of the capacity advertised to GitHub. Pool health and placement errors give the schedule or maintenance window as the reason, and `GET /api/v1/hosts` adds `unavailable` with `kind`, `reason` and `until`.
+
+Runner profiles can be saved while their only matching host is closed; the response then has a `notice`. The setting applies to one agent: another agent on the same machine keeps taking work.
+
+The store evaluates both settings each time it reads a host; the result is never saved.
+
+## Wake-on-LAN
+
+An admin records a host's MAC address and the host whose agent wakes it. An operator can then wake the host while it is offline, and with `autoWake` queued jobs can too. See [Waking a sleeping host](SELF_HOSTING.md#waking-a-sleeping-host) for the setup.
+
+```
+PUT /api/v1/hosts/{id}/wake-settings
+{"mac":"00:11:22:aa:bb:cc","viaHostId":"<host-id>","autoWake":false}
+
+DELETE /api/v1/hosts/{id}/wake-settings
+
+POST /api/v1/hosts/{id}/wake
+```
+
+- The wake request queues a `wake-host` command for the sending agent and answers `202`. The command carries only the MAC address. The agent sends a fixed magic packet to UDP port 9 on the broadcast addresses of its own interfaces, so the control plane cannot use it to send anything else.
+- `wakeAttempt` on the host holds the latest request, and `GET /api/v1/hosts` adds `wakeState` (`waking` or `failed`). The host's next heartbeat clears both. An error from the agent, including an agent too old to know the command, fails the attempt at once.
+- The command does not wait for creates or deletes on the sending host: agents receive and run it alongside them, like an inspection.
+- An agent that collects the command more than two minutes late does not get it, so a host is not woken long after the request.
+
+Automatic wake is experimental and runs in the control plane, apart from admission:
+
+- GitHub only assigns jobs up to the capacity a pool advertises, and a sleeping host is never part of it. A listener's target therefore misses most jobs that wait for a sleeping host. The listener also reports GitHub's `totalAvailableJobs` in its status, as `jobs.available` with `jobs.ageSeconds`, the time since GitHub last answered its poll. GitHub sends statistics only with a message, so an empty poll confirms the last ones.
+- A pool needs more workers if there are more available jobs than runners without one, or if its target exceeds its workers, and no awake host fits the next worker. Runners on an offline host that never had a job don't count as supply. Admission still counts them towards the pool's limit and the host's resources, so the planner does too: such a runner serves one job if its own host is woken, and otherwise only takes up room. Without a count from the last 3 minutes and a ready listener, the need is unknown and nothing is woken. An older listener never sends the count. A listener whose report is refused with `400`, as an older control plane does with the unknown field, repeats it without `jobs`.
+- It is not verified against GitHub that a scale set with a capacity of 0 gets a message when a job becomes available, or that such a job is in the count. It is also unknown whether an empty poll really confirms the last count: if GitHub sends no message when an available job is cancelled, the old count stays current. The host is then woken for nothing, and the cooldown and the limit of 3 attempts contain it. GitHub's documentation doesn't say.
+- A planner places the missing workers on sleeping hosts with the scheduler's own rules, treating their last report as current. It fills hosts that are already waking before it picks another. The plan reserves nothing, and nothing in it reaches admission or the advertised capacity.
+- An automatic wake uses the same attempt, command, timeout and alert as a manual one. The host's conditions are checked again when the attempt is stored. `wakeAttempt.reason` says why, and `wakeAttempt.autoAttempts` counts automatic attempts. When the host reports in, `lastAutoWake` takes over the reason and, as `attempts`, the count. The count is reset when a worker on the host first shows that a job started, from a scale event or the reconciler's poll, or when the wake settings are saved. Placing a worker or waking the host by hand is not enough. A host that is offline with a count above 0 woke for nothing. The cooldown and the limit therefore survive a restart.
+- `wokeAt` is when a host last reported in after a wake request. The [stuck-job watchdog](STUCK_JOB_RETRIES.md) doesn't call a job stuck for 10 minutes after that if its pool has room only because of the host.
+- The outcome appears as the pool's [wait reason](ADMISSION_FAIRNESS.md#reading-admission-diagnostics).
+
 ## Security decisions for MVP
 
 - Private/trusted repositories only.

@@ -7,14 +7,16 @@ import (
 
 // FleetAlert is a durable observation of one stable fleet condition.
 type FleetAlert struct {
-	ID                string    `json:"id"`
-	Title             string    `json:"title"`
-	Detail            string    `json:"detail"`
-	Href              string    `json:"href"`
-	Severity          string    `json:"severity"`
-	Cause             string    `json:"cause"`
-	AffectedType      string    `json:"affectedType,omitempty"`
-	AffectedID        string    `json:"affectedId,omitempty"`
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	Detail       string `json:"detail"`
+	Href         string `json:"href"`
+	Severity     string `json:"severity"`
+	Cause        string `json:"cause"`
+	AffectedType string `json:"affectedType,omitempty"`
+	AffectedID   string `json:"affectedId,omitempty"`
+	// AffectedName is the display name of the affected host or pool, if known.
+	AffectedName      string    `json:"affectedName,omitempty"`
 	Repository        string    `json:"repository,omitempty"`
 	State             string    `json:"state"`
 	FirstSeenAt       time.Time `json:"firstSeenAt"`
@@ -85,8 +87,12 @@ const (
 // FleetAlertDelivery is one outbound notification. Alert is a snapshot, so
 // every retry sends the same content under the same ID.
 type FleetAlertDelivery struct {
-	ID            string     `json:"id"`
-	IncidentID    string     `json:"incidentId"`
+	ID         string `json:"id"`
+	IncidentID string `json:"incidentId"`
+	// Destination names the receiver. Each one has its own events and its own
+	// record of what was announced. Empty is the one set by
+	// RUNNERHUB_ALERT_WEBHOOK_URL, as in rows from before there were several.
+	Destination   string     `json:"destination,omitempty"`
 	Event         string     `json:"event"`
 	State         string     `json:"state"`
 	Alert         FleetAlert `json:"alert"`
@@ -114,29 +120,37 @@ const (
 // transaction; none may be held open across an HTTP request.
 //
 // The caller states what should be announced now, from the latest sample. The
-// store alone knows what was announced: it keeps a small record per incident,
-// apart from the pending events and the prunable history.
+// store alone knows what was announced: it keeps a small record per incident
+// and destination, apart from the pending events and the prunable history.
 type FleetAlertDeliveryStore interface {
-	// SaveFleetAlertIncident saves an open alert and makes event the only open
-	// event waiting to be sent for it. Nil withdraws any. An event whose
-	// severity was already announced is not queued again; a critical one may
-	// repeat after FleetAlertCriticalRepeat if the severity rose again since.
-	SaveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, event *FleetAlertDelivery) error
+	// SaveFleetAlertIncident saves an open alert and makes events, at most one
+	// per destination, the only open events waiting to be sent for it. None
+	// withdraws all. An event whose severity was already announced to its
+	// destination is not queued again; a critical one may repeat after
+	// FleetAlertCriticalRepeat if the severity rose again since.
+	SaveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, events []FleetAlertDelivery) error
 	// ResolveFleetAlertIncident saves a closed alert, withdraws its waiting open
-	// events, and queues event only if an open event may have been received.
-	ResolveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, event *FleetAlertDelivery) error
-	// ClaimFleetAlertDelivery takes the next due event and pushes its next
-	// attempt to retryAt, so a crash mid-request leads to a retry. Events of one
-	// incident are claimed strictly in order.
-	ClaimFleetAlertDelivery(ctx context.Context, now, retryAt time.Time) (FleetAlertDelivery, bool, error)
+	// events, and queues each of events only if its destination may have
+	// received an open event.
+	ResolveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, events []FleetAlertDelivery) error
+	// ClaimFleetAlertDelivery takes the destination's next due event and pushes
+	// its next attempt to retryAt, so a crash mid-request leads to a retry.
+	// Events of one incident are claimed strictly in order.
+	ClaimFleetAlertDelivery(ctx context.Context, destination string, now, retryAt time.Time) (FleetAlertDelivery, bool, error)
 	// FinishFleetAlertDelivery records an attempt. An event withdrawn during the
 	// request stays withdrawn unless it was delivered. If an open event was
 	// definitely rejected, a resolve waiting on it alone is withdrawn too.
 	FinishFleetAlertDelivery(ctx context.Context, delivery FleetAlertDelivery) error
 	// PruneFleetAlertDeliveries removes one bounded batch of finished events
-	// beyond the newest keep, and returns its size. Pending events and the
-	// records of open incidents are never removed.
+	// beyond the newest keep, and returns its size. Pending events, the last
+	// finished event of each destination and the records of open incidents are
+	// never removed.
 	PruneFleetAlertDeliveries(ctx context.Context, now time.Time, keep int) (int, error)
-	// LastFleetAlertDelivery returns the most recently attempted event.
-	LastFleetAlertDelivery(ctx context.Context) (FleetAlertDelivery, error)
+	// LastFleetAlertDelivery returns the destination's most recently attempted
+	// event.
+	LastFleetAlertDelivery(ctx context.Context, destination string) (FleetAlertDelivery, error)
+	// ExpireFleetAlertDeliveries cancels events that were due before cutoff and
+	// wait for a destination not in configured. Newer ones stay, because the
+	// destination may be missing by mistake.
+	ExpireFleetAlertDeliveries(ctx context.Context, configured []string, cutoff time.Time) error
 }

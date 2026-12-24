@@ -25,6 +25,12 @@ function poolConcurrencyBlocker(pool,workers,health){
   }
   return detail;
 }
+// Pools without the setting are open, which is the stored default.
+function poolEgressPolicy(pool){return pool?.egressPolicy||'open'}
+function poolEgressText(pool){
+  const allow=pool?.egressAllow||[];
+  return poolEgressPolicy(pool)+(allow.length?' + '+allow.join(', '):'');
+}
 function poolHostBlocker(capacity){
   if(!capacity)return 'Host eligibility unavailable; check Diagnostics.';
   return capacity.bottleneck==='no_compatible_host'?(capacity.reason||'No compatible online host'):'';
@@ -109,6 +115,8 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
   const listeners=new Map((statuses||[]).map(s=>[s.poolId,s]));
   const runtimes=new Map((runtimeHealth||[]).map(s=>[s.poolId,s]));
   const progressByWorker=new Map((progress||[]).map(p=>[p.workerId,p]));
+  const egress=document.getElementById('pool-egress');
+  if(egress&&!egress.innerHTML)egress.innerHTML=egressFields(null);
   const rows=(pools||[]).map(p=>{
     const r=recommendationByPool.get(p.id);
     const listenerStatus=listeners.get(p.id);
@@ -129,6 +137,7 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
     // have one; keep the claim precise but quiet.
     const diagnosis=blocker?esc(blocker):'<span class="muted" title="No known host eligibility blocker">None known</span>';
     const conflicts=runtimes.get(p.id)?.routingConflicts||[];
+    const outdated=runtimes.get(p.id)?.outdatedEgressWorkers?.length||0;
     const orgRepos=p.scope?.kind==='organization'?orgPoolRepositories(p):null;
     const scopeText=orgRepos?esc(repoName(p))+' <span class="muted">('+orgRepos.length+' eligible '+(orgRepos.length===1?'repository':'repositories')+')</span>':esc(repoName(p));
     const routing=conflicts.length?'<div class="runner-conflict"><strong>Ambiguous routing:</strong> '+esc(conflicts.join(', '))+' matches both a shared organization pool and a dedicated repository pool on the same label.</div>':'';
@@ -138,13 +147,14 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
       '<td>'+esc(r?.capacity?String(r.capacity.activeWorkers??'—')+' / '+p.maxConcurrency:'—')+
         '<div class="muted">'+esc(poolWorkerCounts(capacity))+'</div></td>'+
       '<td>'+esc(cpuCores(p.resources?.cpuMillis))+' CPU · '+esc(gib(p.resources?.memoryBytes))+' GiB</td>'+
+      '<td>'+esc(poolEgressText(p))+(outdated?'<div class="runner-conflict">'+outdated+' idle '+(outdated===1?'runner still has':'runners still have')+' the previous, less strict network access. The listener replaces them. If this stays, update the runnerhub-scaleset image.</div>':'')+'</td>'+
       '<td>'+poolWarmSettings(p,r)+'</td>'+
       '<td>'+esc(poolRecentQueueText(r?.latencies?.recentQueue))+'</td>'+
       '<td>'+esc(bottleneckLabel(r?.capacity?.bottleneck))+'</td>'+
       '<td class="pool-diagnosis'+(blocker?' has-blocker':'')+'">'+diagnosis+routing+'</td></tr>';
   }).join('');
   const summary=(pools||[]).length
-    ? '<div class="table-wrap pool-status-table"><table><thead><tr><th>Repository</th><th>Runner label</th><th>Listener</th><th>Runtime</th><th>Active / limit</th><th>Configured budget</th><th>Warm runners</th><th>Queue p95 (7d) · samples</th><th>Bottleneck</th><th>Host diagnosis</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+    ? '<div class="table-wrap pool-status-table"><table><thead><tr><th>Repository</th><th>Runner label</th><th>Listener</th><th>Runtime</th><th>Active / limit</th><th>Configured budget</th><th>Network</th><th>Warm runners</th><th>Queue p95 (7d) · samples</th><th>Bottleneck</th><th>Host diagnosis</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
     : '<div class="empty">No runner pools configured. Connect a repository to create one.</div>';
   const advanced='<details class="pool-advanced"><summary data-focus-key="pools-advanced-summary">Advanced pool metrics and resource learning</summary>'+tab(pools,[
     ['Repository',x=>repoName(x)],['Class',x=>runnerClass(x)],
@@ -189,7 +199,8 @@ async function createPool(){
       isolation:document.getElementById('isolation').value,
       resources:{cpuMillis:Math.round(cpu*1000),memoryBytes:Math.round(memory*1073741824),diskBytes:21474836480},
       minIdle,maxConcurrency,runnerGroupId:Number(document.getElementById('group').value),
-      image:document.getElementById('image').value
+      image:document.getElementById('image').value,
+      ...readEgress(document.getElementById('pool-egress'))
     };
     await j('/api/v1/pools',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     message('Pool created.','success');refresh();

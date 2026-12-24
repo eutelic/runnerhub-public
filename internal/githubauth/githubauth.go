@@ -29,6 +29,7 @@ const (
 	sessionsFileName  = "github-sessions.json"
 	// OwnerFileName records the GitHub login that owns this RunnerHub. The
 	// dashboard GitHub App setup pre-creates it for the setup administrator.
+	// OwnerIDFileName pins that account's user ID at its first sign-in.
 	OwnerFileName             = "github-owner"
 	apiVersion                = "2026-03-10"
 	persistentSessionLifetime = 90 * 24 * time.Hour
@@ -75,6 +76,7 @@ type Manager struct {
 	bindingDir     string
 	requireBinding bool
 	authorizeAdmin func(string) bool
+	auditAccess    func(AccessEvent)
 
 	mu       sync.Mutex
 	states   map[string]loginState
@@ -86,6 +88,11 @@ type Manager struct {
 	refreshing     map[string]*refreshFlight
 	refreshBackoff map[string]time.Time
 	persistDirty   bool
+	// pinRetryAt spaces attempts to pin the owner's user ID from a session.
+	pinRetryAt time.Time
+	// background counts goroutines that outlive the request that started
+	// them, so tests can wait before their state directory is removed.
+	background sync.WaitGroup
 
 	discoveryMu          sync.Mutex
 	installationsCache   map[string]installationCacheEntry
@@ -117,11 +124,27 @@ type session struct {
 	ExpiresAt        time.Time `json:"expiresAt"`
 	TokenExpiresAt   time.Time `json:"tokenExpiresAt,omitempty"`
 	RefreshExpiresAt time.Time `json:"refreshExpiresAt,omitempty"`
+	// GrantID names the access grant this session depends on. Empty means the
+	// owner's session. UserID is always set for granted sessions; it is zero
+	// in owner sessions from before access grants existed.
+	GrantID string `json:"grantId,omitempty"`
+	UserID  int64  `json:"userId,omitempty"`
+
+	// In-memory state of a granted session; see checkAccess. It is not
+	// persisted, so a restart checks membership again.
+	accessCheckedAt time.Time
+	accessRetryAt   time.Time
+	accessFlight    *refreshFlight
+	accessGen       uint64    // counts token refreshes; outdates running checks
+	role            auth.Role // set only on the copy checkAccess returns
 }
 
 type persistedSessions struct {
 	Version  int                `json:"version"`
 	Sessions map[string]session `json:"sessions"`
+	// Granted sessions are stored apart: RunnerHub versions without grants
+	// treat every entry in Sessions as an administrator.
+	Granted map[string]session `json:"grantedSessions,omitempty"`
 }
 
 type oauthTokens struct {
@@ -190,6 +213,9 @@ type Status struct {
 	User          string `json:"user,omitempty"`
 	CSRF          string `json:"csrf,omitempty"`
 	InstallURL    string `json:"installUrl,omitempty"`
+	// Owner is true for the RunnerHub owner; Role is the session's role.
+	Owner bool   `json:"owner,omitempty"`
+	Role  string `json:"role,omitempty"`
 }
 
 func New(c Config) (*Manager, error) {
@@ -326,13 +352,25 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "github login failed", http.StatusBadGateway)
 		return
 	}
-	login, err := m.githubLogin(r, tokens.AccessToken)
+	user, err := m.githubIdentity(r.Context(), tokens.AccessToken)
 	if err != nil {
 		http.Error(w, "github identity lookup failed", http.StatusBadGateway)
 		return
 	}
+	login := user.Login
 	claimToken := m.claimCookie(r)
-	grant, err := m.ownershipFor(login, claimToken)
+	grant, err := m.ownershipFor(login, user.ID, claimToken)
+	var owned *ownedError
+	if errors.As(err, &owned) {
+		// Someone else is the recorded owner: only an access grant admits
+		// this account. Any other ownership error stays a refusal.
+		if access, checked, ok := m.signInGrant(r.Context(), tokens.AccessToken, user); ok {
+			if m.finishLogin(w, r, session{Login: login, UserID: user.ID, GrantID: access.ID, accessCheckedAt: checked}, tokens, pending) {
+				m.recordAccess(AccessEvent{Login: login, Action: "access_sign_in", GrantID: access.ID, Detail: access.describe()})
+			}
+			return
+		}
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -341,14 +379,16 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 		// Becoming owner is irreversible and the GitHub account may not be
 		// the one the operator expects: show it and require a CSRF-protected
 		// confirmation before anything is recorded or any session issued.
-		m.askOwnerConfirmation(w, login, tokens, pending)
+		m.askOwnerConfirmation(w, user, tokens, pending)
 		return
 	}
-	m.finishLogin(w, r, login, tokens, pending)
+	m.finishLogin(w, r, session{Login: login, UserID: user.ID}, tokens, pending)
 }
 
-// finishLogin creates the browser session for an authorized login.
-func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login string, tokens oauthTokens, pending loginState) {
+// finishLogin creates the browser session for an authorized login. s says who
+// it is for; the tokens and expiry are filled in here. It reports whether the
+// session was created.
+func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, s session, tokens oauthTokens, pending loginState) bool {
 	if m.claimCookie(r) != "" {
 		// The claim is single-use; never leave the token in the browser.
 		m.clearScopedCookie(w, ownerclaim.CookieName)
@@ -356,12 +396,12 @@ func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login stri
 	sid, err := randomToken(32)
 	if err != nil {
 		http.Error(w, "could not create session", http.StatusInternalServerError)
-		return
+		return false
 	}
 	csrf, err := randomToken(24)
 	if err != nil {
 		http.Error(w, "could not create session", http.StatusInternalServerError)
-		return
+		return false
 	}
 	expiresAt := time.Now().Add(persistentSessionLifetime)
 	if !tokens.RefreshExpiresAt.IsZero() && tokens.RefreshExpiresAt.Before(expiresAt) {
@@ -369,10 +409,8 @@ func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login stri
 	} else if tokens.RefreshToken == "" && !tokens.AccessExpiresAt.IsZero() && tokens.AccessExpiresAt.Before(expiresAt) {
 		expiresAt = tokens.AccessExpiresAt
 	}
-	s := session{
-		Login: login, Token: tokens.AccessToken, RefreshToken: tokens.RefreshToken, CSRF: csrf,
-		ExpiresAt: expiresAt, TokenExpiresAt: tokens.AccessExpiresAt, RefreshExpiresAt: tokens.RefreshExpiresAt,
-	}
+	s.Token, s.RefreshToken, s.CSRF = tokens.AccessToken, tokens.RefreshToken, csrf
+	s.ExpiresAt, s.TokenExpiresAt, s.RefreshExpiresAt = expiresAt, tokens.AccessExpiresAt, tokens.RefreshExpiresAt
 	m.mu.Lock()
 	m.sessions[sid] = s
 	persistErr := m.persistSessionsLocked()
@@ -382,7 +420,7 @@ func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login stri
 	m.mu.Unlock()
 	if persistErr != nil {
 		http.Error(w, "could not persist github session", http.StatusInternalServerError)
-		return
+		return false
 	}
 
 	http.SetCookie(w, &http.Cookie{
@@ -404,15 +442,21 @@ func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, login stri
 	case pending.setupReturn:
 		// Another browser signed in as this account may have cached the
 		// installations from before this one was added.
-		m.invalidateDiscovery(login)
+		m.invalidateDiscovery(s)
 		destination = repositoriesPage
 	}
 	http.Redirect(w, r, destination, http.StatusFound)
+	return true
 }
 
 func (m *Manager) Install(w http.ResponseWriter, r *http.Request) {
-	if _, ok := m.sessionFor(r, false); !ok {
+	s, ok := m.sessionFor(r, false)
+	if !ok {
 		http.Redirect(w, r, "/auth/github/login", http.StatusFound)
+		return
+	}
+	if s.GrantID != "" {
+		http.Error(w, "only the RunnerHub owner can install the GitHub App", http.StatusForbidden)
 		return
 	}
 	target := "https://github.com/apps/" + url.PathEscape(m.appSlug) + "/installations/new"
@@ -435,7 +479,7 @@ func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid github installation id", http.StatusBadRequest)
 		return
 	}
-	m.invalidateDiscovery(s.Login)
+	m.invalidateDiscovery(s)
 	installations, err := m.cachedInstallations(r.Context(), s)
 	var apiErr *githubAPIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
@@ -462,22 +506,25 @@ func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, repositoriesPage, http.StatusFound)
 }
 
+// Logout ends the browser's session. It needs only the cookie and CSRF token:
+// signing out must work even when access is refused or GitHub is unreachable.
 func (m *Manager) Logout(w http.ResponseWriter, r *http.Request) {
-	s, ok := m.sessionFor(r, true)
-	if !ok {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	_ = s
-	cookie, _ := r.Cookie(sessionCookieName)
-	var persistErr error
-	if cookie != nil {
-		m.mu.Lock()
-		delete(m.sessions, cookie.Value)
-		delete(m.refreshBackoff, cookie.Value)
-		persistErr = m.persistSessionsLocked()
+	m.mu.Lock()
+	s, ok := m.sessions[cookie.Value]
+	if !ok || !s.csrfMatches(r) {
 		m.mu.Unlock()
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
 	}
+	delete(m.sessions, cookie.Value)
+	delete(m.refreshBackoff, cookie.Value)
+	persistErr := m.persistSessionsLocked()
+	m.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
@@ -499,6 +546,9 @@ func (m *Manager) Authenticate(r *http.Request) (auth.Principal, bool) {
 	if !ok {
 		return auth.Principal{}, false
 	}
+	if s.GrantID != "" {
+		return auth.Principal{Name: "github:" + s.Login, Role: s.role, Granted: true}, true
+	}
 	return auth.Principal{Name: "github:" + s.Login, Role: auth.RoleAdmin}, true
 }
 
@@ -508,6 +558,15 @@ func (m *Manager) Status(r *http.Request) Status {
 		out.Authenticated = true
 		out.User = s.Login
 		out.CSRF = s.CSRF
+		out.Owner, out.Role = true, "admin"
+		if s.GrantID != "" {
+			out.Owner, out.Role, out.InstallURL = false, "", ""
+			for name, role := range grantRoles {
+				if role == s.role {
+					out.Role = name
+				}
+			}
+		}
 	}
 	return out
 }
@@ -520,21 +579,42 @@ func cloneRepositories(items []ConnectedRepository) []ConnectedRepository {
 	return append([]ConnectedRepository(nil), items...)
 }
 
+// discoveryKey separates cached GitHub answers by account. A login can move to
+// another account, so it is used only for owner sessions stored before user IDs
+// were. The prefixes keep a numeric login apart from an ID.
 func discoveryKey(s session) string {
-	return strings.ToLower(strings.TrimSpace(s.Login))
+	if s.UserID > 0 {
+		return "id:" + strconv.FormatInt(s.UserID, 10)
+	}
+	return loginDiscoveryKey(s.Login)
 }
 
-func (m *Manager) invalidateDiscovery(login string) {
-	key := strings.ToLower(strings.TrimSpace(login))
+func loginDiscoveryKey(login string) string {
+	return "login:" + strings.ToLower(strings.TrimSpace(login))
+}
+
+func (m *Manager) invalidateDiscovery(s session) {
+	// Another browser of the same account may use the other key: the login
+	// key if it signed in before user IDs were stored, the ID key if after.
+	keys := map[string]bool{discoveryKey(s): true, loginDiscoveryKey(s.Login): true}
+	m.mu.Lock()
+	for _, other := range m.sessions {
+		if strings.EqualFold(other.Login, s.Login) || s.UserID > 0 && other.UserID == s.UserID {
+			keys[discoveryKey(other)] = true
+		}
+	}
+	m.mu.Unlock()
 	m.discoveryMu.Lock()
-	m.discoveryGen[key]++
-	delete(m.installationsCache, key)
-	delete(m.repositoriesCache, key)
-	// Drop pending flights so new callers start a fresh one; the old leaders
-	// still finish for their existing waiters but can no longer cache.
-	delete(m.installationsPending, key)
-	delete(m.repositoriesPending, key)
-	m.discoveryMu.Unlock()
+	defer m.discoveryMu.Unlock()
+	for key := range keys {
+		m.discoveryGen[key]++
+		delete(m.installationsCache, key)
+		delete(m.repositoriesCache, key)
+		// Drop pending flights so new callers start a fresh one; the old leaders
+		// still finish for their existing waiters but can no longer cache.
+		delete(m.installationsPending, key)
+		delete(m.repositoriesPending, key)
+	}
 }
 
 // detachedContext returns a context that survives ctx's cancellation (so one
@@ -679,37 +759,50 @@ func (m *Manager) sessionFor(r *http.Request, requireCSRF bool) (session, bool) 
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
 		return session{}, false
 	}
-	sid := cookie.Value
-	var s session
+	s, ok := m.liveSession(r.Context(), cookie.Value)
+	if !ok || requireCSRF && !s.csrfMatches(r) {
+		return session{}, false
+	}
+	return s, true
+}
+
+func (s session) csrfMatches(r *http.Request) bool {
+	csrf := r.Header.Get("X-RunnerHub-CSRF")
+	return s.CSRF != "" && subtle.ConstantTimeCompare([]byte(csrf), []byte(s.CSRF)) == 1
+}
+
+// canRefresh reports whether GitHub may still exchange the session's refresh
+// token for a new access token.
+func (s session) canRefresh(now time.Time) bool {
+	return s.RefreshToken != "" && (s.RefreshExpiresAt.IsZero() || now.Before(s.RefreshExpiresAt))
+}
+
+// liveSession returns session sid if it may be used now. It refreshes the
+// GitHub token when due and re-checks the access of granted sessions.
+func (m *Manager) liveSession(ctx context.Context, sid string) (session, bool) {
 	for {
-		var wait *refreshFlight
-		var ok, done bool
-		s, ok, wait, done = m.sessionStep(r, sid)
+		s, ok, wait, done := m.sessionStep(ctx, sid)
 		if !ok {
 			return session{}, false
 		}
 		if done {
-			break
+			if s.GrantID != "" {
+				return m.checkAccess(ctx, sid)
+			}
+			return m.checkOwner(ctx, sid, s)
 		}
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return session{}, false
 		case <-wait.done:
 		}
 	}
-	if requireCSRF {
-		csrf := r.Header.Get("X-RunnerHub-CSRF")
-		if s.CSRF == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(s.CSRF)) != 1 {
-			return session{}, false
-		}
-	}
-	return s, true
 }
 
 // sessionStep evaluates the session under m.mu without holding it across any
 // network call. done=true means s is usable; otherwise wait is another
 // request's in-flight refresh to wait for before re-evaluating.
-func (m *Manager) sessionStep(r *http.Request, sid string) (s session, ok bool, wait *refreshFlight, done bool) {
+func (m *Manager) sessionStep(ctx context.Context, sid string) (s session, ok bool, wait *refreshFlight, done bool) {
 	now := time.Now()
 	m.mu.Lock()
 	if m.persistDirty {
@@ -732,11 +825,10 @@ func (m *Manager) sessionStep(r *http.Request, sid string) (s session, ok bool, 
 		m.mu.Unlock()
 		return s, true, nil, true
 	}
-	canRefresh := s.RefreshToken != "" && (s.RefreshExpiresAt.IsZero() || now.Before(s.RefreshExpiresAt))
 	// Backoff only defers refresh while the access token is still valid; once it
 	// has expired, a refresh is the only way to keep the session.
 	tokenExpired := now.After(s.TokenExpiresAt)
-	if !canRefresh || (now.Before(m.refreshBackoff[sid]) && !tokenExpired) {
+	if !s.canRefresh(now) || (now.Before(m.refreshBackoff[sid]) && !tokenExpired) {
 		// Cannot (or should not yet) refresh: keep serving the old token only
 		// while it is still valid.
 		if tokenExpired {
@@ -758,8 +850,8 @@ func (m *Manager) sessionStep(r *http.Request, sid string) (s session, ok bool, 
 
 	// Detached from this request: the refresh token rotates server-side, so a
 	// client disconnect must not abandon the response carrying the new one.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), tokenRefreshTimeout)
-	tokens, refreshErr := m.refreshAccessToken(ctx, refreshToken)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tokenRefreshTimeout)
+	tokens, refreshErr := m.refreshAccessToken(refreshCtx, refreshToken)
 	cancel()
 
 	m.mu.Lock()
@@ -776,6 +868,9 @@ func (m *Manager) sessionStep(r *http.Request, sid string) (s session, ok bool, 
 			if !tokens.RefreshExpiresAt.IsZero() {
 				cur.RefreshExpiresAt = tokens.RefreshExpiresAt
 			}
+			// Granted sessions: check membership again, with the new token.
+			cur.accessCheckedAt, cur.accessRetryAt = time.Time{}, time.Time{}
+			cur.accessGen++
 			m.sessions[sid] = cur
 			delete(m.refreshBackoff, sid)
 			if !time.Now().Add(tokenRefreshSkew).Before(cur.TokenExpiresAt) {
@@ -884,17 +979,16 @@ func (m *Manager) doOAuthTokenRequest(req *http.Request, operation string) (oaut
 	return tokens, nil
 }
 
-func (m *Manager) githubLogin(r *http.Request, token string) (string, error) {
-	var out struct {
-		Login string `json:"login"`
+func (m *Manager) githubIdentity(ctx context.Context, token string) (githubUser, error) {
+	var out githubUser
+	if err := m.apiGETCtx(ctx, token, "/user", &out); err != nil {
+		return githubUser{}, err
 	}
-	if err := m.apiGET(r, token, "/user", &out); err != nil {
-		return "", err
+	out.Login = strings.TrimSpace(out.Login)
+	if out.Login == "" {
+		return githubUser{}, errors.New("github returned an empty login")
 	}
-	if strings.TrimSpace(out.Login) == "" {
-		return "", errors.New("github returned an empty login")
-	}
-	return strings.TrimSpace(out.Login), nil
+	return out, nil
 }
 
 func (m *Manager) installations(ctx context.Context, token string) ([]Installation, error) {
@@ -1059,6 +1153,11 @@ func (m *Manager) apiGETCtx(ctx context.Context, token, path string, out any) er
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+func (s session) usable(sid string, now time.Time) bool {
+	return strings.TrimSpace(sid) != "" && strings.TrimSpace(s.Login) != "" && strings.TrimSpace(s.Token) != "" &&
+		strings.TrimSpace(s.CSRF) != "" && now.Before(s.ExpiresAt)
+}
+
 func (m *Manager) loadSessions() error {
 	path := filepath.Join(m.stateDir, sessionsFileName)
 	data, err := os.ReadFile(path)
@@ -1074,10 +1173,15 @@ func (m *Manager) loadSessions() error {
 	}
 	now := time.Now()
 	for sid, s := range persisted.Sessions {
-		if strings.TrimSpace(sid) == "" || strings.TrimSpace(s.Login) == "" || strings.TrimSpace(s.Token) == "" || strings.TrimSpace(s.CSRF) == "" || !now.Before(s.ExpiresAt) {
-			continue
+		if s.usable(sid, now) && s.GrantID == "" {
+			m.sessions[sid] = s
 		}
-		m.sessions[sid] = s
+	}
+	for sid, s := range persisted.Granted {
+		// Without a grant it would be an owner session.
+		if s.usable(sid, now) && s.GrantID != "" && s.UserID > 0 {
+			m.sessions[sid] = s
+		}
 	}
 	return nil
 }
@@ -1094,7 +1198,19 @@ func (m *Manager) writeSessionsLocked() error {
 	if err := os.MkdirAll(m.stateDir, 0o700); err != nil {
 		return fmt.Errorf("prepare github auth state: %w", err)
 	}
-	payload, err := json.Marshal(persistedSessions{Version: 1, Sessions: m.sessions})
+	out := persistedSessions{Version: 1, Sessions: map[string]session{}, Granted: map[string]session{}}
+	now := time.Now()
+	for sid, s := range m.sessions {
+		if !now.Before(s.ExpiresAt) {
+			continue // Never used again: don't keep its GitHub token on disk.
+		}
+		if s.GrantID != "" {
+			out.Granted[sid] = s
+		} else {
+			out.Sessions[sid] = s
+		}
+	}
+	payload, err := json.Marshal(out)
 	if err != nil {
 		return fmt.Errorf("encode github sessions: %w", err)
 	}

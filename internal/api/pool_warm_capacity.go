@@ -17,6 +17,32 @@ type poolWarmStatus struct {
 	MaxIdleAgeSeconds int    `json:"maxIdleAgeSeconds,omitempty"`
 }
 
+// retireRunner names one worker and its GitHub registration. The listener acts
+// only if both still match.
+type retireRunner struct {
+	WorkerID       string `json:"workerId"`
+	GitHubRunnerID int64  `json:"githubRunnerId"`
+}
+
+// runnersToRetire lists the pool's idle runners on hosts whose schedule or
+// maintenance window keeps new work off them. Only the listener removes them,
+// because GitHub may assign one a job at any moment.
+func runnersToRetire(pool core.RunnerPool, hosts []core.Host, workers []core.Worker) []retireRunner {
+	closed := make(map[string]bool)
+	for _, host := range hosts {
+		if host.Unavailable != nil {
+			closed[host.ID] = true
+		}
+	}
+	var out []retireRunner
+	for _, worker := range workers {
+		if worker.PoolID == pool.ID && closed[worker.HostID] && worker.ReadyIdle() {
+			out = append(out, retireRunner{WorkerID: worker.ID, GitHubRunnerID: worker.GitHubRunnerID})
+		}
+	}
+	return out
+}
+
 func warmStatus(pool core.RunnerPool, pools []core.RunnerPool, hosts []core.Host, workers []core.Worker, demand map[string]scheduler.AdmissionDemand, paused bool, now time.Time) poolWarmStatus {
 	var reason string
 	switch {
@@ -56,6 +82,7 @@ func warmAdmissionPoolUnchanged(a, b core.RunnerPool) bool {
 		a.Isolation == b.Isolation &&
 		a.EffectiveTrust() == b.EffectiveTrust() &&
 		a.EgressPolicy == b.EgressPolicy &&
+		slices.Equal(a.EgressAllow, b.EgressAllow) &&
 		a.Resources == b.Resources &&
 		a.MinIdle == b.MinIdle &&
 		a.MaxConcurrency == b.MaxConcurrency &&

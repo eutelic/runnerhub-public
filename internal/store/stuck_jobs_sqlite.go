@@ -60,8 +60,12 @@ func (s *SQLite) ListStuckJobActions(ctx context.Context) ([]StuckJobAction, err
 }
 
 func (s *SQLite) ListStuckJobEvents(ctx context.Context, limit int) ([]core.AuditEvent, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,actor,action,resource_type,resource_id,result,safe_detail,created_at
+	return s.listAuditEvents(ctx, `SELECT id,actor,action,resource_type,resource_id,result,safe_detail,created_at
 FROM audit_events WHERE actor='`+StuckJobActor+`' ORDER BY id DESC LIMIT ?`, limit)
+}
+
+func (s *SQLite) listAuditEvents(ctx context.Context, query string, args ...any) ([]core.AuditEvent, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

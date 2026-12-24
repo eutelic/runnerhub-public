@@ -137,7 +137,7 @@ func TestNativeAndroidDoesNotReEnrollExistingOnlineName(t *testing.T) {
 	if err := validateBootstrapInput(&in); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.runHostBootstrap(context.Background(), in, ""); err == nil || !strings.Contains(err.Error(), "already uses this name") {
+	if _, err := svc.runHostBootstrap(context.Background(), in, "", ""); err == nil || !strings.Contains(err.Error(), "already uses this name") {
 		t.Fatalf("online host name reuse must be rejected: %v", err)
 	}
 	if capture.req.HostName != "" {

@@ -6,6 +6,19 @@
 
 RunnerHub is a control plane for running GitHub Actions on compute you already own: Linux servers, NAS boxes, workstations, VMs and specialized hardware.
 
+<p align="center">
+  <a href="https://eutelic.github.io/runnerhub-public/"><img src="docs/assets/job-lifecycle.svg" width="900" alt="Animation: a queued job is picked up by the RunnerHub listener over an outbound connection, the scheduler chooses a host, its agent starts an ephemeral worker that runs the one job, and the worker is deleted."></a>
+</p>
+
+<p align="center">
+  <a href="https://eutelic.github.io/runnerhub-public/#fleet"><b>Try the scheduler in your browser</b></a> ·
+  <a href="deploy/truenas/README.md"><b>Install on TrueNAS</b></a> ·
+  <a href="docs/SELF_HOSTING.md"><b>Install with Docker</b></a> ·
+  <a href="#support"><b>Buy me a coffee</b></a>
+</p>
+
+> **Status: alpha (v0.x).** For private repositories you trust. Public repositories are refused on purpose.
+
 The default target is **trusted private-repository CI** with ephemeral workers. RunnerHub keeps long-lived GitHub credentials in trusted control components, hands workers only short-lived JIT configuration, schedules pools across hosts, reconciles provider and GitHub state independently, and removes workers by exact identity.
 
 **To run RunnerHub on your own machine from published images, follow [Self-hosting RunnerHub](docs/SELF_HOSTING.md).** Contributors working from source can start with the [alpha quickstart](docs/QUICKSTART.md) for the complete GitHub App → Docker host → automatic first-job path. For TrueNAS SCALE, use the dedicated [TrueNAS Custom App guide](deploy/truenas/README.md).
@@ -72,27 +85,9 @@ The normal image-based deployment is repository-independent. On `github.com`, yo
 
 For TrueNAS SCALE 24.10+, follow [deploy/truenas/README.md](deploy/truenas/README.md). The recommended path is:
 
-```text
-create GitHub App
-    ↓
-preflight-host.sh
-    ↓
-check-images.sh
-    ↓
-prepare-compose.sh
-    ↓
-TrueNAS Install via YAML
-    ↓
-verify.sh
-    ↓
-Sign in with GitHub
-    ↓
-Install/select repositories
-    ↓
-Connect
-    ↓
-real runs-on: runnerhub smoke job
-```
+<p align="center">
+  <img src="docs/assets/truenas-install.svg" width="900" alt="Ten steps: create a GitHub App, run preflight-host.sh, check-images.sh and prepare-compose.sh, install via YAML in TrueNAS Apps, run verify.sh, sign in with GitHub in the dashboard, pick repositories, connect, then run a real runs-on: runnerhub smoke job.">
+</p>
 
 The TrueNAS stack stores control, agent and secret state in explicit datasets and generates RunnerHub's internal enrollment/API credentials on first boot. A fresh installation is considered healthy with zero connected repositories. The post-install verifier checks GitHub browser-auth configuration, API authorization, Docker-host registration, persistence, scale-set-manager health, stale workers, and orphan DinD sidecars.
 
@@ -144,6 +139,21 @@ After successful enrollment, the agent writes only its rotating per-host credent
 Heartbeats continue while the agent creates or deletes workers. If a heartbeat returns HTTP 401 and no refreshed credential succeeds, the agent stops polling and cancels in-flight commands, including creates and deletes. It waits for provider cleanup before leaving the session. Unacknowledged commands can be leased again after their leases expire.
 
 No production runner ports are published by default and the host Docker socket is not mounted into workflow job containers.
+
+## Support
+
+RunnerHub is free software, written on evenings and a lot of caffeine. If it saves you runner minutes, pick something from the menu. Each one is a one-time payment through GitHub Sponsors.
+
+| | Coffee | |
+| --- | --- | --- |
+| 🏠 | **Home brewed.** Made in my own kitchen. Still counts. | [$2](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=2) |
+| ⛽ | **Gas station drip.** Questionable, hot, and gets the job done. | [$3](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=3) |
+| 🍟 | **McDonald's drive-thru.** Large, and yes, I got the hash brown. | [$5](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=5) |
+| 🥛 | **Coffee shop latte.** Oat milk, a little leaf drawn in the foam. | [$7](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=7) |
+| ⚗️ | **Fancy pour-over.** Single origin, with tasting notes I pretend to notice. | [$12](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=12) |
+| 🫘 | **A whole bag of beans.** Fuels roughly one new provider. | [$25](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=25) |
+
+The animated diagrams in this README are SVG files in [docs/assets](docs/assets). For places that show no SVG animation there are GIF copies of [one job's path](docs/assets/job-lifecycle.gif) and [the TrueNAS install](docs/assets/truenas-install.gif), rendered with `node scripts/render-animation-gif.cjs`.
 
 ## License
 

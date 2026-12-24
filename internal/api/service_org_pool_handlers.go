@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/images"
@@ -14,8 +15,8 @@ import (
 
 type configureOrganizationPoolRequest struct {
 	warmSettingsRequest
+	egressSettingsRequest
 	TrustClass          core.TrustClass    `json:"trustClass,omitempty"`
-	EgressPolicy        string             `json:"egressPolicy,omitempty"`
 	Organization        string             `json:"organization"`
 	InstallationID      int64              `json:"installationId"`
 	RunnerGroupID       int64              `json:"runnerGroupId"`
@@ -32,7 +33,7 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 	s.poolMutationMu.Lock()
 	defer s.poolMutationMu.Unlock()
 	var in configureOrganizationPoolRequest
-	if !decode(w, r, &in) || !s.allowWarmEdit(w, r, in.warmSettingsRequest) {
+	if !s.decodePoolEdit(w, r, &in) || !s.allowWarmEdit(w, r, in.warmSettingsRequest) {
 		return
 	}
 	in.Organization = strings.TrimSpace(in.Organization)
@@ -44,7 +45,8 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 	if in.ScaleSetName == "" {
 		in.ScaleSetName = "runnerhub"
 	}
-	if !s.requireOrganizationOwner(w, r) {
+	r, ok := s.requireOrganizationOwner(w, r)
+	if !ok {
 		return
 	}
 	if in.Enabled != nil && !*in.Enabled {
@@ -91,8 +93,8 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	pool := core.RunnerPool{
-		TrustClass: in.TrustClass, EgressPolicy: in.EgressPolicy,
-		ID: "pool-" + randomID(), Name: runnerPoolName("org", in.Organization, in.ScaleSetName),
+		TrustClass: in.TrustClass,
+		ID:         "pool-" + randomID(), Name: runnerPoolName("org", in.Organization, in.ScaleSetName),
 		Scope:  core.GitHubScope{Kind: core.ScopeOrganization, Owner: in.Organization},
 		Labels: []string{in.ScaleSetName}, Isolation: in.Isolation,
 		Resources: normalizeConnectResources(in.Resources, core.Resources{}),
@@ -133,6 +135,7 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 		pool.MinIdle = before.MinIdle
 		pool.MaxIdleAgeSeconds = before.MaxIdleAgeSeconds
 		pool.HostSelector = before.HostSelector
+		pool.EgressPolicy, pool.EgressAllow = before.EgressPolicy, before.EgressAllow
 		pool.AutoTuneResources = before.AutoTuneResources
 		pool.LearningResetAt = before.LearningResetAt
 		if pool.EffectiveTrust() == core.TrustTrusted {
@@ -142,6 +145,7 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 		resetLearningForConfigChange(&before, &pool)
 	}
 	in.apply(&pool)
+	in.applyEgress(&pool)
 	if previous != nil {
 		err = core.ValidateRunnerPoolUpdate(*previous, pool)
 	} else {
@@ -181,7 +185,7 @@ func (s *Service) configureOrganizationPool(w http.ResponseWriter, r *http.Reque
 	} else {
 		_, _ = s.setScaleSetStatus(pool.ID, "pending", "waiting for organization scale-set listener")
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_organization_pool", ResourceType: "pool", ResourceID: pool.ID, Result: result, SafeDetail: in.Organization + "/" + in.ScaleSetName})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_organization_pool", ResourceType: "pool", ResourceID: pool.ID, Result: result, SafeDetail: in.Organization + "/" + in.ScaleSetName + " " + egressAuditDetail(pool)})
 	writeJSON(w, http.StatusAccepted, pool)
 }
 
@@ -304,14 +308,16 @@ func trimStringList(values []string) []string {
 
 // Require the owner session and CSRF proof even if middleware accepted a
 // bearer credential. A disable must still work during a GitHub API outage.
-func (s *Service) requireOrganizationOwner(w http.ResponseWriter, r *http.Request) bool {
+// The returned request acts as the owner, so audit events name the verified
+// login rather than a bearer credential sent along with it.
+func (s *Service) requireOrganizationOwner(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
 	if s.GitHubAuth != nil {
-		if _, ok := s.GitHubAuth.Authenticate(r); ok {
-			return true
+		if p, ok := s.GitHubAuth.Authenticate(r); ok && !p.Granted {
+			return r.WithContext(auth.WithPrincipal(r.Context(), p)), true
 		}
 	}
 	problem(w, http.StatusForbidden, errors.New("organization pool changes require a signed-in GitHub owner session and CSRF token"))
-	return false
+	return r, false
 }
 
 // Serialize the commit with the final admission check. Do not stop or

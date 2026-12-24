@@ -31,12 +31,13 @@ func (s *Service) hosts(w http.ResponseWriter, r *http.Request) {
 		// SharedMachine is set when fingerprints link this host to other
 		// live identities; Mismatched means capacity is double-counted.
 		SharedMachine *fleet.SharedMachineGroup `json:"sharedMachine,omitempty"`
+		WakeState     string                    `json:"wakeState,omitempty"`
 	}
 	views := make([]hostView, 0, len(v))
 	now := time.Now()
 	sharedByHost := sharedMachineGroupsByHost(v)
 	for _, host := range v {
-		view := hostView{Host: host, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID]}
+		view := hostView{Host: host, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID], WakeState: host.WakeState(now)}
 		if host.Provider == "docker" {
 			view.ResourceAuditVerdict, view.ResourceAuditReason = host.ResourceAuditVerdict(now)
 		}
@@ -169,7 +170,7 @@ func (s *Service) bootstrapHost(w http.ResponseWriter, r *http.Request) {
 			}
 		})
 	}
-	host, err := s.runHostBootstrap(ctx, in, opID)
+	host, err := s.runHostBootstrap(ctx, in, opID, actor(r.Context()))
 	// Request contexts are cancelled when the client disconnects. A fresh,
 	// bounded context ensures the final status is still recorded.
 	finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -448,8 +449,11 @@ func (s *Service) updatePoolImage(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, err)
 		return
 	}
-	if p.Scope.Kind == core.ScopeOrganization && !s.requireOrganizationOwner(w, r) {
-		return
+	if p.Scope.Kind == core.ScopeOrganization {
+		var ok bool
+		if r, ok = s.requireOrganizationOwner(w, r); !ok {
+			return
+		}
 	}
 	before := p
 	var in imageUpdateRequest

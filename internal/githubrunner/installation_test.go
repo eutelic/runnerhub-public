@@ -159,3 +159,35 @@ func TestLateColdLookupCannotReplaceNewerInstallation(t *testing.T) {
 		t.Fatalf("cached token=%q err=%v", got, err)
 	}
 }
+
+func TestResolveInstallationDropsActionsWriteTokenOfOldInstallation(t *testing.T) {
+	id := 7
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/app/installation":
+			fmt.Fprintf(w, `{"id":%d,"suspended_at":null}`, id)
+		case fmt.Sprintf("/app/installations/%d/access_tokens", id):
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"token":"write-token-%d","expires_at":"2099-01-01T00:00:00Z"}`, id)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	source, err := NewGitHubAppTokenSource(GitHubAppConfig{Issuer: "1", PrivateKeyPEM: testPrivateKeyPEM(t), BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	scope := core.GitHubScope{Kind: core.ScopeRepository, Owner: "acme", Repository: "app"}
+	if got, err := source.ActionsWriteToken(ctx, scope); err != nil || got != "write-token-7" {
+		t.Fatalf("token=%q err=%v", got, err)
+	}
+	id = 8 // The App was reinstalled.
+	if got, err := source.ResolveInstallation(ctx, scope); got != 8 || err != nil {
+		t.Fatalf("installation=%d err=%v", got, err)
+	}
+	if got, err := source.ActionsWriteToken(ctx, scope); err != nil || got != "write-token-8" {
+		t.Fatalf("token after reinstall=%q err=%v, want the new installation's", got, err)
+	}
+}

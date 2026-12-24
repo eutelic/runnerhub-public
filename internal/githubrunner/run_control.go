@@ -44,6 +44,16 @@ func ActionsWriteDenied(err error) bool {
 	return PermissionDenied(err) || errors.As(err, &upstream) && upstream.status == http.StatusUnprocessableEntity
 }
 
+// StatusClass returns the class of GitHub's error status, such as " (4xx)", or
+// "" when there was no answer.
+func StatusClass(err error) string {
+	var upstream *appHTTPError
+	if errors.As(err, &upstream) && upstream.status >= 100 {
+		return fmt.Sprintf(" (%dxx)", upstream.status/100)
+	}
+	return ""
+}
+
 // CheckActionsWrite verifies that RunnerHub may cancel and re-run workflow runs
 // in a repository, without changing anything there.
 func (b *HTTPBackend) CheckActionsWrite(ctx context.Context, scope core.GitHubScope) error {
@@ -67,30 +77,38 @@ func (b *HTTPBackend) actionsWriteToken(ctx context.Context, scope core.GitHubSc
 // the request (202) before the run has stopped.
 // https://docs.github.com/en/rest/actions/workflow-runs#cancel-a-workflow-run
 func (b *HTTPBackend) CancelWorkflowRun(ctx context.Context, scope core.GitHubScope, runID int64) error {
-	return b.postRunAction(ctx, scope, runID, "cancel", http.StatusAccepted)
+	return b.postRunAction(ctx, scope, "runs", runID, "cancel", http.StatusAccepted)
 }
 
 // RerunWorkflowRun re-runs every job of a completed workflow run.
 // https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-workflow
 func (b *HTTPBackend) RerunWorkflowRun(ctx context.Context, scope core.GitHubScope, runID int64) error {
-	return b.postRunAction(ctx, scope, runID, "rerun", http.StatusCreated)
+	return b.postRunAction(ctx, scope, "runs", runID, "rerun", http.StatusCreated)
 }
 
-// postRunAction sends one request and never repeats it. A caller that stops
+// RerunWorkflowJob re-runs one job of a completed workflow run, and the jobs
+// that depend on it, in a new attempt of the run.
+// https://docs.github.com/en/rest/actions/workflow-runs#re-run-a-job-from-a-workflow-run
+func (b *HTTPBackend) RerunWorkflowJob(ctx context.Context, scope core.GitHubScope, jobID int64) error {
+	return b.postRunAction(ctx, scope, "jobs", jobID, "rerun", http.StatusCreated)
+}
+
+// postRunAction sends one request about a run or a job ("runs" or "jobs") and
+// never repeats it. A caller that stops
 // before sending gets a refusal; a request already sent gets RunActionStopGrace
 // to finish, and after that its outcome is unknown.
-func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope, runID int64, action string, want int) error {
+func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope, resource string, id int64, action string, want int) error {
 	if err := validateRepositoryScope(scope); err != nil {
 		return &RunActionRejected{err}
 	}
-	if runID <= 0 {
-		return &RunActionRejected{errors.New("workflow run id must be positive")}
+	if id <= 0 {
+		return &RunActionRejected{errors.New("workflow run or job id must be positive")}
 	}
 	token, err := b.actionsWriteToken(ctx, scope)
 	if err != nil {
 		return &RunActionRejected{fmt.Errorf("get github token: %w", err)}
 	}
-	path := b.scopeBasePath(scope) + "/actions/runs/" + strconv.FormatInt(runID, 10) + "/" + action
+	path := b.scopeBasePath(scope) + "/actions/" + resource + "/" + strconv.FormatInt(id, 10) + "/" + action
 	endpoint, err := apiEndpoint(b.baseURL, path)
 	if err != nil {
 		return &RunActionRejected{err}

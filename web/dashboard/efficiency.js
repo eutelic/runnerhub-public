@@ -139,7 +139,8 @@ function efficiencyExclusionLabel(reason){
     'opaque-action':'Uses an action RunnerHub cannot model yet',
     'unresolved-context':'Referenced GitHub context is unavailable',
     'workflow-not-classified':'Workflow semantics are not classified',
-    'side-effecting-workflow':'Publish/deploy workflow is not reusable validation'
+    'side-effecting-workflow':'Publish/deploy workflow is not reusable validation',
+    'unverified-checkout-tree':'Cannot verify which code this event checked out'
   };
   return labels[reason]||reason;
 }
@@ -156,14 +157,60 @@ function efficiencySavingsText(item){
   return 'savings unavailable';
 }
 
+const efficiencyLatencyReasons={
+  'finding-covers-part-of-job':'only part of the job is avoidable',
+  'obsolete-run':'nobody waits on an obsolete run',
+  'workflow-run-not-recorded':'the workflow run is not recorded',
+  'no-verified-needs-graph':'no verified job graph for this run',
+  'incomplete-job-timing':'job timing is incomplete'
+};
+
+function efficiencyLatencyReason(reason){
+  return Object.prototype.hasOwnProperty.call(efficiencyLatencyReasons,reason)?efficiencyLatencyReasons[reason]:String(reason);
+}
+
+const efficiencyOffCriticalPath='not on the execution critical path';
+const efficiencyQueueUnmeasured='queue effects not measured';
+
+// Execution critical path effect of one finding, never folded into its compute
+// savings. Queueing is excluded, so zero is not proof of no wall-clock effect.
+function efficiencyLatencyText(finding){
+  const saved=finding?.criticalPathSavingsSeconds;
+  if(saved!==undefined&&saved!==null){
+    return Number(saved)===0
+      ? efficiencyOffCriticalPath+'; '+efficiencyQueueUnmeasured
+      : 'execution critical path '+efficiencySeconds(saved)+' shorter on its own, queueing excluded';
+  }
+  return finding?.criticalPathUnavailable?'execution critical path effect unknown: '+efficiencyLatencyReason(finding.criticalPathUnavailable):'';
+}
+
+function renderEfficiencyCriticalPath(path,waste){
+  if(!path||!Number(path.findings))return '';
+  const measured=path.savingsSeconds!==undefined&&path.savingsSeconds!==null;
+  const unmeasured=Object.entries(path.unmeasured||{}).sort((a,b)=>Number(b[1])-Number(a[1]));
+  return '<div class="resource-note"><strong>Provably avoidable work: compute and wall clock</strong>'+
+    '<div class="small">Compute: '+esc(efficiencySeconds(waste?.provablyAvoidable?.runnerSeconds))+' runner time</div>'+
+    '<div class="small">Execution critical path: '+(measured
+      ? (Number(path.savingsSeconds)===0
+          ? 'avoidable work '+efficiencyOffCriticalPath+'; '+efficiencyQueueUnmeasured+', in '
+          : esc(efficiencySeconds(path.savingsSeconds))+' shorter, summed over ')+
+        esc(String(path.measuredRuns))+' of '+esc(String(path.runs))+' runs'+
+        (Number(path.savingsSeconds)===0?'':' (queueing excluded)')
+      : 'not measured for any of '+esc(String(path.runs))+' runs')+'</div>'+
+    '<div class="muted small">'+esc(String(path.measuredFindings))+' of '+esc(String(path.findings))+' findings measured. Queue effects are not measured.'+
+    (unmeasured.length?' Not measured: '+unmeasured.map(([reason,count])=>esc(String(count))+' '+esc(efficiencyLatencyReason(reason))).join(' · '):'')+
+    '</div></div>';
+}
+
 function renderEfficiencyFinding(finding,kind){
   const savings=efficiencySavingsText(finding);
   const reason=finding.savingsBasis||finding.savingsUnavailable||'';
+  const latency=efficiencyLatencyText(finding);
   const scope=kind==='advisory'
     ? (finding.workflowPath?' · '+esc(finding.workflowPath):'')+(finding.jobId?' · job '+esc(finding.jobId):'')
     : (finding.workflowRunId?' · run '+esc(finding.workflowRunId):'');
   return '<div class="resource-note"><span class="badge">'+esc(finding.severity||'info')+'</span> <strong>'+esc(finding.detectorId)+'</strong> · '+esc(finding.class)+scope+
-    ' · <span class="small">'+esc(savings)+'</span>'+
+    ' · <span class="small">'+esc(savings)+(latency?' · '+esc(latency):'')+'</span>'+
     efficiencyLink(finding.evidenceUrl,kind==='advisory'?'workflow':'evidence')+
     '<div class="muted small">'+(finding.evidence||[]).map(esc).join(' · ')+'</div>'+
     (reason?'<div class="muted small">'+esc(reason)+'</div>':'')+
@@ -254,9 +301,14 @@ function renderCIEfficiency(items){
         '<div class="muted small">'+esc(String(execution.measuredAttempts))+' of '+
         esc(String(execution.observedAttempts))+' observed workflow attempts measured. Execution time excludes queue and waiting time.</div>';
       for(const path of execution.recent||[]){
+        const partly=(path.partlyAvoidableJobIds||[]).join(', ');
+        const without=[(path.avoidableJobIds||[]).join(', '),partly&&'the avoidable matrix legs of '+partly]
+          .filter(Boolean).join(' and ')||'the avoidable matrix legs';
         const saved=path.criticalPathSavingsSeconds===undefined||path.criticalPathSavingsSeconds===null
           ? ''
-          : ' · '+efficiencySeconds(path.criticalPathSavingsSeconds)+' shorter without '+(path.avoidableJobIds||[]).join(', ');
+          : Number(path.criticalPathSavingsSeconds)===0
+            ? ' · '+efficiencyOffCriticalPath+' without '+without+'; '+efficiencyQueueUnmeasured
+            : ' · execution critical path '+efficiencySeconds(path.criticalPathSavingsSeconds)+' shorter without '+without;
         html+='<div>Run '+esc(String(path.runId))+' · '+esc(String(path.seconds))+' s · '+
           esc((path.jobIds||[]).join(' → '))+esc(saved)+efficiencyLink(path.evidenceUrl,'run')+'</div>';
       }
@@ -273,6 +325,7 @@ function renderCIEfficiency(items){
       }
       html+='</div>';
     }
+    html+=renderEfficiencyCriticalPath(d.criticalPath,d.waste);
     if(!findings.length){
       html+='<div class="muted small">'+esc(coverage.detail||'No deterministic findings in this window.')+'</div>';
     }else{

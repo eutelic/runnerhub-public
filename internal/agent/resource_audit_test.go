@@ -77,3 +77,44 @@ func TestAgentReportsDockerAuditWhenControllerSupportsIt(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentOmitsRegistryMirrorAuditForOlderControllers(t *testing.T) {
+	var supports atomic.Bool
+	reports := make(chan *core.HostResourceAudit, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var heartbeat Heartbeat
+		if err := json.NewDecoder(r.Body).Decode(&heartbeat); err != nil {
+			t.Errorf("decode heartbeat: %v", err)
+		}
+		reports <- heartbeat.ResourceAudit
+		w.Header().Set(ResourceAuditHeader, "1")
+		if supports.Load() {
+			w.Header().Set(RegistryMirrorAuditHeader, "1")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	c := &Client{cfg: ClientConfig{ControlPlaneURL: server.URL}, http: server.Client(), hostID: "docker-host"}
+	now := time.Now().UTC()
+	for i, step := range []struct{ supported, wantAudit, wantMirror bool }{
+		{false, false, false},
+		{false, true, false},
+		{true, true, false}, // Support is learned from this response.
+		{true, true, true},
+		{false, true, true},
+		{false, true, false}, // Controller rolled back.
+	} {
+		supports.Store(step.supported)
+		audit := &core.HostResourceAudit{CollectedAt: now.Add(time.Duration(i) * time.Minute), RegistryMirror: &core.AuditRegistryMirror{Enabled: true, State: "running"}}
+		if err := c.sendHeartbeat(t.Context(), auditTestProvider{audit: audit}); err != nil {
+			t.Fatal(err)
+		}
+		sent := <-reports
+		if (sent != nil) != step.wantAudit || (sent != nil && (sent.RegistryMirror != nil) != step.wantMirror) {
+			t.Fatalf("step %d sent %+v", i, sent)
+		}
+		if audit.RegistryMirror == nil {
+			t.Fatal("provider's cached audit was modified")
+		}
+	}
+}

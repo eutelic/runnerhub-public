@@ -385,9 +385,8 @@ func TestListenerKilledDuringScaleDown(t *testing.T) {
 }
 
 // A host dies after its runner was requested but before that runner took a job.
-// The worker still counts as supply for the job, so today the job waits for the
-// host-lost threshold (2 hours by default) even though another host is free.
-// This checks that it does recover then; docs/FAILURE_TESTS.md records the delay.
+// After 10 minutes, long before the host-lost threshold, the job must run on
+// the other host. When the lost host returns, its container is deleted.
 func TestHostLossBeforeAssignment(t *testing.T) {
 	f := newFleet(t, 1, 1)
 	for _, m := range f.machines {
@@ -412,12 +411,20 @@ func TestHostLossBeforeAssignment(t *testing.T) {
 	id := lost.hostID()
 	lost.powerOff()
 	f.eventually("lost host offline", func() bool { return f.cp.host(id).State == core.HostOffline })
-	f.cp.loseForGood(id)
+	f.cp.loseFor(id, 10*time.Minute)
 	f.gh.finish(jobs...)
 	f.completed(jobs)
 	f.wantResults(jobs, "succeeded")
 	if n := other.creates(); n != 1 {
 		t.Errorf("the other host created %d containers, want 1\n%s", n, f.describe())
+	}
+	if n := lost.count(); n != 1 {
+		t.Errorf("the lost host has %d containers, want its leftover", n)
+	}
+	lost.startAgent()
+	f.idle()
+	if n := lost.creates(); n != 1 {
+		t.Errorf("the lost host created %d containers, want 1\n%s", n, f.describe())
 	}
 }
 

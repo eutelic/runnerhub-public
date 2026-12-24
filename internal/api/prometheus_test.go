@@ -162,6 +162,7 @@ func TestPrometheusExposition(t *testing.T) {
 		`runnerhub_host_state{host_id="h1",host="nas",state="online"}`:                1,
 		`runnerhub_host_state{host_id="h2",host="old",state="offline"}`:               1,
 		`runnerhub_host_scheduling_enabled{host_id="h1",host="nas"}`:                  1,
+		`runnerhub_host_schedule_available{host_id="h1",host="nas"}`:                  1,
 		`runnerhub_host_capacity_cpu_cores{host_id="h1",host="nas",domain="host:h1"}`: 8,
 		`runnerhub_host_reserved_cpu_cores{host_id="h1",host="nas",domain="host:h1"}`: 1.5,
 		`runnerhub_open_alerts{severity="critical",state="active"}`:                   1,

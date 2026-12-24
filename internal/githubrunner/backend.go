@@ -10,6 +10,10 @@ import (
 
 var ErrNotFound = errors.New("github runner not found")
 
+// ErrRemovalRefused means GitHub understood the request to delete a runner and
+// declined it, for example because the runner has a job.
+var ErrRemovalRefused = errors.New("github refused to delete the runner")
+
 type JITConfigRequest struct {
 	Scope         core.GitHubScope `json:"scope"`
 	RunnerName    string           `json:"runnerName"`

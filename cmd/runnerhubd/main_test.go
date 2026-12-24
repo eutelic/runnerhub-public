@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -196,13 +197,58 @@ func TestLoadAPIKeysRefusesReusedCredentials(t *testing.T) {
 	}
 }
 
-// TestStartupProcess is the server process for the test below.
+// TestStartupProcess is the server process for runStartup.
 func TestStartupProcess(t *testing.T) {
 	if os.Getenv("RUNNERHUB_TEST_STARTUP") == "" {
 		t.Skip("helper process")
 	}
 	os.Args = os.Args[:1]
 	main()
+}
+
+// runStartup starts the server process with a valid configuration plus the given
+// settings, and returns its output once it exits. A server that keeps running
+// fails the test.
+func runStartup(t *testing.T, dir string, settings ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupProcess$")
+	cmd.Env = append([]string{"RUNNERHUB_TEST_STARTUP=1", "RUNNERHUB_DB=" + filepath.Join(dir, "runnerhub.db"),
+		"RUNNERHUB_ENROLLMENT_TOKEN=enrollment-0123456789", "RUNNERHUB_AGENT_SECRET=agent-secret-0123456789-0123456789",
+		"RUNNERHUB_API_KEYS=admin:admin:a", "RUNNERHUB_GITHUB_CLIENT_SECRET=",
+		"RUNNERHUB_GITHUB_APP_DIR=" + filepath.Join(dir, "app"), "RUNNERHUB_PUBLIC_URL=http://127.0.0.1",
+		"RUNNERHUB_GITHUB_API_URL=http://127.0.0.1:1", "RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT=" + filepath.Join(dir, "deployer"),
+		"RUNNERHUB_HTTP_ADDR=127.0.0.1:0", "RUNNERHUB_ALLOW_INSECURE_HTTP=true"}, settings...)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("the server kept running, output=%s", out)
+	}
+	return string(out), err
+}
+
+// An empty allowlist would let pools use any image.
+func TestStartupRefusesImageAllowlistWithoutImages(t *testing.T) {
+	t.Parallel()
+	out, err := runStartup(t, t.TempDir(), "RUNNERHUB_ALLOWED_IMAGES= , ")
+	if err == nil || !strings.Contains(out, "RUNNERHUB_ALLOWED_IMAGES names no image") {
+		t.Fatalf("err=%v output=%s", err, out)
+	}
+}
+
+func TestAllowedImages(t *testing.T) {
+	for value, want := range map[string][]string{
+		"":                 {images.DefaultRunnerImage},
+		" one:1 ,, two:2 ": {"one:1", "two:2"},
+		",":                nil,
+		" \t":              nil,
+	} {
+		t.Setenv("RUNNERHUB_ALLOWED_IMAGES", value)
+		got, err := allowedImages()
+		if (err != nil) != (want == nil) || !slices.Equal(slices.Sorted(maps.Keys(got)), want) {
+			t.Errorf("%q: images=%v err=%v, want %v", value, got, err, want)
+		}
+	}
 }
 
 // Credentials saved by the dashboard are not in the environment, so the whole
@@ -232,18 +278,9 @@ func TestStartupRefusesViewerKeyMatchingSavedSecret(t *testing.T) {
 			if err := tc.save(dir); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupProcess$")
-			cmd.Env = []string{"RUNNERHUB_TEST_STARTUP=1", "RUNNERHUB_DB=" + filepath.Join(dir, "runnerhub.db"),
-				"RUNNERHUB_ENROLLMENT_TOKEN=enrollment-0123456789", "RUNNERHUB_AGENT_SECRET=agent-secret-0123456789-0123456789",
-				"RUNNERHUB_API_KEYS=admin:admin:a", "RUNNERHUB_VIEWER_KEY=" + viewer, "RUNNERHUB_GITHUB_CLIENT_SECRET=",
-				"RUNNERHUB_GITHUB_APP_DIR=" + filepath.Join(dir, "app"), "RUNNERHUB_PUBLIC_URL=http://127.0.0.1",
-				"RUNNERHUB_GITHUB_API_URL=http://127.0.0.1:1", "RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT=" + filepath.Join(dir, "deployer"),
-				"RUNNERHUB_HTTP_ADDR=127.0.0.1:0", "RUNNERHUB_ALLOW_INSECURE_HTTP=true"}
-			out, err := cmd.CombinedOutput()
-			if err == nil || !strings.Contains(string(out), "RUNNERHUB_VIEWER_KEY "+tc.want) || strings.Contains(string(out), viewer) {
-				t.Fatalf("err=%v output=%s", err, strings.ReplaceAll(string(out), viewer, "<viewer key>"))
+			out, err := runStartup(t, dir, "RUNNERHUB_VIEWER_KEY="+viewer)
+			if err == nil || !strings.Contains(out, "RUNNERHUB_VIEWER_KEY "+tc.want) || strings.Contains(out, viewer) {
+				t.Fatalf("err=%v output=%s", err, strings.ReplaceAll(out, viewer, "<viewer key>"))
 			}
 		})
 	}

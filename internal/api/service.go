@@ -7,6 +7,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/auth"
 	cachepkg "github.com/eutelic/runnerhub/internal/cache"
 	"github.com/eutelic/runnerhub/internal/cireconcile"
+	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/deployer"
 	"github.com/eutelic/runnerhub/internal/githubauth"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
@@ -33,7 +34,11 @@ type Service struct {
 	Scheduler         scheduler.Scheduler
 	AdmissionFairness bool
 	admissionIntents  map[string]admissionIntent
+	WakeTimeout       time.Duration // zero means core.DefaultWakeTimeout
+	AutoWakeCooldown  time.Duration // zero means core.DefaultAutoWakeCooldown
+	autoWake          autoWaker
 	StuckJobMode      string // "off" (or empty), "dry-run" or "retry"; shown in Diagnostics
+	InfraRetryMode    string // same values, for jobs lost with their host or worker
 	Policy            policy.Engine
 	Metrics           *telemetry.Metrics
 	EnrollmentToken   string
@@ -62,9 +67,9 @@ type Service struct {
 	Readiness              http.Handler
 	CIReconcilerStatus     *cireconcile.Status
 	fleetAlertMu           sync.Mutex
-	fleetAlertsSampled     atomic.Bool            // a sample succeeded since the process started
-	fleetAlertBaseline     time.Time              // evidence before this does not announce an alert
-	AlertNotifier          *alertwebhook.Notifier // nil when delivery is not configured
+	fleetAlertsSampled     atomic.Bool              // a sample succeeded since the process started
+	fleetAlertBaseline     time.Time                // evidence before this does not announce an alert
+	AlertNotifier          *alertwebhook.Dispatcher // nil when delivery is not configured
 	scaleEventMu           sync.Mutex
 	workerScheduleMu       sync.Mutex
 	hostPortProbeMu        sync.Mutex
@@ -74,6 +79,10 @@ type Service struct {
 	hostDiagnosticsFlights map[string]*hostDiagnosticsFlight
 	hostDiagnosticsCache   map[string]hostDiagnosticsCacheEntry
 	poolMutationMu         sync.Mutex
+	egressChecksMu         sync.Mutex
+	egressChecks           map[string]time.Time // host ID to when an admin's request lapses
+	egressPools            []core.RunnerPool    // enabled restricted pools, as of egressPoolsAt
+	egressPoolsAt          time.Time
 	visibilityMu           sync.Mutex
 	visibility             map[string]discoveryVisibility
 	visibilityGen          map[string]uint64
@@ -123,6 +132,9 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("/setup/github-app/callback", s.githubAppSetup)
 	m.HandleFunc("POST /setup/github-app/confirm", s.githubAppSetup)
 	m.HandleFunc("POST /auth/logout", s.githubLogout)
+	m.HandleFunc("GET /api/v1/access-grants", s.listAccessGrants)
+	m.HandleFunc("POST /api/v1/access-grants", s.addAccessGrant)
+	m.HandleFunc("DELETE /api/v1/access-grants/{id}", s.removeAccessGrant)
 	m.HandleFunc("POST /api/v1/agent/enroll", s.enroll)
 	m.HandleFunc("POST /api/v1/agent/heartbeat", s.heartbeat)
 	m.HandleFunc("GET /api/v1/agent/commands", s.commands)
@@ -149,6 +161,13 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/hosts/{id}/revoke-credentials", s.revokeHostCredentials)
 	m.HandleFunc("PATCH /api/v1/hosts/{id}", s.updateHost)
 	m.HandleFunc("PUT /api/v1/hosts/{id}/scheduling", s.setHostScheduling)
+	m.HandleFunc("PUT /api/v1/hosts/{id}/availability-schedule", s.setHostAvailabilitySchedule)
+	m.HandleFunc("DELETE /api/v1/hosts/{id}/availability-schedule", s.clearHostAvailabilitySchedule)
+	m.HandleFunc("PUT /api/v1/hosts/{id}/maintenance-window", s.setHostMaintenanceWindow)
+	m.HandleFunc("DELETE /api/v1/hosts/{id}/maintenance-window", s.clearHostMaintenanceWindow)
+	m.HandleFunc("PUT /api/v1/hosts/{id}/wake-settings", s.setHostWakeSettings)
+	m.HandleFunc("DELETE /api/v1/hosts/{id}/wake-settings", s.clearHostWakeSettings)
+	m.HandleFunc("POST /api/v1/hosts/{id}/wake", s.wakeHost)
 	m.HandleFunc("PUT /api/v1/hosts/{id}/cpu-overcommit", s.setHostCPUOvercommit)
 	m.HandleFunc("POST /api/v1/hosts/{id}/port-preflight", s.hostPortPreflight)
 	m.HandleFunc("POST /api/v1/hosts/drain", s.bulkDrain)
@@ -184,6 +203,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/scale-events", s.scaleEvent)
 	m.HandleFunc("GET /api/v1/audit", s.audit)
 	m.HandleFunc("GET /api/v1/stuck-jobs", s.stuckJobs)
+	m.HandleFunc("GET /api/v1/infra-retries", s.infraRetries)
 	m.HandleFunc("GET /api/v1/metrics", s.metrics)
 	m.HandleFunc("GET /api/v1/metrics/prometheus", s.prometheusMetrics)
 	m.HandleFunc("GET /api/v1/fleet/versions", s.versions)

@@ -281,7 +281,7 @@ func TestBootstrapRejectsLateEnrollmentAndIssuesFreshRetry(t *testing.T) {
 				}
 				return core.Host{}, errors.New("SSH failed")
 			})
-			if _, err := svc.runHostBootstrap(ctx, in, ""); err == nil || oldToken == "" {
+			if _, err := svc.runHostBootstrap(ctx, in, "", ""); err == nil || oldToken == "" {
 				t.Fatal("expected a failed bootstrap after grant issuance")
 			}
 			svc.MachineBootstrap = bootstrapAttempt(func(req machinebootstrap.Request, token string) (core.Host, error) {
@@ -300,7 +300,7 @@ func TestBootstrapRejectsLateEnrollmentAndIssuesFreshRetry(t *testing.T) {
 				}
 				return st.GetHost(context.Background(), resp.HostID)
 			})
-			if host, err := svc.runHostBootstrap(context.Background(), in, ""); err != nil || host.ID == "" {
+			if host, err := svc.runHostBootstrap(context.Background(), in, "", ""); err != nil || host.ID == "" {
 				t.Fatalf("retry failed: %v", err)
 			}
 		})

@@ -53,10 +53,10 @@ func TestRunActionsSendOneRequest(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	})
 	ctx := context.Background()
-	if err := errors.Join(b.CheckActionsWrite(ctx, queueScope), b.CancelWorkflowRun(ctx, queueScope, 7), b.RerunWorkflowRun(ctx, queueScope, 7)); err != nil {
+	if err := errors.Join(b.CheckActionsWrite(ctx, queueScope), b.CancelWorkflowRun(ctx, queueScope, 7), b.RerunWorkflowRun(ctx, queueScope, 7), b.RerunWorkflowJob(ctx, queueScope, 9)); err != nil {
 		t.Fatal(err)
 	}
-	want := "[POST /repos/o/r/actions/runs/7/cancel Bearer secret-token POST /repos/o/r/actions/runs/7/rerun Bearer secret-token]"
+	want := "[POST /repos/o/r/actions/runs/7/cancel Bearer secret-token POST /repos/o/r/actions/runs/7/rerun Bearer secret-token POST /repos/o/r/actions/jobs/9/rerun Bearer secret-token]"
 	if fmt.Sprint(got) != want {
 		t.Fatalf("got %v", got)
 	}

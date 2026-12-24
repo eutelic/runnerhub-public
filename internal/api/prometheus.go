@@ -253,6 +253,10 @@ func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worke
 	for _, h := range hosts {
 		p.sample("runnerhub_host_scheduling_enabled", oneIf(!h.SchedulingDisabled), "host_id", h.ID, "host", h.Name)
 	}
+	p.family("runnerhub_host_schedule_available", "gauge", "0 while the host's availability schedule or maintenance window keeps new work off it.")
+	for _, h := range hosts {
+		p.sample("runnerhub_host_schedule_available", oneIf(h.Unavailable == nil), "host_id", h.ID, "host", h.Name)
+	}
 	for _, resource := range []struct {
 		name, help string
 		value      func(core.Resources) float64

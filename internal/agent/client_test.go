@@ -127,6 +127,7 @@ func TestRunHeartbeatsAndRotatesTokensWhileCreateBlocks(t *testing.T) {
 	var results []CommandResult
 	createSent := false
 	hbSeenDuringCreate := make(chan struct{}, 1)
+	resultConfirmed := make(chan struct{}, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
@@ -139,7 +140,14 @@ func TestRunHeartbeatsAndRotatesTokensWhileCreateBlocks(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v1/agent/heartbeat":
 			heartbeats++
-			if auth == "Bearer "+currentToken {
+			// After the result, stop rotating and wait for the client to
+			// acknowledge the last rotation before canceling its session.
+			if len(results) > 0 && auth == "Bearer "+currentToken {
+				select {
+				case resultConfirmed <- struct{}{}:
+				default:
+				}
+			} else if auth == "Bearer "+currentToken {
 				prevToken = currentToken
 				tokenGen++
 				currentToken = fmt.Sprintf("token-%d", tokenGen)
@@ -193,7 +201,7 @@ func TestRunHeartbeatsAndRotatesTokensWhileCreateBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- c.Run(ctx) }()
@@ -210,15 +218,10 @@ func TestRunHeartbeatsAndRotatesTokensWhileCreateBlocks(t *testing.T) {
 	}
 	close(prov.unblockCreate)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(results)
-		mu.Unlock()
-		if n == 1 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-resultConfirmed:
+	case <-ctx.Done():
+		t.Fatal("waiting for result and heartbeat with the final token")
 	}
 	cancel()
 	<-done

@@ -78,7 +78,7 @@ func TestMCPHostResourceAuditReadsAuthenticatedHeartbeats(t *testing.T) {
 	if res := sendAudit("paired-token", audit); res.Code != http.StatusUnauthorized {
 		t.Fatalf("viewer could post audit: %d %s", res.Code, res.Body)
 	}
-	if res := sendAudit(enrolled.AgentToken, audit); res.Code != http.StatusNoContent || res.Header().Get(agent.ResourceAuditHeader) != "1" {
+	if res := sendAudit(enrolled.AgentToken, audit); res.Code != http.StatusNoContent || res.Header().Get(agent.ResourceAuditHeader) != "1" || res.Header().Get(agent.RegistryMirrorAuditHeader) != "1" {
 		t.Fatalf("authenticated audit failed: %d %s", res.Code, res.Body)
 	}
 	malformed := *audit

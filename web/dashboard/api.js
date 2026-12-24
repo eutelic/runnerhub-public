@@ -106,9 +106,12 @@ async function loadAuth(opts={}){
       show(els.login,true);show(els.install,false);show(els.logout,false);show(els.legacy,false);
       return;
     }
-    els.authstatus.textContent='Connected repositories can run GitHub Actions on this RunnerHub fleet.';
-    els.account.textContent='@'+auth.user;
-    show(els.login,false);show(els.install,true);show(els.logout,true);show(els.legacy,false);
+    const granted=isGrantedUser();
+    els.authstatus.textContent=granted
+      ?'You have '+auth.role+' access to this RunnerHub. Its owner manages who can sign in.'
+      :'Connected repositories can run GitHub Actions on this RunnerHub fleet.';
+    els.account.textContent='@'+auth.user+(granted?' · '+auth.role:'');
+    show(els.login,false);show(els.install,!granted);show(els.logout,true);show(els.legacy,false);
   }catch(e){
     if(!opts.signal?.aborted)message(e.message,'error');
   }

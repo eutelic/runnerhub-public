@@ -1,15 +1,21 @@
 package api
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +35,7 @@ type alertFleet struct {
 	states map[string]string
 	path   string
 	cfg    alertwebhook.Config
+	more   []alertwebhook.Config // destinations after cfg
 }
 
 func newAlertFleet(t *testing.T, pools int, cfg alertwebhook.Config) *alertFleet {
@@ -55,7 +62,7 @@ func (f *alertFleet) open() {
 	f.st = st
 	f.svc = &Service{Store: st, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("admin-key:admin:admin,view-key:viewer:viewer,op-key:operator:operator")})}
 	if f.cfg.URL != "" {
-		if f.svc.AlertNotifier, err = alertwebhook.New(f.cfg, st); err != nil {
+		if f.svc.AlertNotifier, err = alertwebhook.New(append([]alertwebhook.Config{f.cfg}, f.more...), st); err != nil {
 			f.t.Fatal(err)
 		}
 	}
@@ -135,7 +142,7 @@ func (f *alertFleet) drain() []string {
 	f.t.Helper()
 	out := []string{}
 	for {
-		d, ok, err := f.st.ClaimFleetAlertDelivery(f.t.Context(), f.now, f.now.Add(time.Minute))
+		d, ok, err := f.st.ClaimFleetAlertDelivery(f.t.Context(), "", f.now, f.now.Add(time.Minute))
 		if err != nil {
 			f.t.Fatal(err)
 		}
@@ -372,7 +379,7 @@ func TestUncertainOpenIsWithdrawnButResolved(t *testing.T) {
 	f := newAlertFleet(t, 10, webhookConfig)
 	f.set("error", 0, 10)
 	f.run(6)
-	if _, ok, err := f.st.ClaimFleetAlertDelivery(t.Context(), f.now, f.now.Add(time.Minute)); !ok || err != nil {
+	if _, ok, err := f.st.ClaimFleetAlertDelivery(t.Context(), "", f.now, f.now.Add(time.Minute)); !ok || err != nil {
 		t.Fatal(ok, err) // the outcome is never recorded
 	}
 	f.set("ready", 0, 10)
@@ -434,6 +441,154 @@ func TestMinimumSeverity(t *testing.T) {
 	f.set("ready", 0, 3)
 	f.run(6)
 	f.wantEvents()
+}
+
+// claimAll delivers every due event of one destination, like drain.
+func (f *alertFleet) claimAll(destination string) string {
+	f.t.Helper()
+	var out []string
+	for {
+		d, ok, err := f.st.ClaimFleetAlertDelivery(f.t.Context(), destination, f.now, f.now.Add(time.Minute))
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if !ok {
+			return strings.Join(out, "|")
+		}
+		out = append(out, d.Event+" "+d.Alert.ID+" "+d.Alert.Severity)
+		d.State = store.DeliveryDelivered
+		if err := f.st.FinishFleetAlertDelivery(f.t.Context(), d); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+func TestAlertsAreRoutedBySeverityAndKind(t *testing.T) {
+	f := newAlertFleet(t, 10, webhookConfig)
+	f.more = []alertwebhook.Config{
+		{Name: "critical", URL: "https://alerts.invalid/a", Format: "slack", MinSeverity: "critical"},
+		{Name: "outage", URL: "https://alerts.invalid/b", Format: "discord", Kinds: []string{"listener_outage"}},
+		{Name: "hosts", URL: "https://alerts.invalid/c", Kinds: []string{"host_offline", "lost_cleanup_full"}},
+	}
+	_ = f.st.Close()
+	f.open()
+	want := func(all, critical, outage, hosts string) {
+		t.Helper()
+		for name, want := range map[string]string{"": all, "critical": critical, "outage": outage, "hosts": hosts} {
+			if got := f.claimAll(name); got != want {
+				t.Errorf("%s at %s: got %q, want %q", name, f.now.Format("15:04"), got, want)
+			}
+		}
+	}
+	f.set("error", 0, 3)
+	f.run(6)
+	const warning, critical = "open listeners:none-ready warning", "open listeners:none-ready critical"
+	want(warning, "", warning, "")
+	f.set("error", 3, 10) // now of kind no_ready_listeners
+	f.run(6)
+	want(critical, critical, "", "")
+	f.set("ready", 0, 10)
+	f.run(6)
+	// Everyone who heard of it hears that it is over, though its kind changed.
+	const over = "resolve listeners:none-ready critical"
+	want(over, over, over, "")
+}
+
+func TestAlertsNameTheAffectedPool(t *testing.T) {
+	f := newAlertFleet(t, 10, webhookConfig)
+	f.set("error", 0, 1)
+	f.run(1)
+	if a := f.alert("listener:p00"); a.AffectedID != "p00" || a.AffectedName != "pool-p00" {
+		t.Fatalf("alert=%+v", a)
+	}
+}
+
+// A kind missing from alertwebhook.Kinds could not be routed.
+func TestEveryAlertCauseIsARoutableKind(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(src), "fleetAlertCandidate") {
+			continue
+		}
+		for _, m := range regexp.MustCompile(`(?:\bCause:|\bcause :?=|\.Cause =|causeHost\w+\s*=)\s*"([a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
+			found[m[1]] = true
+			if !slices.Contains(alertwebhook.Kinds, m[1]) {
+				t.Errorf("%s: cause %q is not in alertwebhook.Kinds", file, m[1])
+			}
+		}
+	}
+	if len(found) != len(alertwebhook.Kinds) {
+		t.Errorf("found causes %v, want exactly %v", found, alertwebhook.Kinds)
+	}
+}
+
+func TestDeliveryTestReportsEveryDestination(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if strings.Contains(r.URL.Path, "bad") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, r.URL.String())
+		}
+	}))
+	defer srv.Close()
+	f := newAlertFleet(t, 1, alertwebhook.Config{URL: srv.URL + "/s3cret", Token: "s3cret-token"})
+	f.more = []alertwebhook.Config{
+		{Name: "chat", URL: srv.URL + "/s3cret-bad", Format: "slack", Token: "s3cret-token"},
+		{Name: "hosts", URL: srv.URL + "/s3cret", Format: "discord", MinSeverity: "critical", Kinds: []string{"host_offline"}},
+	}
+	_ = f.st.Close()
+	f.open()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	call := func(method, path, key string) (int, string) {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		res := httptest.NewRecorder()
+		f.svc.Handler().ServeHTTP(res, req)
+		return res.Code, res.Body.String()
+	}
+	const status, test = "/api/v1/fleet-alert-delivery", "/api/v1/fleet-alert-delivery/test"
+	for _, key := range []string{"view-key", "op-key"} {
+		if code, _ := call("POST", test, key); code != 403 || hits.Load() != 0 {
+			t.Fatalf("%s: %d, %d requests", key, code, hits.Load())
+		}
+	}
+	code, body := call("POST", test, "admin-key")
+	var got fleetAlertTestResult
+	if err := json.Unmarshal([]byte(body), &got); err != nil || code != 200 || got.State != "failed" || len(got.Results) != 3 {
+		t.Fatalf("%d %s", code, body)
+	}
+	for i, want := range []string{"default delivered 200 ", "chat failed 404 HTTP 404", "hosts delivered 200 "} {
+		r := got.Results[i]
+		if s := fmt.Sprintf("%s %s %d %s", r.Destination, r.State, r.StatusCode, r.Error); s != want {
+			t.Errorf("result %q, want %q", s, want)
+		}
+	}
+	_, viewer := call("GET", status, "view-key")
+	_, admin := call("GET", status, "admin-key")
+	_, audit := call("GET", "/api/v1/audit?limit=50", "admin-key")
+	if strings.Contains(viewer, "endpoint") || strings.Count(admin, `"endpoint":"`+srv.URL+`"`) != 3 || !strings.Contains(admin, `"kinds":["host_offline"]`) {
+		t.Errorf("viewer %s\nadmin %s", viewer, admin)
+	}
+	if strings.Count(audit, "fleet_alert_delivery_test") != 3 || !strings.Contains(audit, "chat: HTTP 404") {
+		t.Errorf("audit %s", audit)
+	}
+	if all := body + viewer + admin + audit + logs.String(); strings.Contains(all, "s3cret") {
+		t.Errorf("leaked secret: %s", all)
+	}
 }
 
 func TestDeliveryDisabledQueuesNothing(t *testing.T) {

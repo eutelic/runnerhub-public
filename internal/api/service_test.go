@@ -669,17 +669,25 @@ func TestRecordWorkerUsageTracksCurrentPeakAndAverage(t *testing.T) {
 }
 
 func TestAutoTunePoolUsesObservedCompletedJobs(t *testing.T) {
+	t.Run("open host", func(t *testing.T) { testAutoTunePool(t, nil) })
+	t.Run("host outside its schedule", func(t *testing.T) {
+		testAutoTunePool(t, &core.AvailabilitySchedule{TimeZone: "UTC", Windows: []core.ScheduleWindow{{Days: []string{"tue"}, Start: "00:00", End: "24:00"}}})
+	})
+}
+
+func testAutoTunePool(t *testing.T, schedule *core.AvailabilitySchedule) {
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	st.Now = func() time.Time { return time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC) } // A Monday.
 	pool := core.RunnerPool{ID: "auto", Name: "auto", Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: "eutelic", Repository: "runnerhub"}, Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 2000, MemoryBytes: 4 << 30, DiskBytes: 20 << 30}, MaxConcurrency: 2, RunnerGroupID: 1, Labels: []string{"runnerhub"}, AutoTuneResources: true}
 	if err := st.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}}
+	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}, AvailabilitySchedule: schedule}
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatal(err)
 	}

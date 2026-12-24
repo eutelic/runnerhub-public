@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RunnerHub: GitHub Actions on compute you already own</title>
+<meta name="description" content="RunnerHub runs GitHub Actions jobs in ephemeral workers on your own NAS, servers and workstations. Install it on TrueNAS SCALE or any Docker host.">
+<link rel="icon" href="assets/runnerhub-logo.png">
+<style>
+:root{
+  --bg:#0b0f14;--surface:#141a21;--inset:#0e131a;--border:#2a323d;--border-strong:#3b4654;
+  --text:#e8edf3;--muted:#8f9ba8;--muted-strong:#b8c2cc;
+  --green:#3fb950;--yellow:#d29922;--red:#f85149;--blue:#58a6ff;
+  --mint:#5eead4;--mint-2:#34d399;--mint-bg:#10261d;--radius:12px;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+a{color:var(--mint)}
+code,.mono{font-family:var(--mono);font-size:.92em}
+code{background:var(--inset);border:1px solid var(--border);border-radius:6px;padding:.1em .35em}
+.wrap{max-width:1040px;margin:0 auto;padding:0 20px}
+header.top{display:flex;align-items:center;gap:12px;padding:18px 0}
+header.top img{width:36px;height:36px}
+header.top strong{font-size:18px}
+header.top nav{margin-left:auto;display:flex;gap:18px;flex-wrap:wrap}
+header.top nav a{color:var(--muted-strong);text-decoration:none;font-size:14px}
+header.top nav a:hover{color:var(--text)}
+.hero{padding:44px 0 28px;text-align:center}
+.hero h1{font-size:clamp(30px,5vw,48px);line-height:1.12;margin:0 0 14px;letter-spacing:-.02em}
+.hero h1 span{background:linear-gradient(120deg,var(--mint),var(--mint-2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p{color:var(--muted-strong);max-width:660px;margin:0 auto 24px;font-size:18px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;gap:8px;border-radius:10px;padding:11px 18px;font-weight:600;font-size:15px;text-decoration:none;border:1px solid var(--border-strong);color:var(--text);background:var(--surface);cursor:pointer;font-family:inherit}
+.btn:hover{border-color:var(--mint)}
+.btn.primary{background:linear-gradient(120deg,var(--mint),var(--mint-2));color:#06261c;border-color:transparent}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+.hero-img{display:block;width:100%;height:auto;margin:34px 0 0;border-radius:16px}
+section{padding:54px 0;border-top:1px solid var(--border)}
+h2{font-size:28px;margin:0 0 8px;letter-spacing:-.01em}
+.lede{color:var(--muted-strong);margin:0 0 26px;max-width:720px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px}
+.muted{color:var(--muted)}
+.small{font-size:13px}
+
+/* fleet simulator */
+.sim-controls{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.sim-grid{display:grid;grid-template-columns:260px 1fr;gap:16px}
+.queue{min-height:220px}
+.queue h3,.hosts h3{margin:0 0 10px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.job{display:flex;align-items:center;gap:8px;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:7px 10px;margin-bottom:8px;font-size:13px}
+.job .dot{width:8px;height:8px;border-radius:50%;background:var(--yellow);flex:none}
+.job .why{color:var(--muted);margin-left:auto;font-size:12px;text-align:right}
+.job.gpu{border-color:#4b3f72}
+.host{background:var(--inset);border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:12px;transition:opacity .3s,border-color .3s}
+.host.off{opacity:.45}
+.host-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.host-head strong{font-size:15px}
+.tag{font-size:11px;border:1px solid var(--border-strong);border-radius:999px;padding:1px 8px;color:var(--muted-strong)}
+.tag.pri{border-color:var(--mint-2);color:var(--mint)}
+.tag.gpu{border-color:#7c66c9;color:#b9a7f5}
+.host-head button{margin-left:auto;font:inherit;font-size:12px;background:none;color:var(--muted-strong);border:1px solid var(--border-strong);border-radius:8px;padding:3px 9px;cursor:pointer}
+.host-head button:hover{border-color:var(--mint);color:var(--text)}
+.meter{height:6px;background:#1c2530;border-radius:3px;margin:10px 0 4px;overflow:hidden}
+.meter i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--mint),var(--mint-2));transition:width .35s}
+.slots{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;min-height:44px}
+.worker{position:relative;width:104px;border:1px solid var(--mint-2);background:var(--mint-bg);border-radius:8px;padding:6px 8px;font-size:12px;overflow:hidden}
+.fresh{animation:pop .3s ease-out}
+.worker.gpu{border-color:#7c66c9;background:#1d1830}
+.worker b{display:block;font-weight:600}
+.worker span{color:var(--muted)}
+.worker i{position:absolute;left:0;bottom:0;height:3px;background:var(--mint);width:0}
+.worker.gpu i{background:#b9a7f5}
+.log{margin-top:14px;font-family:var(--mono);font-size:12.5px;color:var(--muted-strong);background:var(--inset);border:1px solid var(--border);border-radius:10px;padding:10px 12px;height:118px;overflow:auto}
+.log div{white-space:pre-wrap}
+.log .ok{color:var(--mint)}.log .warn{color:var(--yellow)}
+@keyframes pop{from{transform:scale(.85);opacity:0}to{transform:none;opacity:1}}
+
+/* lifecycle explorer */
+.steps{display:grid;grid-template-columns:300px 1fr;gap:16px}
+.steps ol{list-style:none;margin:0;padding:0;counter-reset:s}
+.steps li button{counter-increment:s;display:flex;gap:10px;align-items:baseline;width:100%;text-align:left;font:inherit;color:var(--muted-strong);background:none;border:1px solid transparent;border-radius:10px;padding:9px 12px;cursor:pointer}
+.steps li button::before{content:counter(s);font-family:var(--mono);font-size:12px;color:var(--muted);border:1px solid var(--border-strong);border-radius:50%;width:22px;height:22px;display:inline-grid;place-items:center;flex:none}
+.steps li button[aria-current=step]{background:var(--surface);border-color:var(--mint-2);color:var(--text)}
+.steps li button[aria-current=step]::before{background:var(--mint);color:#06261c;border-color:var(--mint)}
+.actors{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+.actor{border:1px solid var(--border);border-radius:10px;padding:10px;background:var(--inset);font-size:13px;transition:border-color .25s,box-shadow .25s,opacity .25s;opacity:.55}
+.actor.on{border-color:var(--mint);box-shadow:0 0 0 3px rgba(94,234,212,.12);opacity:1}
+.actor b{display:block;font-size:14px}
+.actor .holds{margin-top:6px;color:var(--muted);font-size:12px;min-height:34px}
+.actor .holds em{font-style:normal;color:var(--yellow)}
+.detail h3{margin:0 0 6px;font-size:19px}
+.detail p{margin:0 0 10px;color:var(--muted-strong)}
+.stepnav{display:flex;gap:10px;margin-top:14px}
+
+/* install */
+.install{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.install ol{margin:0;padding-left:20px}
+.install li{margin-bottom:8px;color:var(--muted-strong)}
+.install li strong{color:var(--text)}
+
+/* coffee */
+.menu{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;margin-bottom:18px}
+.cup{display:block;text-align:left;font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px 16px;cursor:pointer;transition:transform .15s,border-color .15s}
+.cup:hover{transform:translateY(-2px);border-color:var(--border-strong)}
+.cup[aria-pressed=true]{border-color:var(--mint);box-shadow:0 0 0 3px rgba(94,234,212,.12)}
+.cup .row{display:flex;align-items:center;gap:10px}
+.cup .emoji{font-size:26px;line-height:1}
+.cup .name{font-weight:600}
+.cup .price{margin-left:auto;font-family:var(--mono);color:var(--mint);font-size:17px}
+.cup .blurb{color:var(--muted);font-size:13px;margin-top:6px}
+.order{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.order .steam{font-size:34px;display:inline-block;animation:bob 2.4s ease-in-out infinite}
+@keyframes bob{50%{transform:translateY(-5px) rotate(-4deg)}}
+footer{border-top:1px solid var(--border);padding:26px 0 40px;color:var(--muted);font-size:13px}
+@media (max-width:820px){.sim-grid,.steps,.install{grid-template-columns:1fr}.actors{grid-template-columns:1fr 1fr}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+  <img src="assets/runnerhub-logo.png" alt="">
+  <strong>RunnerHub</strong>
+  <nav aria-label="Sections">
+    <a href="#fleet">Try the scheduler</a>
+    <a href="#lifecycle">How a job runs</a>
+    <a href="#install">Install</a>
+    <a href="#coffee">Coffee</a>
+    <a href="https://github.com/eutelic/runnerhub-public">GitHub</a>
+  </nav>
+</header>
+
+<div class="hero">
+  <h1>GitHub Actions on <span>compute you already own</span></h1>
+  <p>RunnerHub turns your NAS, servers and workstations into a pool of ephemeral GitHub Actions runners. One worker per job, deleted afterwards, and no inbound connection from GitHub.</p>
+  <div class="cta">
+    <a class="btn primary" href="#install">Install on TrueNAS</a>
+    <a class="btn" href="https://github.com/eutelic/runnerhub-public">Source on GitHub</a>
+  </div>
+  <img class="hero-img" src="assets/job-lifecycle.svg" width="960" height="440" alt="Animation: a queued job is picked up by the RunnerHub listener, the scheduler chooses a host, an ephemeral worker runs the job and is deleted.">
+</div>
+
+<section id="fleet">
+  <h2>Try the scheduler</h2>
+  <p class="lede">A small model of how RunnerHub places jobs. Queue some work, drain a machine, and watch where jobs go. In this demo every job asks for 2 CPUs and 4 GB of memory.</p>
+  <div class="card">
+    <div class="sim-controls">
+      <button class="btn primary" id="q1">Queue a job</button>
+      <button class="btn" id="q5">Queue five</button>
+      <button class="btn" id="qg">Queue a GPU job</button>
+      <button class="btn" id="reset">Reset</button>
+    </div>
+    <div class="sim-grid">
+      <div class="queue">
+        <h3>GitHub queue</h3>
+        <div id="queue" aria-live="polite"></div>
+        <p class="muted small" id="queue-empty">Nothing is waiting. No workers exist until a job needs one.</p>
+      </div>
+      <div class="hosts">
+        <h3>Your machines</h3>
+        <div id="hosts"></div>
+      </div>
+    </div>
+    <div class="log" id="log" role="log" aria-label="Scheduler decisions"></div>
+    <p class="muted small" style="margin:12px 0 0">Priority is a soft preference: it only decides between machines that are available and have room. Tags are hard requirements: a <code>runs-on: runnerhub-gpu</code> job waits for a machine tagged <code>gpu</code> and never lands anywhere else.</p>
+  </div>
+</section>
+
+<section id="lifecycle">
+  <h2>How one job runs</h2>
+  <p class="lede">Step through a job and see which part is involved, and which credential each part holds at that moment.</p>
+  <div class="steps">
+    <ol id="steplist"></ol>
+    <div class="card">
+      <div class="actors" id="actors"></div>
+      <div class="detail" id="detail" aria-live="polite"></div>
+      <div class="stepnav">
+        <button class="btn" id="prev">Back</button>
+        <button class="btn primary" id="next">Next step</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <p class="lede">RunnerHub ships as container images. It needs a Docker host and a GitHub App. This is an alpha release for private repositories you trust.</p>
+  <div class="install">
+    <div class="card">
+      <h3 style="margin-top:0">TrueNAS SCALE 24.10 or later</h3>
+      <ol>
+        <li><strong>Create datasets</strong> for RunnerHub's data, agent state and secrets.</li>
+        <li><strong>Create a GitHub App</strong> and store its client secret and private key on the NAS.</li>
+        <li><strong>Check the host</strong> with <code>preflight-host.sh</code> and the images with <code>check-images.sh</code>.</li>
+        <li><strong>Generate the app YAML</strong> with <code>prepare-compose.sh</code>.</li>
+        <li><strong>Apps &rarr; Discover Apps &rarr; Custom App &rarr; Install via YAML</strong>, then paste it.</li>
+        <li><strong>Run <code>verify.sh</code></strong>, open the dashboard, sign in with GitHub and connect a repository.</li>
+        <li><strong>Use it:</strong> set <code>runs-on: runnerhub</code> in a workflow.</li>
+      </ol>
+      <p style="margin-bottom:0"><a href="https://github.com/eutelic/runnerhub-public/tree/main/deploy/truenas">TrueNAS guide</a></p>
+    </div>
+    <div class="card">
+      <h3 style="margin-top:0">Linux with Docker</h3>
+      <ol>
+        <li><strong>Download the release bundle</strong> and unpack it.</li>
+        <li><strong>Run <code>init-env.sh</code></strong> to generate the internal secrets, and set <code>RUNNERHUB_PUBLIC_URL</code> in <code>.env</code>.</li>
+        <li><strong>Create the data directory</strong> with <code>sudo mkdir -p /var/lib/runnerhub</code>.</li>
+        <li><strong>Start the stack</strong> with <code>docker compose --env-file .env -f compose.yaml up -d --wait</code>.</li>
+        <li><strong>Print the one-time setup link</strong> with <code>docker compose --env-file .env -f compose.yaml exec control runnerhub-setup-link</code> and open it. RunnerHub creates its GitHub App for you.</li>
+        <li><strong>Connect repositories</strong>, then add more machines from the Hosts page.</li>
+      </ol>
+      <p style="margin-bottom:0"><a href="https://github.com/eutelic/runnerhub-public/blob/main/docs/SELF_HOSTING.md">Self-hosting guide</a></p>
+    </div>
+  </div>
+  <p class="muted small" style="margin-top:16px">RunnerHub is built for private repositories you trust. The agent has the host's Docker socket, so treat it as root-equivalent. Workflow containers never get that socket. Read the <a href="https://github.com/eutelic/runnerhub-public/blob/main/docs/SECURITY.md">security model</a> before you install.</p>
+</section>
+
+<section id="coffee">
+  <h2>Buy me a coffee</h2>
+  <p class="lede">RunnerHub is free software under the AGPL, written on evenings and a lot of caffeine. If it saves you runner minutes, pick something from the menu.</p>
+  <div class="menu" id="menu"></div>
+  <div class="order card">
+    <span class="steam" aria-hidden="true">☕</span>
+    <div>
+      <div id="order-line" style="font-weight:600"></div>
+      <div class="muted small" id="order-note"></div>
+    </div>
+    <a class="btn primary" id="order-btn" style="margin-left:auto" rel="noopener">Pay</a>
+  </div>
+</section>
+
+<footer>
+  RunnerHub is licensed under the <a href="https://github.com/eutelic/runnerhub-public/blob/main/LICENSE">GNU AGPL v3.0</a> only. This page loads nothing from other sites and sets no cookies.
+</footer>
+</div>
+
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+// Each section is rebuilt from its state. Controls carry a data-key, so that the
+// one with keyboard focus can be focused again after its section was rebuilt.
+function redraw(build){
+  const key=document.activeElement&&document.activeElement.dataset.key;
+  build();
+  if(key){const again=document.querySelector('[data-key="'+key+'"]');if(again)again.focus({preventScroll:true});}
+}
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;};
+
+/* ---------- Coffee menu. Keep the tiers and the link in step with the Support section of README.md. ---------- */
+const SUPPORT_URL=amount=>'https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount='+amount;
+const MENU=[
+  {emoji:'🏠',name:'Home brewed',amount:2,blurb:'Made in my own kitchen. Still counts.'},
+  {emoji:'⛽',name:'Gas station drip',amount:3,blurb:'Questionable, hot, and gets the job done.'},
+  {emoji:'🍟',name:"McDonald's drive-thru",amount:5,blurb:'Large, and yes, I got the hash brown.'},
+  {emoji:'🥛',name:'Coffee shop latte',amount:7,blurb:'Oat milk, a little leaf drawn in the foam.'},
+  {emoji:'⚗️',name:'Fancy pour-over',amount:12,blurb:'Single origin, with tasting notes I pretend to notice.'},
+  {emoji:'🫘',name:'A whole bag of beans',amount:25,blurb:'Fuels roughly one new provider.'},
+];
+let chosen=2;
+function drawMenu(){
+  const menu=$('menu');menu.textContent='';
+  MENU.forEach((m,i)=>{
+    const b=el('button','cup');b.type='button';b.dataset.key='cup-'+i;b.setAttribute('aria-pressed',String(i===chosen));
+    const row=el('div','row');
+    const e=el('span','emoji',m.emoji);e.setAttribute('aria-hidden','true');
+    row.append(e,el('span','name',m.name),el('span','price','$'+m.amount));
+    b.append(row,el('div','blurb',m.blurb));
+    b.addEventListener('click',()=>{chosen=i;redraw(drawMenu);});
+    menu.append(b);
+  });
+  const m=MENU[chosen];
+  $('order-line').textContent=m.name+', $'+m.amount;
+  $('order-note').textContent='One-time, through GitHub Sponsors. Opens in a new tab.';
+  const a=$('order-btn');a.href=SUPPORT_URL(m.amount);a.target='_blank';a.textContent='Buy this coffee';
+}
+drawMenu();
+
+/* ---------- Lifecycle explorer ---------- */
+const ACTORS=[
+  {id:'github',name:'GitHub',base:'Queue and logs'},
+  {id:'control',name:'Control plane',base:'GitHub App key'},
+  {id:'agent',name:'Agent on your host',base:'Its own rotating credential'},
+  {id:'worker',name:'Ephemeral worker',base:'',absent:'Not created yet'},
+];
+const STEPS=[
+  {title:'A job is queued',on:['github'],text:'A workflow with runs-on: runnerhub is triggered. GitHub puts the job in its queue. Nothing runs on your side yet, and no idle runner is waiting.',holds:{}},
+  {title:'The listener sees it',on:['github','control'],text:'The scale-set listener keeps an outbound connection to GitHub and learns about the job from it. GitHub never connects in, so you need no webhook, no public endpoint and no port forward.',holds:{}},
+  {title:'The scheduler picks a host',on:['control'],text:'The scheduler filters for hosts that are online and not draining, match the required tags and have the CPU, memory and disk the worker asks for. Among those it prefers the highest priority.',holds:{}},
+  {title:'A JIT config is issued',on:['github','control'],text:'The control plane uses its GitHub App to ask GitHub for a just-in-time runner configuration. It is short-lived and good for one runner.',holds:{control:'GitHub App key + JIT config'}},
+  {title:'The agent starts a worker',on:['control','agent','worker'],text:'The agent on the chosen host collects the command over its own outbound connection and creates a fresh container. The worker gets the JIT config and nothing else: no App key, no token that outlives the job.',holds:{control:'GitHub App key',worker:'JIT config only'}},
+  {title:'The job runs',on:['github','worker'],text:'The runner registers with GitHub, takes one job and streams its logs to GitHub as usual. RunnerHub treats the worker as healthy only once GitHub reports that exact runner as online.',holds:{worker:'JIT config only'}},
+  {title:'The worker is deleted',on:['control','agent'],text:'When the job ends, the agent deletes the worker by its stored ID, never by guessing from a name. A reconciler compares the host and GitHub afterwards and removes anything that should not be there.',holds:{},gone:true},
+];
+let step=0;
+function drawSteps(){
+  const list=$('steplist');list.textContent='';
+  STEPS.forEach((s,i)=>{
+    const li=el('li'),b=el('button',null,s.title);b.type='button';b.dataset.key='step-'+i;
+    if(i===step)b.setAttribute('aria-current','step');
+    b.addEventListener('click',()=>{step=i;redraw(drawSteps);});
+    li.append(b);list.append(li);
+  });
+  const s=STEPS[step],actors=$('actors');actors.textContent='';
+  ACTORS.forEach(a=>{
+    const d=el('div','actor'+(s.on.includes(a.id)?' on':''));
+    d.append(el('b',null,a.name));
+    const h=el('div','holds');
+    const special=s.holds[a.id];
+    // The worker exists only from the step that creates it until it is deleted.
+    if(a.id==='worker'&&!special)h.append(s.gone?'Deleted':a.absent);
+    else{h.append('Holds: ');h.append(special?el('em',null,special):a.base);}
+    d.append(h);actors.append(d);
+  });
+  const detail=$('detail');detail.textContent='';
+  detail.append(el('h3',null,(step+1)+'. '+s.title),el('p',null,s.text));
+  $('prev').disabled=step===0;
+  $('next').textContent=step===STEPS.length-1?'Start over':'Next step';
+}
+$('prev').addEventListener('click',()=>{if(step>0){step--;drawSteps();}});
+$('next').addEventListener('click',()=>{step=(step+1)%STEPS.length;drawSteps();});
+drawSteps();
+
+/* ---------- Fleet simulator ---------- */
+const JOB={cpu:2,mem:4},TICK=200;
+let hosts,queue,nextId,timer;
+function resetSim(){
+  hosts=[
+    {id:'truenas',label:'truenas',spec:'TrueNAS SCALE',cpu:8,mem:32,priority:10,tags:[],online:true,workers:[]},
+    {id:'workstation',label:'workstation',spec:'Linux desktop',cpu:12,mem:64,priority:5,tags:['gpu'],online:true,workers:[]},
+    {id:'minipc',label:'mini-pc',spec:'Spare mini PC',cpu:4,mem:16,priority:1,tags:[],online:true,workers:[]},
+  ];
+  queue=[];nextId=128;$('log').textContent='';shown.clear();
+  say('Three machines enrolled. Queue a job to see where it goes.');
+  draw();
+}
+function say(text,cls){
+  const log=$('log'),line=el('div',cls,text);log.append(line);
+  while(log.children.length>60)log.firstChild.remove();
+  log.scrollTop=log.scrollHeight;
+}
+const used=h=>h.workers.reduce((a,w)=>({cpu:a.cpu+JOB.cpu,mem:a.mem+JOB.mem}),{cpu:0,mem:0});
+const fits=h=>{const u=used(h);return h.cpu-u.cpu>=JOB.cpu&&h.mem-u.mem>=JOB.mem;};
+function enqueue(gpu){
+  queue.push({id:nextId++,gpu,why:'queued'});
+}
+// Place every queued job that fits: compatibility and room first, then priority.
+function schedule(){
+  const waiting=[];
+  for(const job of queue){
+    const compatible=hosts.filter(h=>!job.gpu||h.tags.includes('gpu'));
+    const online=compatible.filter(h=>h.online);
+    const open=online.filter(fits).sort((a,b)=>b.priority-a.priority);
+    if(open.length){
+      const h=open[0],length=job.gpu?9000:5000+Math.random()*4000;
+      h.workers.push({job,left:length,total:length});
+      // Name every machine with a higher priority that was passed over, and why.
+      const skipped=compatible.filter(x=>x.priority>h.priority).sort((x,y)=>y.priority-x.priority);
+      const reason=job.gpu?'it has the gpu tag':!skipped.length?'highest priority with room':
+        skipped.map(x=>x.label+' is '+(x.online?'full':'draining')).join(', ')+', fell back';
+      say('#'+job.id+' → '+h.label+': '+reason,'ok');
+    }else{
+      const why=!compatible.length?'no machine has the gpu tag':!online.length?(job.gpu?'gpu machine is draining':'every machine is draining'):(job.gpu?'gpu machine is full':'every machine is full');
+      if(job.why!==why){job.why=why;say('#'+job.id+' waits: '+why,'warn');}
+      waiting.push(job);
+    }
+  }
+  queue=waiting;
+}
+function tick(){
+  let changed=false;
+  for(const h of hosts){
+    for(const w of h.workers){w.left-=TICK;if(w.left<=0&&!w.done){w.done=true;changed=true;say('#'+w.job.id+' finished on '+h.label+', worker deleted');}}
+    h.workers=h.workers.filter(w=>!w.done);
+  }
+  const before=queue.length;schedule();
+  if(changed||queue.length!==before)redraw(draw);else progress();
+}
+function progress(){
+  document.querySelectorAll('.worker').forEach(n=>{
+    const h=hosts.find(x=>x.id===n.dataset.host),w=h&&h.workers.find(x=>String(x.job.id)===n.dataset.job);
+    if(w)n.querySelector('i').style.width=Math.min(100,100*(1-w.left/w.total))+'%';
+  });
+}
+const shown=new Set();
+function draw(){
+  const fresh=key=>{const isNew=!shown.has(key);live.add(key);return isNew?' fresh':'';},live=new Set();
+  const q=$('queue');q.textContent='';
+  queue.forEach(j=>{
+    const d=el('div','job'+(j.gpu?' gpu':'')+fresh('q'+j.id));
+    d.append(el('span','dot'),el('span',null,'#'+j.id+(j.gpu?' gpu':'')),el('span','why',j.why));
+    q.append(d);
+  });
+  $('queue-empty').hidden=queue.length>0;
+  const box=$('hosts');box.textContent='';
+  hosts.forEach(h=>{
+    const d=el('div','host'+(h.online||h.workers.length?'':' off')),head=el('div','host-head');
+    head.append(el('strong',null,h.label),el('span','muted small',h.spec+' · '+h.cpu+' CPU · '+h.mem+' GB'));
+    head.append(el('span','tag pri','priority '+h.priority));
+    h.tags.forEach(t=>head.append(el('span','tag gpu',t)));
+    const b=el('button',null,h.online?'Drain':'Resume');b.type='button';b.dataset.key='drain-'+h.id;
+    b.addEventListener('click',()=>{
+      // Draining: running jobs finish, and no new worker is placed here.
+      h.online=!h.online;
+      say(h.label+(h.online?' takes work again':' is draining: '+(h.workers.length?'running jobs finish, ':'')+'no new workers'),h.online?null:'warn');
+      schedule();redraw(draw);
+    });
+    head.append(b);
+    const u=used(h),meter=el('div','meter'),bar=el('i');bar.style.width=(100*u.cpu/h.cpu)+'%';meter.append(bar);
+    const slots=el('div','slots');
+    h.workers.forEach(w=>{
+      const n=el('div','worker'+(w.job.gpu?' gpu':'')+fresh('w'+w.job.id));n.dataset.host=h.id;n.dataset.job=w.job.id;
+      n.append(el('b',null,'#'+w.job.id),el('span',null,w.job.gpu?'gpu worker':'worker'),el('i'));
+      n.querySelector('i').style.width=Math.min(100,100*(1-w.left/w.total))+'%';
+      slots.append(n);
+    });
+    if(!h.workers.length)slots.append(el('span','muted small',h.online?'idle, no workers':'drained'));
+    d.append(head,meter,el('div','muted small',u.cpu+' of '+h.cpu+' CPU in use'),slots);
+    box.append(d);
+  });
+  shown.clear();live.forEach(key=>shown.add(key));
+}
+$('q1').addEventListener('click',()=>{enqueue(false);schedule();draw();});
+$('q5').addEventListener('click',()=>{for(let i=0;i<5;i++)enqueue(false);schedule();draw();});
+$('qg').addEventListener('click',()=>{enqueue(true);schedule();draw();});
+$('reset').addEventListener('click',resetSim);
+resetSim();
+timer=setInterval(tick,TICK);
+</script>
+</body>
+</html>

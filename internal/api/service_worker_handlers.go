@@ -369,7 +369,7 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	aggregateResources := pool.Isolation == core.IsolationContainerDinD && scheduler.HostSupportsAggregateResourceGroups(decision.Host)
-	worker := core.Worker{ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: jit.RunnerName, GitHubRunnerID: jit.RunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, Repository: in.Repository, WorkflowRef: in.Workflow, CreatedAt: now, UpdatedAt: now}
+	worker := core.Worker{ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: jit.RunnerName, GitHubRunnerID: jit.RunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, EgressPolicy: pool.EgressPolicy, EgressAllow: pool.EgressAllow, Repository: in.Repository, WorkflowRef: in.Workflow, CreatedAt: now, UpdatedAt: now}
 	if err := s.Store.UpsertWorker(r.Context(), worker); err != nil {
 		_ = s.GitHub.DeleteRunner(r.Context(), pool.Scope, jit.RunnerID)
 		problem(w, 500, err)
@@ -794,6 +794,7 @@ func (s *Service) persistScaleEventWorker(r *http.Request, before core.Worker, w
 	now := time.Now().UTC()
 	wk.CompletedAt = normalizeCompletionTime(wk.StartedAt, wk.CompletedAt, now)
 	wk.UpdatedAt = now
+	store.NoteJobStarted(r.Context(), s.Store, before, *wk)
 	saved, err := s.Store.UpdateWorkerIfUnchanged(r.Context(), before, *wk)
 	if err == nil && !saved {
 		return errScaleEventWorkerChanged
@@ -1136,7 +1137,7 @@ func (s *Service) enqueueWorker(ctx context.Context, pool core.RunnerPool, runne
 	id := "worker-" + randomID()
 	now := time.Now().UTC()
 	aggregateResources := pool.Isolation == core.IsolationContainerDinD && scheduler.HostSupportsAggregateResourceGroups(decision.Host)
-	worker := core.Worker{Warm: warm, ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: runnerName, GitHubRunnerID: githubRunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, Repository: repository, WorkflowRef: workflow, CreatedAt: now, UpdatedAt: now}
+	worker := core.Worker{Warm: warm, ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: runnerName, GitHubRunnerID: githubRunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, EgressPolicy: pool.EgressPolicy, EgressAllow: pool.EgressAllow, Repository: repository, WorkflowRef: workflow, CreatedAt: now, UpdatedAt: now}
 	spec := provider.NewWorkerSpec(pool, worker, jitConfig)
 	spec.CPUWeight = scheduler.WorkerCPUWeight(decision, pool)
 	if err := s.Hub.EnqueueWorkerCreate(ctx, worker, spec); err != nil {

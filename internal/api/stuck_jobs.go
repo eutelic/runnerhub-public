@@ -49,17 +49,37 @@ func (s *Service) sessionRefreshes(ctx context.Context) (map[string]string, erro
 	return out, nil
 }
 
-// stuckJobs is the watchdog's read-only history for the Diagnostics page.
+// stuckJobs is the stuck-job watchdog's read-only history for the Diagnostics
+// page.
 func (s *Service) stuckJobs(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.Store.(store.StuckJobStore)
+	if !ok {
+		writeWatchdogHistory(w, r, s.StuckJobMode, nil)
+		return
+	}
+	writeWatchdogHistory(w, r, s.StuckJobMode, st.ListStuckJobEvents)
+}
+
+// infraRetries is the same for jobs lost with their host or worker.
+func (s *Service) infraRetries(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.Store.(store.InfraRetryStore)
+	if !ok {
+		writeWatchdogHistory(w, r, s.InfraRetryMode, nil)
+		return
+	}
+	writeWatchdogHistory(w, r, s.InfraRetryMode, st.ListInfraRetryEvents)
+}
+
+func writeWatchdogHistory(w http.ResponseWriter, r *http.Request, mode string, list func(context.Context, int) ([]core.AuditEvent, error)) {
 	out := struct {
 		Mode   string            `json:"mode"`
 		Events []core.AuditEvent `json:"events"`
-	}{Mode: s.StuckJobMode, Events: []core.AuditEvent{}}
+	}{Mode: mode, Events: []core.AuditEvent{}}
 	if out.Mode == "" {
 		out.Mode = stuckjobs.ModeOff
 	}
-	if st, ok := s.Store.(store.StuckJobStore); ok {
-		events, err := st.ListStuckJobEvents(r.Context(), stuckJobEventLimit)
+	if list != nil {
+		events, err := list(r.Context(), stuckJobEventLimit)
 		if err != nil {
 			problem(w, http.StatusInternalServerError, err)
 			return

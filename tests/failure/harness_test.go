@@ -255,16 +255,23 @@ func (c *controlPlane) advance(d time.Duration) {
 }
 
 // loseForGood makes an offline host look unseen for longer than the host-lost
-// threshold, by a control plane that was listening all that time. The other
-// hosts and their workers are not aged.
+// threshold.
 func (c *controlPlane) loseForGood(id string) {
+	c.t.Helper()
+	c.loseFor(id, reconcile.DefaultHostLostAfter+time.Minute)
+}
+
+// loseFor makes an offline host look unseen for that long, by a control plane
+// that was listening all that time. The other hosts and their workers are not
+// aged.
+func (c *controlPlane) loseFor(id string, d time.Duration) {
 	c.t.Helper()
 	if h := c.host(id); h.State != core.HostOffline {
 		c.t.Fatalf("host is %s, not offline", h.State)
 	}
-	long := time.Now().Add(-reconcile.DefaultHostLostAfter - time.Minute)
-	c.exec(`UPDATE control_plane_listening SET data=json_set(data,'$.since',?)`, long)
-	c.exec(`UPDATE hosts SET data=json_set(data,'$.lastSeenAt',?) WHERE id=?`, long, id)
+	since := time.Now().Add(-d)
+	c.exec(`UPDATE control_plane_listening SET data=json_set(data,'$.since',?)`, since)
+	c.exec(`UPDATE hosts SET data=json_set(data,'$.lastSeenAt',?) WHERE id=?`, since, id)
 }
 
 // wasDownFor makes a stopped control plane look as if it stopped that long ago,

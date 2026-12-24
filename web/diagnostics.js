@@ -442,10 +442,9 @@ function showCleanupEvidence(metrics){
   container.append(legacy);
 }
 
-function showStuckJobs(stuckJobs){
-  const container=document.getElementById('stuck-jobs');
+function showWatchdog(id,{summary,rows}){
+  const container=document.getElementById(id);
   if(!container)return;
-  const {summary,rows}=window.RunnerHubQueueDiagnostics.describeStuckJobs(stuckJobs?.ok?stuckJobs.value:null);
   const note=document.createElement('p');
   note.textContent=summary;
   container.replaceChildren(note);
@@ -465,7 +464,7 @@ async function buildBundle(){
   statusEl.className='';
   statusEl.textContent='Collecting diagnostics…';
   try{
-    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories,stuckJobs]=await Promise.all([
+    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories,stuckJobs,infraRetries]=await Promise.all([
       collect('auth','/auth/github/status'),
       collect('hosts','/api/v1/hosts'),
       collect('pools','/api/v1/pools'),
@@ -477,14 +476,17 @@ async function buildBundle(){
       collect('versions','/api/v1/fleet/versions'),
       collect('metrics','/api/v1/metrics'),
       collect('repositories','/api/v1/github/connected-repositories'),
-      collect('stuckJobs','/api/v1/stuck-jobs')
+      collect('stuckJobs','/api/v1/stuck-jobs'),
+      collect('infraRetries','/api/v1/infra-retries')
     ]);
     const fullWorkerEvidence=workers.ok?{ok:true,value:workers.value}:workers;
     if(workers.ok)workers.value=sortWorkers(workers.value);
     showReadiness(pools,scalesets,poolHealth);
     showRepositoryAudit(repositories,pools,scalesets,poolHealth,fullWorkerEvidence);
     showCleanupEvidence(metrics);
-    showStuckJobs(stuckJobs);
+    const {describeStuckJobs,describeInfraRetries}=window.RunnerHubQueueDiagnostics;
+    showWatchdog('stuck-jobs',describeStuckJobs(stuckJobs?.ok?stuckJobs.value:null));
+    showWatchdog('infra-retries',describeInfraRetries(infraRetries?.ok?infraRetries.value:null));
     incidentSnapshot=[fullWorkerEvidence,pools,hosts,scalesets,runtime];
     renderIncidents();
     if(auth.ok&&auth.value&&typeof auth.value==='object'){
@@ -509,7 +511,8 @@ async function buildBundle(){
       poolEligibility:poolHealth,
       versions,
       metrics,
-      stuckJobs
+      stuckJobs,
+      infraRetries
     };
     bundleEl.value=JSON.stringify(bundle,null,2);
     statusEl.className='success';

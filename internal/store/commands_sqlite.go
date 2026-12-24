@@ -111,16 +111,24 @@ func (s *SQLite) LeaseCommandsFiltered(ctx context.Context, hostID string, now, 
 }
 
 func queryLeasableCommands(ctx context.Context, tx *sql.Tx, hostID, nowStamp string, limit int, filter CommandLeaseFilter) ([]leasedCommandRow, error) {
-	var got []leasedCommandRow
-	if !filter.InspectOnly {
-		mutationLimit := limit
-		if filter.MaxMutations > 0 {
-			mutationLimit = min(limit, filter.MaxMutations)
-		}
-		var err error
-		got, err = scanLeasableCommands(ctx, tx, `SELECT id,payload,attempts FROM agent_commands AS c
+	var wakes, mutations []leasedCommandRow
+	var err error
+	if wakeLimit := filter.inspectLimit(limit, 0); wakeLimit > 0 {
+		wakes, err = scanLeasableCommands(ctx, tx, `SELECT id,payload,attempts FROM agent_commands
 WHERE host_id=? AND acked_at IS NULL AND (lease_until IS NULL OR lease_until<=?)
-AND command_type!='inspect'
+AND command_type='wake-host'
+ORDER BY created_at,id LIMIT ?`, hostID, nowStamp, wakeLimit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if mutationLimit := limit - len(wakes); !filter.InspectOnly && mutationLimit > 0 {
+		if filter.MaxMutations > 0 {
+			mutationLimit = min(mutationLimit, filter.MaxMutations)
+		}
+		mutations, err = scanLeasableCommands(ctx, tx, `SELECT id,payload,attempts FROM agent_commands AS c
+WHERE host_id=? AND acked_at IS NULL AND (lease_until IS NULL OR lease_until<=?)
+AND command_type NOT IN ('inspect','wake-host')
 AND NOT EXISTS (SELECT 1 FROM workers AS w WHERE c.command_type='create' AND w.id=c.worker_id
     AND json_extract(w.data,'$.state')='deleted')
 ORDER BY created_at,id LIMIT ?`, hostID, nowStamp, mutationLimit)
@@ -128,7 +136,8 @@ ORDER BY created_at,id LIMIT ?`, hostID, nowStamp, mutationLimit)
 			return nil, err
 		}
 	}
-	remaining := filter.inspectLimit(limit, len(got))
+	got := append(wakes, mutations...)
+	remaining := filter.inspectLimit(limit, len(mutations)) - len(wakes)
 	if remaining <= 0 {
 		return got, nil
 	}

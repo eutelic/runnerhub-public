@@ -95,6 +95,13 @@ func (c *controlFake) redeploy(t *testing.T, want string) deploymentRecord {
 	t.Cleanup(srv.Close)
 	s := &Service{Policy: selfPolicy(t, srv.URL), TrueNAS: &fakeTrueNAS{},
 		MaintenanceToken: "trusted-admin-key", AuditPath: filepath.Join(t.TempDir(), "audits.jsonl")}
+	// Three readiness probes take at least four seconds. Leave room for
+	// scheduling delays without extending tests that exercise expiry.
+	if want == "success" {
+		target := s.Policy.targets["runnerhub"]
+		target.TimeoutSeconds = 20
+		s.Policy.targets["runnerhub"] = target
+	}
 	if rec := requestSelfRedeploy(s.Handler()); rec.Code != http.StatusAccepted {
 		t.Fatalf("request %d: %s", rec.Code, rec.Body.String())
 	}

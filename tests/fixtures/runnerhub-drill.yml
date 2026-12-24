@@ -1,0 +1,40 @@
+name: RunnerHub drill
+
+# Used by scripts/dev_failure_drill.py on a private tester repository only.
+on:
+  workflow_dispatch:
+    inputs:
+      indexes:
+        description: JSON list of job numbers, such as [1,2,3]
+        required: true
+        type: string
+      max_parallel:
+        description: Jobs GitHub may offer at once
+        required: true
+        type: string
+      hold_seconds:
+        description: Seconds each job stays active
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  soak:
+    # The live soak report finds the jobs by this name.
+    name: soak (${{ matrix.index }})
+    runs-on: runnerhub
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        index: ${{ fromJSON(inputs.indexes) }}
+    steps:
+      - name: Hold the runner
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          set -euo pipefail
+          echo "runner=$RUNNER_NAME"
+          sleep "$HOLD_SECONDS"

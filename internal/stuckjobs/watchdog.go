@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -175,10 +176,19 @@ func (w *Watchdog) scanRepo(ctx context.Context, repo string, pools []core.Runne
 // but never that it is stuck: GitHub may be refusing the workflow by policy.
 func evaluateJob(job Job, repo string, pools []core.RunnerPool, hosts []core.Host, workers []core.Worker, now time.Time, p Policy) (Finding, bool) {
 	var stuck *Finding
+	settledHosts, settledWorkers := settle(hosts, workers, now, p.Threshold)
 	for _, pool := range pools {
-		health := fleet.PoolHealth(pool, hosts, workers, now)
-		a := CheckAssignment(job, repo, pool, workers, health.CapacityLimit > health.ActiveWorkers, now, p.Threshold)
 		labels := append([]string{pool.ScaleSetName}, pool.Labels...)
+		if !labelsServable(job.Labels, labels) {
+			continue
+		}
+		health := fleet.PoolHealth(pool, hosts, workers, now)
+		hasRoom := health.CapacityLimit > health.ActiveWorkers
+		settled := fleet.PoolHealth(pool, settledHosts, workers, now)
+		if hasRoom && settled.CapacityLimit <= settled.ActiveWorkers {
+			return Finding{}, false // GitHub may not have used the woken host's room yet.
+		}
+		a := CheckAssignment(job, repo, pool, settledWorkers, hasRoom, now, p.Threshold)
 		// This only detects; retry mode counts its re-runs in durable records.
 		switch d := Evaluate(job, labels, a.Assigned, 0, now, p); d {
 		case DecisionIgnore:
@@ -195,6 +205,28 @@ func evaluateJob(job Job, repo string, pools []core.RunnerPool, hosts []core.Hos
 		return Finding{}, false
 	}
 	return *stuck, true
+}
+
+// settle treats recently woken hosts as still offline, because a job that waited
+// for one is over the threshold as soon as the host comes online. For the same
+// reason it leaves out their idle runners from before the wake, except those
+// young enough to count as starting. The hosts stay in the list, which also
+// accounts for their workers.
+func settle(hosts []core.Host, workers []core.Worker, now time.Time, threshold time.Duration) ([]core.Host, []core.Worker) {
+	hosts = slices.Clone(hosts)
+	woke := map[string]time.Time{}
+	for i := range hosts {
+		if h := &hosts[i]; !h.WokeAt.IsZero() && now.Sub(h.WokeAt) < settleTime {
+			woke[h.ID] = h.WokeAt
+			h.State = core.HostOffline
+		}
+	}
+	if len(woke) == 0 {
+		return hosts, workers
+	}
+	return hosts, slices.DeleteFunc(slices.Clone(workers), func(w core.Worker) bool {
+		return !w.HasJobEvidence() && w.CreatedAt.Before(woke[w.HostID]) && now.Sub(w.CreatedAt) >= threshold
+	})
 }
 
 // poolsByRepo maps "owner/repo" to the enabled pools that serve it.

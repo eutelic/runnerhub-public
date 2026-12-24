@@ -20,6 +20,32 @@ function updateBulkCount(){
   if(button)button.disabled=bulkConnecting||bulkSelected.size===0;
   renderConnectAll();
 }
+// Network profile inputs shared by every pool form. keepLabel adds a choice for
+// forms that do not show the pool they update.
+function egressFields(pool,keepLabel='',disabled=''){
+  const policy=poolEgressPolicy(pool);
+  const allow=(pool?.egressAllow||[]).join(', ');
+  const option=(value,label)=>'<option value="'+value+'"'+(!keepLabel&&value===policy?' selected':'')+'>'+esc(label)+'</option>';
+  return '<div class="resource-grid" data-egress data-egress-policy="'+esc(keepLabel?'':policy)+'" data-egress-allow="'+esc(allow)+'">'+
+      '<label>Network access (admin)<select data-egress-field="policy"'+disabled+'>'+(keepLabel?option('',keepLabel):'')+
+        option('open','Open (LAN and internet)')+option('internet-only','Internet only')+'</select></label>'+
+      '<label>Internet-only exceptions<input data-egress-field="allow" value="'+esc(allow)+'" placeholder="192.168.1.10:5000, 10.0.5.0/24"'+disabled+'></label>'+
+    '</div>'+
+    '<div class="resource-note muted">Internet only blocks private networks, the Docker host and all IPv6, except the listed IPv4 addresses, CIDRs or address:port pairs. It needs a Docker host that has verified enforcement and applies to newly created runners.</div>';
+}
+
+// Returns only a changed profile: the API reserves this setting for admins, so
+// an operator must still be able to save the rest of the form.
+function readEgress(panel){
+  const box=panel?.querySelector('[data-egress]');
+  if(!box)return {};
+  const policy=box.querySelector('[data-egress-field="policy"]').value;
+  const allow=box.querySelector('[data-egress-field="allow"]').value.split(',').map(x=>x.trim()).filter(Boolean);
+  if(!policy)return {};
+  if(policy===box.dataset.egressPolicy&&(policy==='open'||allow.join(', ')===box.dataset.egressAllow))return {};
+  return policy==='open'?{egressPolicy:policy}:{egressPolicy:policy,egressAllow:allow};
+}
+
 function resourceEditor(repo,pool){
   const connected=Boolean(pool);
   const cpu=pool?.resources?.cpuMillis?cpuCores(pool.resources.cpuMillis):2.5;
@@ -35,6 +61,7 @@ function resourceEditor(repo,pool){
       '<label>Max concurrent<input data-field="concurrency" type="number" min="1" step="1" value="'+esc(max)+'"></label>'+
     '</div>'+
     '<label class="check-row"><input data-field="autotune" type="checkbox"'+(pool?.autoTuneResources?' checked':'')+'> Auto-size CPU/RAM from observed job usage</label>'+
+    egressFields(pool)+
     '<div class="resource-note muted">CPU/RAM are worker limits. On verified aggregate-capable Docker hosts, DinD profiles use one total logical-worker budget across the runner, daemon, and nested containers. Unsupported hosts keep a conservative two-envelope fallback. Auto-size uses only compatible telemetry; manual CPU/RAM changes start a fresh learning window. Limits apply to newly created runners.</div>'+
     '<div class="publisher-actions"><button data-resource-action="'+(connected?'update':'connect')+'" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'"'+poolAttr+'>'+esc(action)+'</button>'+
       (connected?'<button class="secondary" data-learning-reset data-pool-id="'+esc(pool.id)+'" data-learning-label="standard runner">Reset learning</button>':'')+
@@ -73,6 +100,7 @@ function publisherEditor(repo,pool,status,runtime,hostAvailable,standardConnecte
       '<label>Max publishers<input data-publisher-field="concurrency" type="number" min="1" step="1" value="'+esc(max)+'"></label>'+
     '</div>'+
     '<label class="check-row"><input data-publisher-field="autotune" type="checkbox"'+(pool?.autoTuneResources?' checked':'')+'> Auto-size publisher CPU/RAM from observed jobs</label>'+
+    egressFields(pool)+
     '<div class="resource-note muted">Max publishers is an upper bound, not a guarantee of runnable capacity. Publisher CPU/RAM is the total budget per logical worker on verified aggregate-capable hosts; unsupported hosts keep the conservative two-envelope reservation. Auto-size learns only from verified aggregate jobs, so legacy per-container samples are not mixed. Each publisher reserves the configured disk on one Docker-in-Docker capable host; set it from measured build usage and available host storage, not just concurrency.</div>';
   const disableButton='<button class="secondary" data-publisher-action="disable" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'">Disable publisher</button>';
   let buttons='';
@@ -136,7 +164,7 @@ function runnerProfileEditor(repo,profiles,standardConnected){
     const tags=Object.keys(p.hostSelector||{}).join(', ')||'—';
     const enabled=Number(p.githubInstallationId)>0;
     const mode=p.isolation==='container-dind'?'Docker-capable':p.isolation==='host-persistent'?'Native host (trusted)':'standard';
-    return '<div class="profile-row"><div><code>runs-on: '+esc(p.scaleSetName)+'</code><div class="muted small">machines: '+esc(tags)+' · '+esc(mode)+' · '+esc(cpuCores(p.resources?.cpuMillis))+' CPU · '+esc(gib(p.resources?.memoryBytes))+' GiB</div></div>'+
+    return '<div class="profile-row"><div><code>runs-on: '+esc(p.scaleSetName)+'</code><div class="muted small">machines: '+esc(tags)+' · '+esc(mode)+' · '+esc(cpuCores(p.resources?.cpuMillis))+' CPU · '+esc(gib(p.resources?.memoryBytes))+' GiB · network: '+esc(poolEgressText(p))+'</div></div>'+
       '<div class="publisher-actions">'+copyRunnerLabelButton(p.scaleSetName)+
       (enabled?'<button class="secondary compact" data-learning-reset data-pool-id="'+esc(p.id)+'" data-learning-label="'+esc(p.scaleSetName)+'">Reset learning</button><button class="secondary compact" data-profile-action="disable" data-profile-name="'+esc(p.scaleSetName)+'" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'">Disable</button>':'<span class="badge neutral">disabled</span>')+'</div>'+
     '</div>';
@@ -158,6 +186,7 @@ function runnerProfileEditor(repo,profiles,standardConnected){
       '<label>Max concurrent<input data-profile-field="concurrency" type="number" min="1" step="1" value="2"'+disabled+'></label>'+
     '</div>'+
     '<label class="check-row"><input data-profile-field="autotune" type="checkbox"'+disabled+'> Auto-size CPU/RAM from observed jobs</label>'+
+    egressFields(null,'Keep current (new profile: open)',disabled)+
     '<button data-profile-action="enable" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'"'+disabled+'>Create / update profile</button>'+
   '</details>';
 }
@@ -320,6 +349,8 @@ function renderOrganizationPoolSetup(repos,pools,statuses,installations){
   if(!accountSelect||!groupSelect||!repoSelect||!existing)return;
   organizationPoolInstallations=(installations||[]).filter(x=>String(x.accountType||'').toLowerCase()==='organization');
   organizationPoolRepositories=(repos||[]).filter(x=>String(x.accountType||'').toLowerCase()==='organization'&&x.private);
+  const egress=document.getElementById('org-pool-egress');
+  if(egress&&!egress.innerHTML)egress.innerHTML=egressFields(null,'Keep current (new pool: open)');
   organizationPoolRecords=new Map((pools||[]).filter(p=>p.scope?.kind==='organization').map(p=>[p.id,p]));
   const selected=accountSelect.value||organizationPoolInstallations[0]?.account||'';
   accountSelect.innerHTML=organizationPoolInstallations.map(x=>'<option value="'+esc(x.account)+'" data-installation="'+esc(x.id)+'">@'+esc(x.account)+'</option>').join('');
@@ -342,7 +373,7 @@ function renderOrganizationPoolSetup(repos,pools,statuses,installations){
   const configured=[...organizationPoolRecords.values()].map(p=>{
     const status=statusByPool.get(p.id)?.state||'unknown';
     const action=p.scaleSetDisabled?'Enable':'Disable';
-    return '<div class="profile-row"><div><strong>@'+esc(p.scope.owner)+' / '+esc(p.scaleSetName||'runnerhub')+'</strong><div class="muted small">'+esc((p.allowedRepositories||[]).length)+' private repositories · group '+esc(p.runnerGroupId)+' · '+esc(status)+'</div></div><button type="button" class="secondary compact" data-org-pool-toggle="'+esc(p.id)+'">'+action+'</button></div>';
+    return '<div class="profile-row"><div><strong>@'+esc(p.scope.owner)+' / '+esc(p.scaleSetName||'runnerhub')+'</strong><div class="muted small">'+esc((p.allowedRepositories||[]).length)+' private repositories · group '+esc(p.runnerGroupId)+' · network: '+esc(poolEgressText(p))+' · '+esc(status)+'</div></div><button type="button" class="secondary compact" data-org-pool-toggle="'+esc(p.id)+'">'+action+'</button></div>';
   }).join('');
   existing.innerHTML=configured||'<div class="muted small">No shared organization pools configured.</div>';
 }
@@ -378,6 +409,7 @@ async function saveOrganizationPool(enabled,pool){
     resources:pool?.resources||{cpuMillis:2500,memoryBytes:4294967296,diskBytes:21474836480},
     enabled
   };
+  if(!pool)Object.assign(body,readEgress(document.getElementById('org-pool-egress')));
   if(!body.organization||!body.installationId||!body.runnerGroupId||!body.allowedRepositories.length){
     if(status)status.textContent='Choose an organization, restricted runner group, and at least one private repository.';
     return;
@@ -439,8 +471,8 @@ async function saveVercelProfile(button){
   button.disabled=true;
   try{
     message((enabled?'Configuring ':'Disabling ')+button.dataset.repo+' Vercel deploy runner…');
-    await j('/api/v1/github/profile',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    message(enabled?'Vercel deploy runner configured. Use runs-on: '+VERCEL_PROFILE_NAME+'.':'Vercel deploy runner disabled.','success');
+    const saved=await j('/api/v1/github/profile',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    message(enabled?'Vercel deploy runner configured. Use runs-on: '+VERCEL_PROFILE_NAME+'.'+(saved?.notice?' '+saved.notice:''):'Vercel deploy runner disabled.','success');
     const panel=button.closest('.vercel-config');if(panel)panel.open=false;
     await refresh();
   }catch(e){message(e.message,'error');button.disabled=false}
@@ -503,6 +535,7 @@ async function saveRunnerProfile(button){
     body.resources={cpuMillis:Math.round(cpu*1000),memoryBytes:Math.round(memory*1073741824),diskBytes:body.isolation==='container-dind'?42949672960:21474836480};
     body.maxConcurrency=concurrency;
     body.autoTuneResources=panel.querySelector('[data-profile-field="autotune"]').checked;
+    Object.assign(body,readEgress(panel));
   }else{
     body.name=button.dataset.profileName;
   }
@@ -514,9 +547,9 @@ async function saveRunnerProfile(button){
       if(!preflight?.valid)throw new Error(preflight?.reason||'Runner profile preflight did not pass.');
       message('Preflight passed on '+Number(preflight.eligibleHostCount||0)+' eligible host(s). Saving profile…','info');
     }
-    await j('/api/v1/github/profile',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const saved=await j('/api/v1/github/profile',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
     const name=String(body.name).startsWith('runnerhub-')?body.name:'runnerhub-'+body.name;
-    message(enabled?'Profile '+name+' configured. Use runs-on: '+name+'.':'Profile '+name+' disabled.','success');
+    message(enabled?'Profile '+name+' configured. Use runs-on: '+name+'.'+(saved?.notice?' '+saved.notice:''):'Profile '+name+' disabled.','success');
     panel.open=false;
     await refresh();
   }catch(e){message(e.message,'error');button.disabled=false}
@@ -789,13 +822,14 @@ async function saveRepositoryResources(button){
   button.disabled=true;
   const resources={cpuMillis:Math.round(cpu*1000),memoryBytes:Math.round(memory*1073741824)};
   const autoTuneResources=panel.querySelector('[data-field="autotune"]').checked;
+  const egress=readEgress(panel);
   try{
     if(button.dataset.resourceAction==='update'){
       message('Updating '+button.dataset.repo+' runner resources…');
       await j('/api/v1/pools/'+encodeURIComponent(button.dataset.poolId)+'/resources',{
         method:'PATCH',
         headers:{'content-type':'application/json'},
-        body:JSON.stringify({resources,maxConcurrency:concurrency,isolation,autoTuneResources})
+        body:JSON.stringify({resources,maxConcurrency:concurrency,isolation,autoTuneResources,...egress})
       });
       message(button.dataset.repo+' runner settings updated. New runners will use the new limits.','success');
     }else{
@@ -803,7 +837,7 @@ async function saveRepositoryResources(button){
       await j('/api/v1/github/connect',{
         method:'POST',
         headers:{'content-type':'application/json'},
-        body:JSON.stringify({installationId:Number(button.dataset.installation),repository:button.dataset.repo,scaleSetName:'runnerhub',maxConcurrency:concurrency,isolation,resources,autoTuneResources})
+        body:JSON.stringify({installationId:Number(button.dataset.installation),repository:button.dataset.repo,scaleSetName:'runnerhub',maxConcurrency:concurrency,isolation,resources,autoTuneResources,...egress})
       });
       message(button.dataset.repo+' connection requested. Waiting for the GitHub scale-set listener to become ready.','success');
     }
@@ -828,6 +862,7 @@ async function savePublisher(button){
     body.resources={cpuMillis:Math.round(cpu*1000),memoryBytes:Math.round(memory*1073741824),diskBytes:Math.round(disk*1073741824)};
     body.maxConcurrency=concurrency;
     body.autoTuneResources=panel.querySelector('[data-publisher-field="autotune"]').checked;
+    Object.assign(body,readEgress(panel));
   }
   button.disabled=true;
   try{

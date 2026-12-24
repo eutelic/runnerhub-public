@@ -51,7 +51,7 @@ func TestAlertWebhookIsJoinedBeforeTheStoreCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	last, err := st.LastFleetAlertDelivery(t.Context())
+	last, err := st.LastFleetAlertDelivery(t.Context(), "")
 	if err != nil || last.State != store.DeliveryDelivered {
 		t.Fatalf("last=%+v err=%v", last, err)
 	}
@@ -62,6 +62,7 @@ func TestAlertWebhookIsJoinedBeforeTheStoreCloses(t *testing.T) {
 func TestLoadAPIKeysComparesAlertWebhookSecretFiles(t *testing.T) {
 	const viewer = "0123456789abcdef0123456789abcdef"
 	const url, token, signing = "RUNNERHUB_ALERT_WEBHOOK_URL", "RUNNERHUB_ALERT_WEBHOOK_TOKEN", "RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET"
+	const more = "RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS"
 	dir := t.TempDir()
 	file := func(name, content string) string {
 		path := filepath.Join(dir, name)
@@ -89,6 +90,9 @@ func TestLoadAPIKeysComparesAlertWebhookSecretFiles(t *testing.T) {
 		"empty file":                       {map[string]string{url: hook, token + "_FILE": empty}, token + "_FILE"},
 		"URL from a file":                  {map[string]string{url + "_FILE": file("url", hook), token + "_FILE": missing}, token + "_FILE"},
 		"unreadable URL file":              {map[string]string{url + "_FILE": missing}, url + "_FILE"},
+		"destination token":                {map[string]string{url: hook, more: `[{"name":"a","token":"` + viewer + `"}]`}, "must differ from " + more},
+		"destination signing secret file":  {map[string]string{more + "_FILE": file("list", `[{"name":"a"},{"name":"b","signingSecret":"`+viewer+`"}]`)}, "must differ from " + more},
+		"unreadable destinations":          {map[string]string{more: viewer}, more},
 		"webhook off, same file":           {map[string]string{token + "_FILE": same}, "must differ from " + token},
 		"webhook off, unreadable file":     {map[string]string{token + "_FILE": missing}, ""},
 		"webhook off, second file clashes": {map[string]string{token + "_FILE": missing, signing + "_FILE": same}, "must differ from " + signing},

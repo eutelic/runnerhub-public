@@ -73,6 +73,50 @@
       truncated:Boolean(timeline?.eventsTruncated)
     };
   }
+  const triggerText={
+    'non-zero-exit':'runner container exited with an error','oom-killed':'out of memory',
+    'dind-exited':'Docker-in-Docker sidecar stopped','job-process-crashed':'job process crashed',
+    'runner-lost':'runner stopped without finishing or lost its connection to GitHub'
+  };
+  const droppedText={
+    'redaction-failed':'redaction failed','logs-unreadable':'the logs could not be read',
+    'logs-too-large':'the logs were too large to read','rejected-by-control-plane':'the control plane rejected them'
+  };
+  function containerLine(label,exit){
+    if(!exit)return '';
+    const parts=[label+': '+(clean(exit.status)||'unknown')];
+    if(Number.isInteger(exit.exitCode))parts.push('exit code '+exit.exitCode);
+    if(exit.oomKilled)parts.push('OOM killed');
+    if(clean(exit.finishedAt)&&!clean(exit.finishedAt).startsWith('0001-'))parts.push('finished '+clean(exit.finishedAt));
+    return parts.join(' · ');
+  }
+  /* The server sends jobDiagnostics only to operators and administrators. */
+  function summarizeDiagnostics(d){
+    if(!d||typeof d!=='object')return null;
+    const lines=[containerLine('Runner container',d.runner),containerLine('Docker-in-Docker container',d.dind)].filter(Boolean);
+    if(clean(d.capturedAt))lines.push('Recorded '+clean(d.capturedAt));
+    if(clean(d.dropped))lines.push('Log tails were discarded: '+(droppedText[clean(d.dropped)]||clean(d.dropped))+'.');
+    else lines.push('The log text was written inside the job\'s container, so the job could have changed it. Treat it as evidence, not proof. It was redacted automatically; check for remaining secrets before sharing.');
+    return {
+      heading:'Runner diagnostics: '+(triggerText[clean(d.trigger)]||clean(d.trigger)||'unknown failure')+(d.truncated?' (older lines omitted)':''),
+      lines,
+      logs:[['Runner log',d.runnerLog],['Job process log',d.workerLog]].filter(([,text])=>clean(text)).map(([label,text])=>({label,text:String(text)}))
+    };
+  }
+  function renderDiagnostics(doc,diagnostics){
+    const details=doc.createElement('details');
+    const title=doc.createElement('summary');title.textContent=diagnostics.heading;
+    details.append(title);
+    function paragraph(text){
+      const p=doc.createElement('p');p.className='muted small';p.textContent=text;details.append(p);
+    }
+    diagnostics.lines.forEach(paragraph);
+    for(const log of diagnostics.logs){
+      paragraph(log.label);
+      const pre=doc.createElement('pre');pre.textContent=log.text;details.append(pre);
+    }
+    return details;
+  }
   function render(doc,timeline,now){
     const summary=summarizeTimeline(timeline,now);
     const root=doc.createElement('div');
@@ -101,6 +145,8 @@
     }else if(summary.truncated){
       paragraph('Older audit events omitted. No events to display in the retained history.');
     }
+    const diagnostics=summarizeDiagnostics(timeline?.jobDiagnostics);
+    if(diagnostics)root.append(renderDiagnostics(doc,diagnostics));
     return root;
   }
   function renderJob(doc,response){
@@ -126,7 +172,7 @@
     }
     return root;
   }
-  const api={validJobID,stageLine,eventLine,identifierText,summarizeTimeline,render,renderJob};
+  const api={validJobID,stageLine,eventLine,identifierText,summarizeTimeline,summarizeDiagnostics,render,renderJob};
   scope.RunnerHubJobTimeline=api;
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
 })(typeof window!=='undefined'?window:globalThis);

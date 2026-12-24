@@ -1,6 +1,7 @@
 package githubauth
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ const (
 // memory; a restart simply asks the user to sign in again.
 type ownerConfirmation struct {
 	login     string
+	userID    int64
 	tokens    oauthTokens
 	state     loginState
 	csrf      string
@@ -77,26 +80,303 @@ func (m *Manager) bindingMatches(r *http.Request, pending loginState) bool {
 // owner and never as permission to take ownership by itself.
 var errOwnerEmpty = errors.New("read github owner state: owner record is empty; an administrator must reissue a claim at /auth/github/claim (or delete the empty github-owner file)")
 
+// OwnerIDFileName pins the owner's GitHub user ID beside the owner record, as
+// "<id> <login>". The owner record stays a plain login so it can be edited by
+// hand; the pin counts only while it names that same login. While a rename is
+// being recorded it is "<id> <old login> <new login>" and counts for both, so
+// the owner is never without a pin between the file writes.
+const OwnerIDFileName = "github-owner-id"
+
+// ownerRecord is the recorded owner. ID is GitHub's user ID once it is pinned
+// and zero before the owner's first verified sign-in after the record was
+// written or edited. renaming means a rename is only partly recorded.
+type ownerRecord struct {
+	Login    string
+	ID       int64
+	renaming bool
+	pinned   bool // a pin file exists, whether or not it names Login
+}
+
+// admits reports whether the GitHub account (login, id) is the owner. Once
+// the ID is pinned only that account matches, whatever its login is now.
+func (o ownerRecord) admits(login string, id int64) bool {
+	if o.ID > 0 {
+		return id == o.ID
+	}
+	return o.Login != "" && strings.EqualFold(o.Login, login)
+}
+
+// admitsSession is admits for an existing session. A session stored before
+// user IDs were has none: it matches by login until the owner is pinned and
+// not at all afterwards, because the login may have had another holder.
+func (o ownerRecord) admitsSession(s session) bool {
+	return o.admits(s.Login, s.UserID)
+}
+
 // readOwner returns the recorded owner, if any. An empty file returns
-// errOwnerEmpty so callers fail closed unless they handle recovery.
-func (m *Manager) readOwner() (string, bool, error) {
-	raw, err := ownerclaim.ReadRegular(filepath.Join(m.stateDir, OwnerFileName))
+// errOwnerEmpty so callers fail closed unless they handle recovery. An
+// unreadable ID pin is an error: without it the owner cannot be told apart
+// from someone who took over a renamed owner's old login.
+func (m *Manager) readOwner() (ownerRecord, bool, error) {
+	for range 3 {
+		owner, ok, pinForAnother, err := m.readOwnerOnce()
+		if err != nil || !ok || !pinForAnother {
+			return owner, ok, err
+		}
+		// The pin names another login. That is the lasting state after a
+		// manual handover, but also what a read without the locks sees when a
+		// whole rename lands between its two file reads: the old login,
+		// unpinned. Only then has the record changed, so look again.
+		raw, err := readRegular(filepath.Join(m.stateDir, OwnerFileName))
+		if err == nil && strings.TrimSpace(string(raw)) == owner.Login {
+			return owner, true, nil
+		}
+	}
+	return ownerRecord{}, false, errors.New("read github owner state: the owner record kept changing while it was read")
+}
+
+// readRegular reads an auth state file; tests intercept it.
+var readRegular = ownerclaim.ReadRegular
+
+// readOwnerOnce reads the owner record and then the pin. pinForAnother means
+// a pin exists but does not name the recorded login.
+func (m *Manager) readOwnerOnce() (owner ownerRecord, ok, pinForAnother bool, err error) {
+	owner, ok, err = m.readOwnerFiles()
+	return owner, ok, err == nil && ok && owner.ID == 0 && owner.pinned, err
+}
+
+func (m *Manager) readOwnerFiles() (ownerRecord, bool, error) {
+	raw, err := readRegular(filepath.Join(m.stateDir, OwnerFileName))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
+		return ownerRecord{}, false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("read github owner state: %w", err)
+		return ownerRecord{}, false, fmt.Errorf("read github owner state: %w", err)
 	}
-	owner := strings.TrimSpace(string(raw))
-	if owner == "" {
-		return "", false, errOwnerEmpty
+	owner := ownerRecord{Login: strings.TrimSpace(string(raw))}
+	if owner.Login == "" {
+		return ownerRecord{}, false, errOwnerEmpty
+	}
+	raw, err = readRegular(filepath.Join(m.stateDir, OwnerIDFileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return owner, true, nil
+	}
+	if err != nil {
+		return ownerRecord{}, false, fmt.Errorf("read github owner id: %w", err)
+	}
+	parts := strings.Fields(string(raw))
+	var id int64
+	if len(parts) == 2 || len(parts) == 3 {
+		id, err = strconv.ParseInt(parts[0], 10, 64)
+	} else {
+		err = errors.New("wrong number of fields")
+	}
+	if err != nil || id <= 0 {
+		return ownerRecord{}, false, errors.New("read github owner id: " + OwnerIDFileName + " is malformed; repair it, or see \"The owner's identity\" in docs/SECURITY.md before deleting it")
+	}
+	owner.pinned = true
+	for _, login := range parts[1:] {
+		if strings.EqualFold(login, owner.Login) {
+			owner.ID, owner.renaming = id, len(parts) == 3
+		}
 	}
 	return owner, true, nil
 }
 
-// ownershipFor decides, without changing anything, whether login may sign in.
-// grant is true when login would newly become owner and needs confirmation.
-func (m *Manager) ownershipFor(login, claimToken string) (grant bool, err error) {
+// writeState replaces an auth state file; tests make it fail.
+var writeState = ownerclaim.WriteState
+
+// pinOwnerLocked records id as the owner's GitHub user ID under login and
+// gives that account's grants the login. first means the owner had no pin
+// yet: only then are the grants from before IDs were recorded, which that
+// login added, tied to the ID. Later a login proves nothing, because any login
+// the owner has held may have belonged to an earlier owner, whose grants must
+// stay inactive. The grants are written before the pin, so a crash in between
+// leaves them matching by login. The caller holds the ownership locks and has
+// verified the account.
+func (m *Manager) pinOwnerLocked(login string, id int64, first bool) error {
+	if id <= 0 {
+		return nil
+	}
+	if grants, err := m.readGrants(); err != nil {
+		// Nobody is admitted through a damaged file. Once it is repaired,
+		// grants without an ID are inactive and have to be added again.
+		log.Printf("github auth: grants not tied to the owner's user ID: %v", err)
+	} else {
+		changed := false
+		for i, g := range grants {
+			if g.CreatedByID != id && !(first && g.CreatedByID == 0 && strings.EqualFold(g.CreatedBy, login)) {
+				continue
+			}
+			if g.CreatedByID != id || g.CreatedBy != login {
+				grants[i].CreatedByID, grants[i].CreatedBy, changed = id, login, true
+			}
+		}
+		if changed {
+			if err := m.writeGrants(grants); err != nil {
+				return fmt.Errorf("tie access grants to the github owner id: %w", err)
+			}
+		}
+	}
+	pin := []byte(strconv.FormatInt(id, 10) + " " + login + "\n")
+	if err := writeState(filepath.Join(m.stateDir, OwnerIDFileName), pin); err != nil {
+		return fmt.Errorf("pin github owner id: %w", err)
+	}
+	return nil
+}
+
+// followOwnerRenameLocked records the pinned owner's new login, or finishes
+// recording one that was interrupted. The new login may once have belonged to
+// someone else, even to an earlier owner, so the owner must never be left
+// unpinned under it: the pin first names the recorded login and the new one,
+// then the owner record is replaced, then the grants and the final pin are
+// written. The pin covers the owner record after every one of these writes.
+// If a step fails, the owner's next sign-in resumes here.
+func (m *Manager) followOwnerRenameLocked(owner ownerRecord, login string) error {
+	if err := validOwnerLogin(login); err != nil {
+		return err
+	}
+	if owner.Login != login {
+		both := []byte(strconv.FormatInt(owner.ID, 10) + " " + owner.Login + " " + login + "\n")
+		if err := writeState(filepath.Join(m.stateDir, OwnerIDFileName), both); err != nil {
+			return fmt.Errorf("record renamed github owner: %w", err)
+		}
+		if err := writeState(filepath.Join(m.stateDir, OwnerFileName), []byte(login+"\n")); err != nil {
+			return fmt.Errorf("record renamed github owner: %w", err)
+		}
+		log.Printf("github auth: the owner's GitHub login changed from %q to %q (user ID %d)", owner.Login, login, owner.ID)
+	}
+	return m.pinOwnerLocked(login, owner.ID, false)
+}
+
+// syncBindingLocked keeps a dashboard-created App's binding on the owner's
+// current login. The binding decides who may become owner if the owner record
+// is lost, so it must not keep naming a login the owner gave up.
+func (m *Manager) syncBindingLocked(login string) {
+	if m.bindingDir == "" {
+		return
+	}
+	b, bound, err := ownerclaim.ReadBinding(m.bindingDir)
+	if err == nil && (!bound || b.Owner == "" || b.Owner == login) {
+		return
+	}
+	if err == nil {
+		err = ownerclaim.WriteBinding(m.bindingDir, ownerclaim.Binding{Owner: login})
+	}
+	if err != nil {
+		log.Printf("github auth: the App's owner binding was not updated to %q (retried at the owner's next sign-in): %v", login, err)
+	}
+}
+
+// readOwnerSettled reads the owner record under the ownership locks, so it is
+// never seen between the writes of a pin or a rename. It stops waiting for the
+// locks when ctx ends, so an abandoned request does not queue behind them.
+func (m *Manager) readOwnerSettled(ctx context.Context) (ownerRecord, bool, error) {
+	for !m.ownershipMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ownerRecord{}, false, fmt.Errorf("lock github owner state: %w", ctx.Err())
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	defer m.ownershipMu.Unlock()
+	unlock, err := ownerclaim.LockContext(ctx, m.stateDir)
+	if err != nil {
+		return ownerRecord{}, false, fmt.Errorf("lock github owner state: %w", err)
+	}
+	defer unlock()
+	return m.readOwner()
+}
+
+func validOwnerLogin(login string) error {
+	if !grantLoginPattern.MatchString(login) {
+		return errors.New("github returned an unusable login")
+	}
+	return nil
+}
+
+// pinOwner pins the owner's user ID from a session that was verified as the
+// recorded login, so the pin does not wait for the owner's next sign-in.
+func (m *Manager) pinOwner(s session) {
+	m.ownershipMu.Lock()
+	defer m.ownershipMu.Unlock()
+	unlock, err := ownerclaim.Lock(m.stateDir)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	owner, ok, err := m.readOwner()
+	if err != nil || !ok || owner.ID > 0 || !owner.admitsSession(s) {
+		return
+	}
+	if err := m.pinOwnerLocked(owner.Login, s.UserID, true); err != nil {
+		log.Printf("github auth: %v", err)
+	}
+}
+
+// checkOwner decides whether owner session sid may continue: only while the
+// owner record still names its account. The session ends when the record
+// names someone else. A missing or unreadable record refuses the request and
+// keeps the session, so a repaired record does not need a new sign-in.
+func (m *Manager) checkOwner(ctx context.Context, sid string, s session) (session, bool) {
+	owner, ok, err := m.readOwner()
+	if err != nil || !ok {
+		if err == nil {
+			err = errors.New("no github owner is recorded")
+		}
+		log.Printf("github auth: refusing owner session: %v", err)
+		return session{}, false
+	}
+	if !owner.admitsSession(s) {
+		// Ending a session is final: look again without a rename in between.
+		if owner, ok, err = m.readOwnerSettled(ctx); err != nil || !ok {
+			log.Printf("github auth: refusing owner session: the owner record could not be read again (%v)", err)
+			return session{}, false
+		}
+	}
+	if !owner.admitsSession(s) {
+		m.mu.Lock()
+		_, live := m.sessions[sid]
+		if live {
+			m.dropSessionLocked(sid)
+		}
+		m.mu.Unlock()
+		if live {
+			m.recordAccess(sessionEnded(s, "the owner record names another account"))
+		}
+		return session{}, false
+	}
+	if owner.ID == 0 && s.UserID > 0 {
+		// At most one attempt per backoff: a pin that cannot be written must
+		// not cost every request a file lock.
+		m.mu.Lock()
+		due := !time.Now().Before(m.pinRetryAt)
+		if due {
+			m.pinRetryAt = time.Now().Add(tokenRefreshBackoff)
+		}
+		m.mu.Unlock()
+		if due {
+			m.pinOwner(s)
+		}
+	}
+	if owner.ID > 0 && s.UserID == owner.ID {
+		// The session may predate a rename: act under the recorded login,
+		// since someone else may hold the old one by now.
+		s.Login = owner.Login
+	}
+	return s, true
+}
+
+// ownedError means a readable owner record names a different account.
+type ownedError struct{ owner string }
+
+func (e *ownedError) Error() string { return "runnerhub is owned by github user " + e.owner }
+
+// ownershipFor decides whether the GitHub account (login, id) may sign in as
+// owner. grant is true when it would newly become owner and needs
+// confirmation; nothing is recorded for that. For the recorded owner it pins
+// the user ID at the first sign-in and follows a later rename.
+func (m *Manager) ownershipFor(login string, id int64, claimToken string) (grant bool, err error) {
 	m.ownershipMu.Lock()
 	defer m.ownershipMu.Unlock()
 	unlock, err := ownerclaim.Lock(m.stateDir)
@@ -104,10 +384,10 @@ func (m *Manager) ownershipFor(login, claimToken string) (grant bool, err error)
 		return false, fmt.Errorf("lock github owner state: %w", err)
 	}
 	defer unlock()
-	return m.ownershipForLocked(login, claimToken)
+	return m.ownershipForLocked(login, id, claimToken)
 }
 
-func (m *Manager) ownershipForLocked(login, claimToken string) (bool, error) {
+func (m *Manager) ownershipForLocked(login string, id int64, claimToken string) (bool, error) {
 	if err := os.MkdirAll(m.stateDir, 0o700); err != nil {
 		return false, fmt.Errorf("prepare github auth state: %w", err)
 	}
@@ -125,10 +405,20 @@ func (m *Manager) ownershipForLocked(login, claimToken string) (bool, error) {
 		return false, err
 	}
 	if ok {
-		if strings.EqualFold(cur, login) {
-			return false, nil
+		if !cur.admits(login, id) {
+			return false, &ownedError{owner: cur.Login}
 		}
-		return false, fmt.Errorf("runnerhub is owned by github user %s", cur)
+		switch {
+		case cur.ID == 0:
+			err = m.pinOwnerLocked(cur.Login, id, true)
+		case cur.Login != login || cur.renaming:
+			err = m.followOwnerRenameLocked(cur, login)
+			cur.Login = login
+		}
+		if err == nil {
+			m.syncBindingLocked(cur.Login)
+		}
+		return false, err
 	}
 	return true, m.mayClaim(login, claimToken, time.Now())
 }
@@ -172,7 +462,7 @@ func (m *Manager) mayClaim(login, claimToken string, now time.Time) error {
 // claimOwner durably records login as owner. An existing owner is final. The
 // owner record is persisted before the claim is consumed, so a crash cannot
 // leave neither.
-func (m *Manager) claimOwner(login, claimToken string) error {
+func (m *Manager) claimOwner(login string, id int64, claimToken string) error {
 	m.ownershipMu.Lock()
 	defer m.ownershipMu.Unlock()
 	unlock, err := ownerclaim.Lock(m.stateDir)
@@ -181,7 +471,7 @@ func (m *Manager) claimOwner(login, claimToken string) error {
 	}
 	defer unlock()
 
-	grant, err := m.ownershipForLocked(login, claimToken)
+	grant, err := m.ownershipForLocked(login, id, claimToken)
 	if err != nil || !grant {
 		return err // An existing owner was already checked against login.
 	}
@@ -196,15 +486,23 @@ func (m *Manager) claimOwner(login, claimToken string) error {
 			return fmt.Errorf("claim github owner: %w", err)
 		}
 	}
+	// A pin left beside an earlier owner record must not apply to this one.
+	if err := ownerclaim.Remove(filepath.Join(m.stateDir, OwnerIDFileName)); err != nil {
+		return fmt.Errorf("claim github owner: %w", err)
+	}
 	if err := ownerclaim.CreateOwner(path, login); err != nil {
 		// A writer outside this manager may have won publication. Only
 		// accept an existing record if it names this exact GitHub account.
 		if errors.Is(err, os.ErrExist) {
-			if cur, ok, readErr := m.readOwner(); readErr == nil && ok && strings.EqualFold(cur, login) {
+			if cur, ok, readErr := m.readOwner(); readErr == nil && ok && cur.admits(login, id) {
 				return nil
 			}
 		}
 		return fmt.Errorf("claim github owner: %w", err)
+	}
+	// If this fails, the owner's next sign-in pins the ID.
+	if err := m.pinOwnerLocked(login, id, true); err != nil {
+		log.Printf("github auth: %v", err)
 	}
 	m.afterOwnerRecorded(login)
 	return nil
@@ -256,12 +554,13 @@ func (m *Manager) sameOrigin(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimRight(origin, "/"), m.publicURL.Scheme+"://"+m.publicURL.Host)
 }
 
-func (m *Manager) askOwnerConfirmation(w http.ResponseWriter, login string, tokens oauthTokens, pending loginState) {
+func (m *Manager) askOwnerConfirmation(w http.ResponseWriter, user githubUser, tokens oauthTokens, pending loginState) {
+	login := user.Login
 	id, err := randomToken(32)
 	if err == nil {
 		var csrf string
 		if csrf, err = randomToken(24); err == nil {
-			err = m.storeConfirmation(id, ownerConfirmation{login: login, tokens: tokens, state: pending, csrf: csrf, expiresAt: time.Now().Add(confirmTTL)})
+			err = m.storeConfirmation(id, ownerConfirmation{login: login, userID: user.ID, tokens: tokens, state: pending, csrf: csrf, expiresAt: time.Now().Add(confirmTTL)})
 			if err == nil {
 				m.setScopedCookie(w, confirmCookie, id, int(confirmTTL.Seconds()), http.SameSiteStrictMode)
 				ownershipPage(w, "", "Become the RunnerHub owner?", `
@@ -332,11 +631,11 @@ func (m *Manager) ConfirmOwner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.clearScopedCookie(w, confirmCookie)
-	if err := m.claimOwner(pending.login, m.claimCookie(r)); err != nil {
+	if err := m.claimOwner(pending.login, pending.userID, m.claimCookie(r)); err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	m.finishLogin(w, r, pending.login, pending.tokens, pending.state)
+	m.finishLogin(w, r, session{Login: pending.login, UserID: pending.userID}, pending.tokens, pending.state)
 }
 
 // IssueClaim lets the holder of a RunnerHub admin key open a fresh ownership

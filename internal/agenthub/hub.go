@@ -25,6 +25,7 @@ type ResultHandler func(context.Context, string, agent.CommandResult) error
 type enrollmentGrant struct {
 	Name        string
 	Tags        map[string]string
+	EnrolledBy  string
 	ExpiresAt   time.Time
 	attemptDone <-chan struct{}
 	bootstrap   *BootstrapEnrollment
@@ -64,7 +65,7 @@ func (h *Hub) SetResultHandler(fn ResultHandler) { h.onResult = fn }
 
 // IssueEnrollmentToken binds a single use to the lifetime of this bootstrap.
 func (h *Hub) IssueEnrollmentToken(ctx context.Context, name string, tags map[string]string, ttl time.Duration) (string, error) {
-	return h.issueEnrollmentToken(ctx, name, tags, ttl, nil)
+	return h.issueEnrollmentToken(ctx, name, tags, "", ttl, nil)
 }
 
 // BootstrapEnrollment belongs to one SSH grant, even if other agents use
@@ -97,9 +98,11 @@ func (b *BootstrapEnrollment) Finish() core.Host {
 	return b.host
 }
 
-func (h *Hub) IssueBootstrapToken(ctx context.Context, name string, tags map[string]string, ttl time.Duration) (string, *BootstrapEnrollment, error) {
+// IssueBootstrapToken issues a grant for one SSH enrollment started by
+// enrolledBy, which is recorded on the host.
+func (h *Hub) IssueBootstrapToken(ctx context.Context, name string, tags map[string]string, enrolledBy string, ttl time.Duration) (string, *BootstrapEnrollment, error) {
 	b := &BootstrapEnrollment{done: make(chan struct{})}
-	token, err := h.issueEnrollmentToken(ctx, name, tags, ttl, b)
+	token, err := h.issueEnrollmentToken(ctx, name, tags, enrolledBy, ttl, b)
 	if err != nil {
 		return "", nil, err
 	}
@@ -107,7 +110,7 @@ func (h *Hub) IssueBootstrapToken(ctx context.Context, name string, tags map[str
 	return token, b, nil
 }
 
-func (h *Hub) issueEnrollmentToken(ctx context.Context, name string, tags map[string]string, ttl time.Duration, bootstrap *BootstrapEnrollment) (string, error) {
+func (h *Hub) issueEnrollmentToken(ctx context.Context, name string, tags map[string]string, enrolledBy string, ttl time.Duration, bootstrap *BootstrapEnrollment) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -131,7 +134,7 @@ func (h *Hub) issueEnrollmentToken(ctx context.Context, name string, tags map[st
 			h.retireGrant(k)
 		}
 	}
-	h.enrollmentGrants[token] = enrollmentGrant{Name: name, Tags: cloneLabels(tags), ExpiresAt: now.Add(ttl), attemptDone: ctx.Done(), bootstrap: bootstrap}
+	h.enrollmentGrants[token] = enrollmentGrant{Name: name, Tags: cloneLabels(tags), EnrolledBy: enrolledBy, ExpiresAt: now.Add(ttl), attemptDone: ctx.Done(), bootstrap: bootstrap}
 	return token, nil
 }
 
@@ -209,6 +212,17 @@ func capabilityTags(c provider.Capabilities) map[string]string {
 	}
 	return tags
 }
+
+// Enrollment outcomes for a token that was accepted but whose host could not
+// be stored. Callers must not answer as if the token were invalid.
+// ErrEnrollmentUnavailable is retryable: the global token still works.
+// ErrEnrollmentGrantSpent is not: a one-time grant is consumed before the
+// write, so the operator has to start a new bootstrap.
+var (
+	ErrEnrollmentUnavailable = errors.New("enrollment temporarily unavailable")
+	ErrEnrollmentGrantSpent  = errors.New("enrollment could not be stored and the one-time token is spent")
+)
+
 func (h *Hub) Enroll(ctx context.Context, presented string, r agent.EnrollRequest) (agent.EnrollResponse, error) {
 	grant := enrollmentGrant{}
 	global := hmac.Equal([]byte(presented), h.enrollSecret)
@@ -241,11 +255,14 @@ func (h *Hub) Enroll(ctx context.Context, presented string, r agent.EnrollReques
 	systemTags := capabilityTags(r.Capabilities)
 	userTags := cloneLabels(grant.Tags)
 	now := h.now().UTC()
-	host := core.Host{ID: id, Name: r.Name, Provider: r.Provider, PlacementDomainID: r.PlacementDomainID, State: core.HostOnline, OS: r.Capabilities.OS, Architecture: r.Capabilities.Architecture, SystemTags: systemTags, UserTags: userTags, Tags: core.MergeHostTags(systemTags, userTags), Capacity: r.Capabilities.Capacity, AgentVersion: r.AgentVersion, LastSeenAt: now, TokenGeneration: 1, TokenExpiresAt: now.Add(tokenTTL).Truncate(time.Second)}
+	host := core.Host{ID: id, Name: r.Name, Provider: r.Provider, PlacementDomainID: r.PlacementDomainID, State: core.HostOnline, OS: r.Capabilities.OS, Architecture: r.Capabilities.Architecture, SystemTags: systemTags, UserTags: userTags, Tags: core.MergeHostTags(systemTags, userTags), Capacity: r.Capabilities.Capacity, AgentVersion: r.AgentVersion, EnrolledBy: grant.EnrolledBy, LastSeenAt: now, TokenGeneration: 1, TokenExpiresAt: now.Add(tokenTTL).Truncate(time.Second)}
 	// Never expose an SSH enrollment to scheduling before finalization.
 	host.SchedulingDisabled = grant.bootstrap != nil
 	if err := h.store.UpsertHost(ctx, host); err != nil {
-		return agent.EnrollResponse{}, err
+		if !global {
+			return agent.EnrollResponse{}, fmt.Errorf("%w: %w", ErrEnrollmentGrantSpent, err)
+		}
+		return agent.EnrollResponse{}, fmt.Errorf("%w: %w", ErrEnrollmentUnavailable, err)
 	}
 	if grant.bootstrap != nil {
 		grant.bootstrap.host = host
@@ -552,6 +569,7 @@ func (h *Hub) applyHeartbeat(host *core.Host, b agent.Heartbeat) error {
 	case core.HostOffline, core.HostEnrolling:
 		host.State = core.HostOnline
 	}
+	host.EndWakeAttempt()
 	host.OS = b.Capabilities.OS
 	host.Architecture = b.Capabilities.Architecture
 	host.Capacity = b.Capabilities.Capacity
@@ -567,8 +585,10 @@ func (h *Hub) applyHeartbeat(host *core.Host, b agent.Heartbeat) error {
 
 func (h *Hub) Heartbeat(ctx context.Context, b agent.Heartbeat) error {
 	var host core.Host
+	var woken *core.WakeAttempt
 	if updater, ok := h.store.(store.HostUpdater); ok {
 		updated, err := updater.UpdateHost(ctx, b.HostID, func(current *core.Host) error {
+			woken = current.WakeAttempt
 			return h.applyHeartbeat(current, b)
 		})
 		if errors.Is(err, store.ErrHostArchived) {
@@ -590,6 +610,10 @@ func (h *Hub) Heartbeat(ctx context.Context, b agent.Heartbeat) error {
 			return err
 		}
 		host = current
+	}
+	if woken != nil {
+		// Withdraw the wake command if no agent has answered it yet.
+		_ = h.store.AckCommand(ctx, woken.CommandID, h.now().UTC())
 	}
 	h.mu.Lock()
 	h.caps[b.HostID] = agent.HostView{Host: host, Capabilities: filteredCapabilities(b.Capabilities)}
@@ -630,6 +654,10 @@ func (h *Hub) prepareCommand(c agent.Command) (agent.Command, error) {
 	}
 	return h.sealCommand(c)
 }
+
+// wakeCommandTTL keeps an agent that was away from waking a host long after
+// someone asked for it.
+const wakeCommandTTL = 2 * time.Minute
 
 // PollOptions controls how many commands a poll leases and whether non-inspect
 // commands are deferred while a mutation is already running on the agent.
@@ -683,6 +711,17 @@ func (h *Hub) NextWithOptionsContext(ctx context.Context, hostID string, opts Po
 	}
 	out := make([]agent.Command, 0, len(leased))
 	for _, c := range leased {
+		if c.Type == agent.CommandWakeHost && now.Sub(c.CreatedAt) > wakeCommandTTL {
+			reason := "the sending agent collected the wake command too late"
+			if c.LeaseAttempt > 1 {
+				reason = "the sending agent collected the wake command but did not confirm sending the packet"
+			}
+			if h.onResult != nil {
+				_ = h.onResult(ctx, hostID, agent.CommandResult{CommandID: c.ID, WorkerID: c.WorkerID, SafeError: reason, At: now})
+			}
+			_ = h.store.AckCommand(ctx, c.ID, now)
+			continue
+		}
 		opened, err := h.openCommand(c)
 		if err == nil {
 			out = append(out, opened)

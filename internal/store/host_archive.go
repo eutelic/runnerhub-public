@@ -74,6 +74,11 @@ type LostWorkerRelease struct {
 	// QuarantineOnly transfers an already expired create on a reachable
 	// host. It must never expire other commands or abandon live workers.
 	QuarantineOnly bool
+	// Unassigned stops counting a worker that never took a job, once GitHub
+	// confirmed that its registration is gone. The worker keeps its physical
+	// reservation until the host deletes the container or is lost itself, and
+	// no commands expire, as other workers on the host may still have jobs.
+	Unassigned bool
 	// LostBefore fences the release: the host must still be non-online and
 	// unseen since then, and the control plane listening since then.
 	LostBefore, Now time.Time
@@ -136,6 +141,13 @@ func (r LostWorkerRelease) plan(h *core.Host, listening core.Listening, attempte
 	if h.State == core.HostArchived || h.ID != w.HostID || (w.State == core.WorkerDeleted && !attempted) {
 		return LostWorkerReleaseResult{}, false
 	}
+	if r.Unassigned {
+		if !w.AwaitingFirstJob() || r.hostHeard(h, listening) {
+			return LostWorkerReleaseResult{}, false
+		}
+		w.AbandonUnassigned(r.Now)
+		return LostWorkerReleaseResult{Worker: w}, true
+	}
 	if r.QuarantineOnly {
 		if w.State != core.WorkerDeleted || !w.UnconfirmedCreate || attemptedOnHost {
 			return LostWorkerReleaseResult{}, false
@@ -144,7 +156,7 @@ func (r LostWorkerRelease) plan(h *core.Host, listening core.Listening, attempte
 		if h.LostCleanupFull() {
 			return LostWorkerReleaseResult{}, false
 		}
-	} else if h.State == core.HostOnline || h.LastSeenAt.IsZero() || h.LastSeenAt.After(r.LostBefore) || listening.SinceAt(r.Now).After(r.LostBefore) {
+	} else if r.hostHeard(h, listening) {
 		return LostWorkerReleaseResult{}, false
 	}
 	after, quarantine := abandonWorker(w, attempted, r.Now)
@@ -155,6 +167,12 @@ func (r LostWorkerRelease) plan(h *core.Host, listening core.Listening, attempte
 		quarantine = false
 	}
 	return LostWorkerReleaseResult{Worker: after, Quarantined: quarantine}, true
+}
+
+// hostHeard reports whether the host was heard from since LostBefore, or might
+// have been without the control plane listening.
+func (r LostWorkerRelease) hostHeard(h *core.Host, listening core.Listening) bool {
+	return h.State == core.HostOnline || h.LastSeenAt.IsZero() || h.LastSeenAt.After(r.LostBefore) || listening.SinceAt(r.Now).After(r.LostBefore)
 }
 
 func lostEntry(w core.Worker, at time.Time) core.LostWorkerCleanup {

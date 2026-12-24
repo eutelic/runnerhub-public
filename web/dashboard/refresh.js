@@ -54,6 +54,7 @@ function renderSignedOutDashboard(){
   els.workerSummary.textContent='';
   renderGitHubQueue();
   els.repos.innerHTML='';
+  renderAccessGrants(null);
   els.dataFreshness.textContent='Sign in required';
 }
 
@@ -133,6 +134,8 @@ async function refresh(force=false){
       ?Promise.all([reposP,installationsP]).then(res=>{if(isCurrent())repositoryInventoryAt=Date.now();return res})
       :Promise.all([reposP,installationsP]);
 
+    const accessDone=!auth.authenticated||inventoryDue?loadAccessGrants(requestOpts,isCurrent):null;
+
     let fleetCoreData=null;
     const fleetCoreDone=Promise.all([hostsP,poolsP,workersP,progressP,scalesetsP,runtimeP,versionsP])
       .then(([h,p,w,progress,statuses,runtimeHealth,versions])=>{
@@ -165,6 +168,7 @@ async function refresh(force=false){
       if(!isCurrent())return;
       renderPreservingTableScroll(els.audit,tab(a,[
         ['When',x=>fmtTime(x.createdAt)],
+        ['Who',x=>x.actor||''],
         ['Action',x=>x.action],
         ['Result',x=>x.result],
         ['Detail',x=>x.safeDetail||'']
@@ -260,7 +264,7 @@ async function refresh(force=false){
 
     await Promise.all([
       fleetCoreDone,fleetAlertsDone,alertDeliveryDone,auditDone,deployerDone,reposDone,
-      recommendationDone,efficiencyDone,latencyDone
+      recommendationDone,efficiencyDone,latencyDone,accessDone
     ]);
     if(!isCurrent())return;
     const errors=[

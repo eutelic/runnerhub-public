@@ -30,6 +30,22 @@ type AgentUpdater interface {
 type HostPortProber interface {
 	ProbeHostPort(context.Context, int) (HostPortProbeResult, error)
 }
+
+// EgressChecker verifies in the background whether this host can enforce
+// internet-only egress. RequestEgressCheck must not block.
+type EgressChecker interface {
+	RequestEgressCheck()
+}
+
+// JobDiagnosticsCollector returns evidence for a worker that failed after it
+// was given a job, or nil. observed is the inspection that just ended the
+// worker, or nil when the worker is about to be deleted.
+type JobDiagnosticsCollector interface {
+	CollectJobDiagnostics(ctx context.Context, handle provider.WorkerHandle, observed *provider.WorkerState) *core.JobDiagnostics
+	// MarkJobDiagnosticsDelete replaces that last call when nothing is wanted.
+	// A retried delete must know that an earlier one touched the containers.
+	MarkJobDiagnosticsDelete(ctx context.Context, handle provider.WorkerHandle)
+}
 type ClientConfig struct {
 	ControlPlaneURL   string
 	EnrollmentToken   string
@@ -46,6 +62,11 @@ type ClientConfig struct {
 	PollInterval        time.Duration
 	Updater             AgentUpdater
 	HostPortProber      HostPortProber
+	EgressChecker       EgressChecker
+	// SendWakePacket replaces the network in tests.
+	SendWakePacket func(ctx context.Context, mac string) error
+	// JobDiagnostics is nil unless the host opted in.
+	JobDiagnostics JobDiagnosticsCollector
 }
 type storedCredential struct {
 	HostID string `json:"hostId"`
@@ -56,13 +77,18 @@ type Client struct {
 	http      *http.Client
 	providers map[string]provider.Provider
 
-	mu                   sync.Mutex
-	hostID               string
-	token                string
-	poll                 time.Duration
-	acceptsResourceAudit bool
-	acceptsHostCPU       bool
-	hostCPU              hostinfo.CPUSampler
+	mu                    sync.Mutex
+	hostID                string
+	token                 string
+	poll                  time.Duration
+	acceptsResourceAudit  bool
+	acceptsHostCPU        bool
+	acceptsJobDiagnostics bool
+	acceptsMirrorAudit    bool
+	// capturedJobs holds the provider IDs of workers whose capture the control
+	// plane already has, until they are deleted.
+	capturedJobs map[string]struct{}
+	hostCPU      hostinfo.CPUSampler
 	// acceptsMachineFingerprints follows the latest heartbeat response so a
 	// rollback to an older controller stops the field after one rejection.
 	acceptsMachineFingerprints bool
@@ -305,7 +331,7 @@ func (t *commandTracker) pollQuery(concurrency bool) (limit int, inspectOnly, ca
 
 func (t *commandTracker) start(typ CommandType) {
 	t.mu.Lock()
-	if typ == CommandInspect {
+	if !typ.UsesMutationSlot() {
 		t.inspectsInFlight++
 	} else {
 		t.mutationsInFlight++
@@ -316,7 +342,7 @@ func (t *commandTracker) start(typ CommandType) {
 func (t *commandTracker) finish(typ CommandType) {
 	t.mu.Lock()
 	mutationFinished := false
-	if typ == CommandInspect {
+	if !typ.UsesMutationSlot() {
 		t.inspectsInFlight--
 	} else {
 		t.mutationsInFlight--
@@ -463,7 +489,10 @@ func (c *Client) executeLeasedCommand(
 		}
 	}
 	if err := c.runCommand(ctx, p, cmd, provider.Capabilities{}); err != nil && ctx.Err() == nil {
-		if isUnauthorizedError(err) {
+		// A control plane that was rolled back answers 401 to the result of a
+		// wake command, because it does not know the type. If the credential
+		// really is revoked, the next heartbeat finds out.
+		if isUnauthorizedError(err) && cmd.Type != CommandWakeHost {
 			reportFatal(err)
 			return
 		}
@@ -516,6 +545,7 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	acceptsFingerprints := c.acceptsMachineFingerprints
 	acceptsAudit := c.acceptsResourceAudit
 	acceptsHostCPU := c.acceptsHostCPU
+	acceptsMirrorAudit := c.acceptsMirrorAudit
 	lastAuditAt := c.lastResourceAuditAt
 	c.mu.Unlock()
 
@@ -525,6 +555,11 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	}
 	if acceptsAudit && cap.ResourceAudit != nil && cap.ResourceAudit.CollectedAt.After(lastAuditAt) {
 		heartbeat.ResourceAudit = cap.ResourceAudit
+		if !acceptsMirrorAudit && cap.ResourceAudit.RegistryMirror != nil {
+			audit := *cap.ResourceAudit
+			audit.RegistryMirror = nil
+			heartbeat.ResourceAudit = &audit
+		}
 	}
 	// A Proxmox agent schedules a remote node, so its local CPU is irrelevant.
 	if cap.Provider != "proxmox" {
@@ -641,6 +676,9 @@ func (c *Client) execute(ctx context.Context, p provider.Provider, cmd Command) 
 		}
 		r.OK = true
 		r.State = &s
+		if s.State == core.WorkerFailed || s.State == core.WorkerCompleted {
+			r.JobDiagnostics = c.collectJobDiagnostics(ctx, *cmd.Handle, &s)
+		}
 	case CommandStop:
 		if cmd.Handle == nil {
 			r.SafeError = "missing worker handle"
@@ -656,6 +694,9 @@ func (c *Client) execute(ctx context.Context, p provider.Provider, cmd Command) 
 			r.SafeError = "missing worker handle"
 			return r
 		}
+		// GitHub can report a crashed job before the next inspection, and the
+		// logs go away with the container.
+		r.JobDiagnostics = c.collectJobDiagnostics(ctx, *cmd.Handle, nil)
 		started := time.Now()
 		err := p.Delete(ctx, *cmd.Handle)
 		r.ProviderDeleteDurationNanos = time.Since(started).Nanoseconds()
@@ -683,10 +724,48 @@ func (c *Client) execute(ctx context.Context, p provider.Provider, cmd Command) 
 		r.OK = true
 	case CommandHostPortProbe:
 		return c.executeHostPortProbe(ctx, cmd, r)
+	case CommandWakeHost:
+		return c.executeWakeHost(ctx, cmd, r)
 	default:
-		r.SafeError = "unsupported command type"
+		r.SafeError = UnsupportedCommandError
 	}
 	return r
+}
+
+func (c *Client) collectJobDiagnostics(ctx context.Context, handle provider.WorkerHandle, observed *provider.WorkerState) *core.JobDiagnostics {
+	if c.cfg.JobDiagnostics == nil {
+		return nil
+	}
+	c.mu.Lock()
+	accepted := c.acceptsJobDiagnostics
+	_, captured := c.capturedJobs[handle.ProviderID]
+	c.mu.Unlock()
+	if !accepted || captured {
+		if observed == nil {
+			c.cfg.JobDiagnostics.MarkJobDiagnosticsDelete(ctx, handle)
+		}
+		return nil
+	}
+	return c.cfg.JobDiagnostics.CollectJobDiagnostics(ctx, handle, observed)
+}
+
+// noteDeliveredJobDiagnostics runs after the control plane accepted a result.
+// A capture without logs does not count, because a later one can replace it.
+func (c *Client) noteDeliveredJobDiagnostics(cmd Command, result CommandResult) {
+	if c.cfg.JobDiagnostics == nil || cmd.Handle == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case cmd.Type == CommandDelete && result.OK:
+		delete(c.capturedJobs, cmd.Handle.ProviderID)
+	case result.JobDiagnostics != nil && result.JobDiagnostics.Dropped == "":
+		if c.capturedJobs == nil {
+			c.capturedJobs = map[string]struct{}{}
+		}
+		c.capturedJobs[cmd.Handle.ProviderID] = struct{}{}
+	}
 }
 
 // executeHostPortProbe is restricted to the enrolled Docker host and accepts
@@ -760,13 +839,18 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 		// to advertise support, and stop sending the field after a rollback.
 		c.mu.Lock()
 		c.acceptsResourceAudit = resp.Header.Get(ResourceAuditHeader) == "1"
+		c.acceptsMirrorAudit = resp.Header.Get(RegistryMirrorAuditHeader) == "1"
 		c.acceptsHostCPU = resp.Header.Get(HostCPUHeader) == "1"
+		c.acceptsJobDiagnostics = resp.Header.Get(JobDiagnosticsHeader) == "1"
 		c.acceptsMachineFingerprints = resp.Header.Get(MachineFingerprintHeader) == "1"
 		c.acceptsCommandConcurrency = resp.Header.Get(CommandConcurrencyHeader) == "1"
 		if !c.acceptsResourceAudit {
 			c.lastResourceAuditAt = time.Time{}
 		}
 		c.mu.Unlock()
+		if c.cfg.EgressChecker != nil && resp.Header.Get(EgressCheckHeader) == "1" {
+			c.cfg.EgressChecker.RequestEgressCheck()
+		}
 	}
 	// The control plane authenticates before it rotates, so a token sent with a
 	// 401 is not ours to adopt. Other failures can follow a real rotation.

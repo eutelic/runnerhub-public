@@ -50,8 +50,11 @@ func (s *Service) resetPoolLearning(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, err)
 		return
 	}
-	if p.Scope.Kind == core.ScopeOrganization && !s.requireOrganizationOwner(w, r) {
-		return
+	if p.Scope.Kind == core.ScopeOrganization {
+		var ok bool
+		if r, ok = s.requireOrganizationOwner(w, r); !ok {
+			return
+		}
 	}
 	p.LearningResetAt = time.Now().UTC()
 	if err := s.storePool(r, p); err != nil {
@@ -86,6 +89,7 @@ func (s *Service) allowWarmEdit(w http.ResponseWriter, r *http.Request, in warmS
 
 type updatePoolResourcesRequest struct {
 	warmSettingsRequest
+	egressSettingsRequest
 	Resources         core.Resources     `json:"resources,omitempty"`
 	MaxConcurrency    int                `json:"maxConcurrency,omitempty"`
 	Isolation         core.IsolationMode `json:"isolation,omitempty"`
@@ -104,18 +108,22 @@ func (s *Service) updatePoolResources(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, err)
 		return
 	}
-	if p.Scope.Kind == core.ScopeOrganization && !s.requireOrganizationOwner(w, r) {
-		return
+	if p.Scope.Kind == core.ScopeOrganization {
+		var ok bool
+		if r, ok = s.requireOrganizationOwner(w, r); !ok {
+			return
+		}
 	}
 	before := p
 	var in updatePoolResourcesRequest
-	if !decode(w, r, &in) {
+	if !s.decodePoolEdit(w, r, &in) {
 		return
 	}
 	if !s.allowWarmEdit(w, r, in.warmSettingsRequest) {
 		return
 	}
 	in.apply(&p)
+	in.applyEgress(&p)
 	if !core.NonNegative(in.Resources) {
 		problem(w, 400, errors.New("resource requests cannot be negative"))
 		return
@@ -161,7 +169,7 @@ func (s *Service) updatePoolResources(w http.ResponseWriter, r *http.Request) {
 	if !s.commitPoolUpdate(w, r, p) {
 		return
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "update_pool_resources", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: fmt.Sprintf("cpu=%dm memory=%d max=%d isolation=%s minIdle=%d maxIdleAgeSeconds=%d", p.Resources.CPUMillis, p.Resources.MemoryBytes, p.MaxConcurrency, p.Isolation, p.MinIdle, p.MaxIdleAgeSeconds)})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "update_pool_resources", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: fmt.Sprintf("cpu=%dm memory=%d max=%d isolation=%s minIdle=%d maxIdleAgeSeconds=%d", p.Resources.CPUMillis, p.Resources.MemoryBytes, p.MaxConcurrency, p.Isolation, p.MinIdle, p.MaxIdleAgeSeconds) + " " + egressAuditDetail(p)})
 	writeJSON(w, 200, p)
 }
 
@@ -200,6 +208,7 @@ func (s *Service) storePool(r *http.Request, p core.RunnerPool) error {
 
 type connectRepositoryRequest struct {
 	warmSettingsRequest
+	egressSettingsRequest
 	InstallationID    int64              `json:"installationId"`
 	Repository        string             `json:"repository"`
 	ScaleSetName      string             `json:"scaleSetName,omitempty"`
@@ -384,6 +393,7 @@ func normalizePublisherResources(requested, fallback core.Resources) core.Resour
 }
 
 type configurePublisherRepositoryRequest struct {
+	egressSettingsRequest
 	InstallationID    int64          `json:"installationId"`
 	Repository        string         `json:"repository"`
 	Enabled           bool           `json:"enabled"`
@@ -400,7 +410,7 @@ func (s *Service) configurePublisherRepository(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var in configurePublisherRepositoryRequest
-	if !decode(w, r, &in) {
+	if !s.decodePoolEdit(w, r, &in) {
 		return
 	}
 	if !core.NonNegative(in.Resources) {
@@ -471,6 +481,7 @@ func (s *Service) configurePublisherRepository(w http.ResponseWriter, r *http.Re
 	p.Isolation = core.IsolationContainerDinD
 	p.Resources = resources
 	p.MaxConcurrency = max
+	in.applyEgress(&p)
 	p.GitHubInstallationID = in.InstallationID
 	p.ScaleSetDisabled = false
 	p.ScaleSetName = publisherScaleSetName
@@ -499,11 +510,12 @@ func (s *Service) configurePublisherRepository(w http.ResponseWriter, r *http.Re
 		return
 	}
 	_, _ = s.setScaleSetStatus(p.ID, "pending", "waiting for publisher scale-set listener")
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "enable_publisher", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "enable_publisher", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(p)})
 	writeJSON(w, 202, map[string]any{"enabled": true, "pool": p})
 }
 
 type configureRunnerProfileRequest struct {
+	egressSettingsRequest
 	InstallationID    int64              `json:"installationId"`
 	Repository        string             `json:"repository"`
 	Name              string             `json:"name"`
@@ -524,7 +536,7 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var in configureRunnerProfileRequest
-	if !decode(w, r, &in) {
+	if !s.decodePoolEdit(w, r, &in) {
 		return
 	}
 	name, err := profileName(in.Name)
@@ -616,6 +628,7 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 	p.Isolation = isolation
 	p.Resources = resources
 	p.MaxConcurrency = max
+	in.applyEgress(&p)
 	p.GitHubInstallationID = in.InstallationID
 	p.ScaleSetDisabled = false
 	p.ScaleSetName = name
@@ -639,7 +652,8 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 	if !s.checkRepositoryPool(w, r, p, pools) {
 		return
 	}
-	if !s.checkRunnerProfileHosts(w, r, p, in.ValidateOnly) {
+	notice, ok := s.checkRunnerProfileHosts(w, r, p, in.ValidateOnly)
+	if !ok {
 		return
 	}
 	if err := s.Store.UpsertPool(r.Context(), p); err != nil {
@@ -647,8 +661,12 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_, _ = s.setScaleSetStatus(p.ID, "pending", "waiting for custom profile scale-set listener")
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_runner_profile", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: name + " " + repo.FullName})
-	writeJSON(w, 202, map[string]any{"enabled": true, "pool": p})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_runner_profile", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: name + " " + repo.FullName + " " + egressAuditDetail(p)})
+	out := map[string]any{"enabled": true, "pool": p}
+	if notice != "" {
+		out["notice"] = notice
+	}
+	writeJSON(w, 202, out)
 }
 
 func (s *Service) disableRunnerProfile(w http.ResponseWriter, r *http.Request, existing *core.RunnerPool, name, repository string, validateOnly bool) {
@@ -672,25 +690,37 @@ func (s *Service) disableRunnerProfile(w http.ResponseWriter, r *http.Request, e
 }
 
 // checkRunnerProfileHosts reports current placement eligibility. A successful save
-// rechecks eligibility after the browser's read-only preflight.
-func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request, p core.RunnerPool, validateOnly bool) bool {
+// rechecks eligibility after the browser's read-only preflight. A host that is
+// only outside its schedule or in maintenance is eligible; the notice says so
+// when no other host is, because jobs then wait for it to open.
+func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request, p core.RunnerPool, validateOnly bool) (notice string, ok bool) {
 	hosts, workers, err := s.Store.PlacementSnapshot(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("cannot inspect eligible RunnerHub hosts"))
-		return false
+		return "", false
 	}
 	eligibleHosts := make([]string, 0, len(hosts))
-	var hostBlockers []string
-	for _, decision := range scheduler.EvaluateHosts(hosts, workers, p) {
+	var hostBlockers, closedHosts []string
+	closed := make(map[string]string)
+	for _, host := range hosts {
+		if host.Unavailable != nil {
+			closed[host.ID] = host.Unavailable.Reason
+		}
+	}
+	for _, decision := range scheduler.EvaluateHosts(core.IgnoreAvailability(hosts), workers, p) {
 		host := decision.Host
 		if decision.Reason == "" {
 			eligibleHosts = append(eligibleHosts, host.Name)
+			if reason := closed[host.ID]; reason != "" {
+				closedHosts = append(closedHosts, host.Name+" is "+reason)
+			}
 		} else if host.State != core.HostArchived {
 			label := strings.TrimSpace(host.Name)
 			if label == "" {
 				label = host.ID
 			}
 			hostBlockers = append(hostBlockers, label+": "+decision.Reason)
+			s.requestEgressCheck(host, p)
 		}
 	}
 	if len(eligibleHosts) == 0 {
@@ -702,16 +732,23 @@ func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request
 		}
 		if validateOnly {
 			writeJSON(w, http.StatusOK, map[string]any{"valid": false, "reason": reason})
-			return false
+			return "", false
 		}
 		problem(w, http.StatusConflict, errors.New(reason))
-		return false
+		return "", false
+	}
+	if len(closedHosts) == len(eligibleHosts) {
+		notice = "No matching host takes new work right now, so jobs will wait: " + strings.Join(closedHosts, "; ")
 	}
 	if validateOnly {
-		writeJSON(w, http.StatusOK, map[string]any{"valid": true, "eligibleHostCount": len(eligibleHosts), "eligibleHosts": eligibleHosts})
-		return false
+		out := map[string]any{"valid": true, "eligibleHostCount": len(eligibleHosts), "eligibleHosts": eligibleHosts}
+		if notice != "" {
+			out["notice"] = notice
+		}
+		writeJSON(w, http.StatusOK, out)
+		return "", false
 	}
-	return true
+	return notice, true
 }
 
 func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
@@ -722,7 +759,7 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in connectRepositoryRequest
-	if !decode(w, r, &in) || !s.allowWarmEdit(w, r, in.warmSettingsRequest) {
+	if !s.decodePoolEdit(w, r, &in) || !s.allowWarmEdit(w, r, in.warmSettingsRequest) {
 		return
 	}
 	if !core.NonNegative(in.Resources) {
@@ -776,6 +813,7 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 			renameRepositoryScaleSet(&existing, scaleSetName)
 			existing.MaxConcurrency = max
 			in.apply(&existing)
+			in.applyEgress(&existing)
 			existing.Isolation = isolation
 			existing.Resources = normalizeConnectResources(in.Resources, existing.Resources)
 			if in.AutoTuneResources != nil {
@@ -798,7 +836,7 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_, _ = s.setScaleSetStatus(existing.ID, "pending", "waiting for scale-set listener")
-			_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_repository", ResourceType: "pool", ResourceID: existing.ID, Result: "ok", SafeDetail: repo.FullName})
+			_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_repository", ResourceType: "pool", ResourceID: existing.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(existing)})
 			writeJSON(w, 202, existing)
 			return
 		}
@@ -814,6 +852,7 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 	}
 	p := core.RunnerPool{ID: "pool-" + randomID(), Name: runnerPoolName(parts[0], parts[1]), Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: parts[0], Repository: parts[1]}, Labels: []string{scaleSetName}, Isolation: isolation, Resources: normalizeConnectResources(in.Resources, core.Resources{}), MaxConcurrency: max, RunnerGroupID: 1, GitHubInstallationID: in.InstallationID, ScaleSetName: scaleSetName, Image: images.DefaultRunnerImage}
 	in.apply(&p)
+	in.applyEgress(&p)
 	if in.AutoTuneResources != nil {
 		p.AutoTuneResources = *in.AutoTuneResources
 	}
@@ -833,7 +872,7 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.setScaleSetStatus(p.ID, "pending", "waiting for scale-set listener")
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "connect_repository", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName})
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "connect_repository", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(p)})
 	writeJSON(w, 202, p)
 }
 

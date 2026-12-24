@@ -102,6 +102,7 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 		if includeAdmission {
 			listener := queueListenerEvidence(pool, statuses[pool.ID], now)
 			item.Admission = admission.ForPool(pool, listener.ListenerState)
+			s.autoWake.explain(item.Admission, pool.ID, hosts, now)
 		}
 		if historyByPool != nil {
 			queue := summarizeRecentPoolQueue(pool.ID, historyByPool[pool.ID], now)

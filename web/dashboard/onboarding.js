@@ -218,7 +218,7 @@ function renderOnboardingPreflightResults(result){
 
   const hostsHtml=hosts.length
     ? '<div class="table-wrap"><table><thead><tr><th>Host</th><th>Provider</th><th>OS / Arch</th><th>State</th><th>Compatibility</th></tr></thead><tbody>'+
-      hosts.map(h=>'<tr><td>'+esc(h.hostName||h.hostId)+'</td><td>'+esc(h.provider)+'</td>'+
+      hosts.map(h=>'<tr><td>'+esc(h.hostName||h.hostId)+hostAvailabilityNote(h)+'</td><td>'+esc(h.provider)+'</td>'+
         '<td>'+esc((h.os||'unknown')+' / '+(h.architecture||'unknown'))+'</td><td>'+esc(h.state)+'</td>'+
         '<td>'+(h.eligible?'<span class="badge">eligible</span>':'<span class="badge warn">'+esc((h.mismatches||['blocked']).join(', '))+'</span> <span class="muted small">'+esc(h.reason||'')+'</span>')+'</td></tr>').join('')+'</tbody></table></div>'
     : '<div class="muted small">No active compute hosts enrolled.</div>';
@@ -293,6 +293,7 @@ async function applyOnboardingPreflightPool(){
   if(apply)apply.disabled=true;
   const payload=lastOnboardingPreflightPayload;
   const label=(lastOnboardingPreflight.targetLabels||[payload.scaleSetName||'runnerhub'])[0];
+  let saved;
   try{
     if(label==='runnerhub'&&payload.isolation==='container-trusted'&&!(payload.tags||[]).length){
       await j('/api/v1/github/connect',{
@@ -320,7 +321,7 @@ async function applyOnboardingPreflightPool(){
         })
       });
     }else{
-      await j('/api/v1/github/profile',{
+      saved=await j('/api/v1/github/profile',{
         method:'POST',
         headers:{'content-type':'application/json'},
         body:JSON.stringify({
@@ -336,7 +337,7 @@ async function applyOnboardingPreflightPool(){
       });
     }
     const repo=lastOnboardingPreflight.repository;
-    message('Pool '+label+' configured for '+repo+'. Wait for listener readiness, then run a smoke workflow.','success');
+    message('Pool '+label+' configured for '+repo+'. '+(saved?.notice?saved.notice+'. ':'')+'Wait for listener readiness, then run a smoke workflow.','success');
     await refresh();
     const container=document.getElementById('onboarding-preflight-results');
     if(container){

@@ -67,6 +67,10 @@ for path in "${changed[@]}"; do
       # Self-host release bundle inputs are validated by the core job.
       core=true; docker_stack=true
       ;;
+    deploy/grafana/*|deploy/prometheus/*)
+      # Go tests check these against the exported metrics.
+      core=true
+      ;;
     deploy/docker/*|.dockerignore)
       docker_stack=true
       ;;

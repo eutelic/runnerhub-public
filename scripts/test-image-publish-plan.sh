@@ -63,6 +63,11 @@ docs_head="$(make_head docs/quickstart.md)"
 assert_plan "$baseline" "$docs_head" false "" "$all_images"
 assert_plan "$baseline" "$docs_head" true "$all_targets" ""
 
+for path in deploy/grafana/runnerhub.json deploy/prometheus/alerts.yaml; do
+  monitoring_head="$(make_head "$path")"
+  assert_plan "$baseline" "$monitoring_head" false "" "$all_images"
+done
+
 unknown_head="$(make_head new-build-input.bin)"
 assert_plan "$baseline" "$unknown_head" false "$all_targets" ""
 

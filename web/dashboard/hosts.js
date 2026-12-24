@@ -9,6 +9,15 @@ function hostDinDBudgetText(host){
   }
   return '—';
 }
+function hostEgressText(host){
+  const tags=host?.systemTags||{};
+  if(tags['feature.egressInternetOnly']==='true')return 'verified';
+  const reason=String(tags['docker.egress-unavailable-reason']||'').replace(/_/g,' ');
+  const isolation=tags['docker.egress-isolation'];
+  if(isolation)return (isolation==='workers_stopped'?'isolation lost, workers stopped':'isolation lost, workers may be unrestricted')+(reason?' ('+reason+')':'');
+  if(reason==='not checked')return 'not checked (runs when a pool needs it)';
+  return 'unavailable ('+(reason||'not reported; update the agent')+')';
+}
 // Describe the domain's overcommit in words; the scheduler decides the numbers.
 function hostCPUOvercommitText(host){
   const accounting=host?.accounting;
@@ -22,6 +31,148 @@ function hostCPUOvercommitText(host){
     no_telemetry:'paused: an online agent here is not reporting CPU use, so new jobs are limited to physical CPU'
   }[accounting.cpuOvercommitState]||'unknown';
   return ' · Effective CPU: '+cpuCores(accounting.effectiveCpuMillis)+' cores ('+percent/100+'× overcommit, '+state+')'+busy;
+}
+const scheduleDayNames=['mon','tue','wed','thu','fri','sat','sun'];
+// One window per line, such as "mon-fri 22:00-06:00" or "sat,sun 00:00-24:00".
+function scheduleWindowsText(windows){
+  return (windows||[]).map(w=>(w.days?.length===7?'daily':(w.days||[]).join(','))+' '+w.start+'-'+w.end).join('\n');
+}
+// Only the notation is checked here; the server validates times and overlaps.
+function parseScheduleWindows(text){
+  return String(text||'').split('\n').map(line=>line.trim().toLowerCase()).filter(Boolean).map(line=>{
+    const match=/^(\S+)\s+(\d\d:\d\d)\s*-\s*(\d\d:\d\d)$/.exec(line);
+    if(!match)throw new Error('Cannot read "'+line+'". Use a line such as mon-fri 22:00-06:00.');
+    const days=match[1]==='daily'?[...scheduleDayNames]:match[1].split(',').flatMap(part=>{
+      const [first,last=first,...rest]=part.split('-');
+      const from=scheduleDayNames.indexOf(first),to=scheduleDayNames.indexOf(last);
+      if(from<0||to<0||rest.length)throw new Error('Unknown day "'+part+'". Use mon, tue, wed, thu, fri, sat, sun or daily.');
+      // A range such as fri-mon continues into the next week.
+      return Array.from({length:(to-from+7)%7+1},(_,i)=>scheduleDayNames[(from+i)%7]);
+    });
+    return {days,start:match[2],end:match[3]};
+  });
+}
+// Value for a datetime-local input, which shows the browser's local time.
+function localDateTimeValue(iso){
+  const d=new Date(iso||NaN);
+  if(Number.isNaN(d.getTime()))return '';
+  const pad=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate())+'T'+pad(d.getHours())+':'+pad(d.getMinutes());
+}
+function hostMaintenanceCurrent(host){
+  const window=host?.maintenanceWindow;
+  return window&&new Date(window.end)>new Date()?window:null;
+}
+function hostAvailabilityBadge(host){
+  if(!host?.unavailable)return '';
+  return ' <span class="badge warn" title="'+esc(host.unavailable.reason)+'">'+(host.unavailable.kind==='maintenance'?'In maintenance':'Outside schedule')+'</span>';
+}
+function hostAvailabilityNote(host){
+  if(host?.unavailable)return '<div class="host-identity-note">No new runners: '+esc(host.unavailable.reason)+'. Running jobs finish.</div>';
+  const window=hostMaintenanceCurrent(host);
+  return window?'<div class="host-identity-note">Maintenance planned from '+esc(new Date(window.start).toLocaleString())+
+    ' to '+esc(new Date(window.end).toLocaleString())+': '+esc(window.reason)+'</div>':'';
+}
+function hostAvailabilitySettings(host){
+  const id=esc(host.id),draft=hostAvailabilityDrafts.get(host.id)||{};
+  const schedule=host.availabilitySchedule,window=hostMaintenanceCurrent(host);
+  const zone=draft.zone??schedule?.timeZone??Intl.DateTimeFormat().resolvedOptions().timeZone??'';
+  const attrs=name=>'data-focus-key="host:'+id+':availability-'+name+'" data-host-availability-id="'+id+'" data-host-availability-field="'+name+'"';
+  const button=(action,label)=>'<button type="button" class="secondary compact" data-focus-key="host:'+id+':'+action+'" data-host-availability-id="'+id+
+    '" data-host-availability-action="'+action+'">'+label+'</button>';
+  return '<div class="resource-grid"><label>Weekly availability<textarea rows="3" '+attrs('windows')+' placeholder="mon-fri 22:00-06:00&#10;sat,sun 00:00-24:00">'+
+    esc(draft.windows??scheduleWindowsText(schedule?.windows))+'</textarea></label>'+
+    '<label>Time zone<input '+attrs('zone')+' value="'+esc(zone)+'" placeholder="Europe/Berlin"></label>'+
+    '<div class="resource-note muted">'+(schedule?'New runners start here only in these windows.':'No schedule: always available.')+
+    ' One window per line. An end before the start is on the next day.</div></div>'+
+    button('save-schedule','Save schedule')+(schedule?button('clear-schedule','Remove schedule'):'')+
+    '<div class="resource-grid"><label>Maintenance start<input type="datetime-local" '+attrs('start')+' value="'+esc(draft.start??localDateTimeValue(window?.start))+'"></label>'+
+    '<label>Maintenance end<input type="datetime-local" '+attrs('end')+' value="'+esc(draft.end??localDateTimeValue(window?.end))+'"></label>'+
+    '<label>Reason<input maxlength="200" '+attrs('reason')+' value="'+esc(draft.reason??window?.reason??'')+'" placeholder="Weekly scrub"></label>'+
+    '<div class="resource-note muted">Maintenance times are in this browser\'s time zone.</div></div>'+
+    button('save-maintenance','Save maintenance window')+(window?button('clear-maintenance','Remove maintenance window'):'');
+}
+async function saveHostAvailability(button){
+  const id=button.dataset.hostAvailabilityId,action=button.dataset.hostAvailabilityAction;
+  const value=name=>String(els.hosts.querySelector('[data-host-availability-id="'+CSS.escape(id)+'"][data-host-availability-field="'+name+'"]')?.value||'').trim();
+  const maintenance=action.endsWith('maintenance'),clear=action.startsWith('clear');
+  let body;
+  try{
+    if(!clear&&maintenance){
+      const start=new Date(value('start')),end=new Date(value('end'));
+      if(Number.isNaN(start.getTime())||Number.isNaN(end.getTime()))throw new Error('Enter a maintenance start and end time.');
+      body={start:start.toISOString(),end:end.toISOString(),reason:value('reason')};
+    }else if(!clear)body={timeZone:value('zone'),windows:parseScheduleWindows(value('windows'))};
+  }catch(e){return message(e.message,'error')}
+  button.disabled=true;
+  try{
+    await j('/api/v1/hosts/'+encodeURIComponent(id)+(maintenance?'/maintenance-window':'/availability-schedule'),
+      clear?{method:'DELETE'}:{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    // Keep unsaved edits to the other setting.
+    const draft={...hostAvailabilityDrafts.get(id)};
+    for(const name of maintenance?['start','end','reason']:['windows','zone'])delete draft[name];
+    hostAvailabilityDrafts.set(id,draft);
+    message((maintenance?'Maintenance window ':'Availability schedule ')+(clear?'removed.':'saved. Running jobs are not affected.'),'success');
+    await refresh(true);
+  }catch(e){message(e.message,'error')}finally{button.disabled=false}
+}
+function hostWakeBadge(host){
+  if(host?.wakeState==='waking')return ' <span class="badge neutral">'+(host.wakeAttempt?.reason?'Waking automatically…':'Waking…')+'</span>';
+  return host?.wakeState==='failed'?' <span class="badge warn" title="'+esc(host.wakeAttempt?.error||'No heartbeat arrived in time.')+'">Did not wake</span>':'';
+}
+function hostWakeButton(host){
+  if(String(host?.state||'').toLowerCase()!=='offline'||!host.wakeSettings||host.wakeState==='waking')return '';
+  return '<button type="button" class="secondary compact" data-focus-key="host:'+esc(host.id)+':wake" data-host-wake="'+esc(host.id)+'">Wake</button>';
+}
+function hostWakeNote(host){
+  const attempt=host?.wakeAttempt,last=host?.lastAutoWake;
+  const automatic=(verb,wake)=>'<div class="host-identity-note">'+verb+' automatically '+esc(wake.reason)+' ('+esc(fmtTime(wake.requestedAt))+').</div>';
+  if(host?.wakeState==='waking')return attempt?.reason?automatic('Being woken',attempt):'';
+  if(host?.wakeState!=='failed')return last&&!last.late&&String(host.state||'').toLowerCase()!=='offline'?automatic('Last woken',last):'';
+  return '<div class="host-identity-note">Did not wake after the '+(attempt?.reason?'automatic request '+esc(attempt.reason):'request from '+esc(attempt?.requestedBy||'unknown'))+
+    ' ('+esc(fmtTime(host.wakeAttempt?.requestedAt))+'): '+esc(host.wakeAttempt?.error||'no heartbeat arrived in time')+'.</div>';
+}
+// The fields share the availability drafts, so edits survive a refresh.
+function hostWakeForm(host,hosts){
+  const id=esc(host.id),draft=hostAvailabilityDrafts.get(host.id)||{},settings=host.wakeSettings;
+  const via=draft.wakeVia??settings?.viaHostId??'',auto=draft.wakeAuto??(settings?.autoWake?'on':'off');
+  const attrs=name=>'data-focus-key="host:'+id+':availability-'+name+'" data-host-availability-id="'+id+'" data-host-availability-field="'+name+'"';
+  const button=(action,label)=>'<button type="button" class="secondary compact" data-focus-key="host:'+id+':wake-'+action+'" data-host-wake-id="'+id+
+    '" data-host-wake-settings="'+action+'">'+label+'</button>';
+  const choices=(hosts||[]).filter(h=>h.id!==host.id&&String(h.state||'').toLowerCase()!=='archived');
+  // Keep showing a saved host that can no longer be chosen.
+  if(via&&!choices.some(h=>h.id===via))choices.push({id:via,name:'Unavailable host'});
+  return '<div class="resource-grid"><label>MAC address (admin)<input '+attrs('wakeMac')+' value="'+esc(draft.wakeMac??settings?.mac??'')+'" placeholder="00:11:22:aa:bb:cc"></label>'+
+    '<label>Wake via host (admin)<select '+attrs('wakeVia')+'><option value="">Choose a host</option>'+
+    choices.map(h=>'<option value="'+esc(h.id)+'"'+(h.id===via?' selected':'')+'>'+esc(h.name||h.id)+' ('+esc(h.id)+')</option>').join('')+'</select></label>'+
+    '<label>Wake for queued jobs (admin)<select '+attrs('wakeAuto')+'><option value="off">Only by hand</option>'+
+    '<option value="on"'+(auto==='on'?' selected':'')+'>Automatically</option></select></label>'+
+    '<div class="resource-note muted">Wake-on-LAN: the chosen host sends the packet, so it must be on the same local network. A Docker agent on a bridge network cannot reach it; use a native agent or host networking.</div></div>'+
+    button('save','Save wake settings')+(settings?button('clear','Remove wake settings'):'');
+}
+async function saveHostWakeSettings(button){
+  const id=button.dataset.hostWakeId,clear=button.dataset.hostWakeSettings==='clear';
+  const value=name=>String(els.hosts.querySelector('[data-host-availability-id="'+CSS.escape(id)+'"][data-host-availability-field="'+name+'"]')?.value||'').trim();
+  const body={mac:value('wakeMac'),viaHostId:value('wakeVia'),autoWake:value('wakeAuto')==='on'};
+  if(!clear&&(!body.mac||!body.viaHostId))return message('Enter a MAC address and choose the host that sends the wake packet.','error');
+  button.disabled=true;
+  try{
+    await j('/api/v1/hosts/'+encodeURIComponent(id)+'/wake-settings',
+      clear?{method:'DELETE'}:{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const draft={...hostAvailabilityDrafts.get(id)};
+    delete draft.wakeMac;delete draft.wakeVia;delete draft.wakeAuto;
+    hostAvailabilityDrafts.set(id,draft);
+    message('Wake settings '+(clear?'removed.':'saved.'),'success');
+    await refresh(true);
+  }catch(e){message(e.message,'error')}finally{button.disabled=false}
+}
+async function wakeHost(button){
+  button.disabled=true;
+  try{
+    await j('/api/v1/hosts/'+encodeURIComponent(button.dataset.hostWake)+'/wake',{method:'POST'});
+    message('Wake requested. The host counts as online once its agent reports in.','success');
+    await refresh(true);
+  }catch(e){message('Could not wake the host: '+e.message,'error')}finally{button.disabled=false}
 }
 function hostStateRank(host){
   return ({online:0,draining:1,offline:2,archived:3})[String(host?.state||'').toLowerCase()]??3;
@@ -269,11 +420,12 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
     return '<article class="host-card" data-host-id="'+esc(h.id)+'">'+
       '<div class="host-card-top"><div class="host-heading"><strong>'+esc(h.name)+'</strong> '+
       '<span class="'+badgeClass+'">'+esc(h.state||'unknown')+'</span>'+ 
-      (state==='archived'?'':' <span class="badge neutral">'+(h.schedulingDisabled?'Scheduling disabled':'Scheduling enabled')+'</span>')+auditBadge+outdatedBadge+'</div>'+
+      (state==='archived'?'':' <span class="badge neutral">'+(h.schedulingDisabled?'Scheduling disabled':'Scheduling enabled')+'</span>'+hostAvailabilityBadge(h)+hostWakeBadge(h))+auditBadge+outdatedBadge+'</div>'+
       (state==='online'&&String(h.provider||'').toLowerCase()==='docker'&&!managedNote
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':update-check" data-host-update-check="'+esc(h.id)+'">Update agent</button>' : '')+
       (state!=='archived'&&String(h.provider||'').toLowerCase()==='docker'
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':update-status" data-host-update-status="'+esc(h.id)+'">Update status</button>' : '')+
+      hostWakeButton(h)+
       (state==='archived'?'':'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':scheduling-toggle" data-host-scheduling-toggle="'+esc(h.id)+'" data-host-scheduling-disabled="'+(h.schedulingDisabled?'false':'true')+'">'+(h.schedulingDisabled?'Enable host':'Disable host')+'</button>')+
       (state==='archived'?'':'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':recover" data-host-recover="'+esc(h.id)+'">Repair / re-enroll</button>')+
       (state==='offline'?'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':archive" data-host-archive="'+esc(h.id)+'">Archive old host</button>':'')+
@@ -281,18 +433,21 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       (state==='online'&&String(h.provider||'').toLowerCase()==='docker'
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':android" data-host-android="'+esc(h.id)+'">Set up KVM</button>' : '')+'</div>'+
       '<div class="host-meta">Provider: '+esc(h.provider||'unknown')+' · Last seen: '+esc(!isZeroTime(h.lastSeenAt)?fmtAge(h.lastSeenAt)+' ago':'unknown')+
+      (h.enrolledBy?' · Enrolled by '+esc(h.enrolledBy):'')+
       ' · ID <code title="'+esc(h.id)+'">'+esc(h.id)+'</code></div>'+
       (h.placementDomainId?'<div class="host-identity-note">Shared physical placement domain <code>'+esc(h.placementDomainId)+'</code>; reservations shown here include every agent in that domain.</div>':'')+
       '<div class="host-meta">Workers: '+(used?.busy??'unknown')+' busy / '+(used?.active??'unknown')+' active · Agent revision: '+
       '<code title="'+esc(version)+'">'+esc(version?version.slice(0,8):'unknown')+'</code></div>'+
       (h.schedulingDisabled&&state!=='archived'?'<div class="host-identity-note">New runners will not be assigned here. Existing running workers are not stopped.</div>':'')+
+      (state==='archived'?'':hostAvailabilityNote(h)+hostWakeNote(h))+
       (managedNote&&state!=='archived'?'<div class="host-identity-note">'+esc(managedNote)+'</div>':'')+
       sameNameNote+sharedMachineNote+sharedCapacityNote+offlineNote+mergedNote+previousNote+updateNote+updateOperationNote+
       (state==='archived'?'':'<details class="host-settings" data-host-settings="'+esc(h.id)+'"><summary data-focus-key="host:'+esc(h.id)+':settings-summary">Capacity and scheduling settings</summary>'+
       '<div class="host-resources">'+(h.placementDomainId?'Shared placement-domain resources':'Agent capacity')+' · CPU: '+esc(capacity?.cpuMillis?(used?cpuCores(used.cpu):'unknown')+' / '+cpuCores(capacity.cpuMillis)+' cores':'unknown')+
       esc(hostCPUOvercommitText(h))+' · RAM: '+esc(capacity?.memoryBytes?(used?gib(used.ram):'unknown')+' / '+gib(capacity.memoryBytes)+' GiB':'unknown')+
       ' · Disk available: '+esc(capacity?.diskBytes?gib(capacity.diskBytes)+' GiB':'unknown')+
-      ' · DinD budget: '+esc(hostDinDBudgetText(h))+'</div>'+
+      ' · DinD budget: '+esc(hostDinDBudgetText(h))+
+      (String(h.provider||'').toLowerCase()==='docker'?' · Internet-only network: '+esc(hostEgressText(h)):'')+'</div>'+
       (String(h.provider||'').toLowerCase()==='docker'
         ? '<div class="resource-note muted">Disk available is filesystem free space at the agent state directory, not total disk capacity. Publisher/DinD runners also reserve their configured disk budget when scheduling.</div>'
         : '')+
@@ -307,7 +462,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       '<div class="resource-grid"><label>CPU overcommit factor (admin)<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':cpu-overcommit-input" data-host-cpu-overcommit-input="'+esc(h.id)+
       '" type="number" min="1" max="2" step="0.05" value="'+esc(hostCPUOvercommitDrafts.get(h.id)??Number(h.cpuOvercommitPercent||100)/100)+'"></label>'+
       '<div class="resource-note muted">1 reserves physical CPU only. Above 1, more jobs share the CPU and may run slower when they peak together. RAM, disk and GPUs are never overcommitted. Keep 1 on a NAS or for latency-sensitive jobs.</div></div>'+
-      '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-cpu-overcommit" data-host-cpu-overcommit="'+esc(h.id)+'">Save CPU overcommit</button></details>')+'</article>';
+      '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-cpu-overcommit" data-host-cpu-overcommit="'+esc(h.id)+'">Save CPU overcommit</button>'+hostAvailabilitySettings(h)+hostWakeForm(h,hosts)+'</details>')+'</article>';
   }).join('');
   const html=summary+warnings.join('')+'<div class="host-list">'+(cards||'<div class="empty">No hosts match this filter.</div>')+'</div>';
   renderPreservingTableScroll(els.hosts,html);

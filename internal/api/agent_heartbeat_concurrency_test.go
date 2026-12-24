@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,8 +21,7 @@ import (
 type slowCreateE2EProvider struct {
 	createStarted chan struct{}
 	unblockCreate chan struct{}
-	mu            sync.Mutex
-	order         []string
+	inspected     chan struct{}
 }
 
 func (p *slowCreateE2EProvider) Capabilities(context.Context) (provider.Capabilities, error) {
@@ -39,9 +37,6 @@ func (p *slowCreateE2EProvider) Capabilities(context.Context) (provider.Capabili
 func (p *slowCreateE2EProvider) Validate(context.Context, provider.WorkerSpec) error { return nil }
 
 func (p *slowCreateE2EProvider) Create(ctx context.Context, spec provider.WorkerSpec) (provider.WorkerHandle, error) {
-	p.mu.Lock()
-	p.order = append(p.order, "create:"+spec.WorkerID)
-	p.mu.Unlock()
 	select {
 	case p.createStarted <- struct{}{}:
 	default:
@@ -55,9 +50,10 @@ func (p *slowCreateE2EProvider) Create(ctx context.Context, spec provider.Worker
 }
 
 func (p *slowCreateE2EProvider) Inspect(_ context.Context, h provider.WorkerHandle) (provider.WorkerState, error) {
-	p.mu.Lock()
-	p.order = append(p.order, "inspect:"+h.ProviderID)
-	p.mu.Unlock()
+	select {
+	case p.inspected <- struct{}{}:
+	default:
+	}
 	return provider.WorkerState{State: core.WorkerReady, SafeDetail: "running"}, nil
 }
 
@@ -132,6 +128,7 @@ func TestHostStaysOnlineDuringSlowCreateAndCreateBeatsInspects(t *testing.T) {
 	prov := &slowCreateE2EProvider{
 		createStarted: make(chan struct{}, 1),
 		unblockCreate: make(chan struct{}),
+		inspected:     make(chan struct{}, 1),
 	}
 	client, err := agent.NewClient(agent.ClientConfig{
 		ControlPlaneURL: srv.URL,
@@ -158,17 +155,18 @@ func TestHostStaysOnlineDuringSlowCreateAndCreateBeatsInspects(t *testing.T) {
 		t.Fatal("create never started")
 	}
 
-	// Block Create for > 3x HostStaleAfter while Reconciler.Once checks staleness.
-	// Generous bounds: CI runners are often CPU-starved, and a scheduling
-	// pause longer than staleAfter would look like a flap.
+	// Keep checking staleness until a heartbeat spans more than three
+	// stale intervals from the start of the blocked create.
 	const staleAfter = 2 * time.Second
 	rec := &reconcile.Reconciler{
 		Store:          st,
 		Hub:            hub,
 		HostStaleAfter: staleAfter,
 	}
-	deadline := time.Now().Add(3*staleAfter + 200*time.Millisecond)
-	for time.Now().Before(deadline) {
+	through := time.Now().Add(3 * staleAfter)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if err := rec.Once(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -179,41 +177,36 @@ func TestHostStaysOnlineDuringSlowCreateAndCreateBeatsInspects(t *testing.T) {
 		if host.State != core.HostOnline {
 			t.Fatalf("host flapped to %s while create was blocked (lastSeen=%s)", host.State, host.LastSeenAt)
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Inspects for other live workers should also have progressed while create blocked.
-	prov.mu.Lock()
-	inspectsDuringCreate := 0
-	for _, op := range prov.order {
-		if len(op) >= 8 && op[:8] == "inspect:" {
-			inspectsDuringCreate++
+		if host.LastSeenAt.After(through) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("heartbeats stalled during create, last seen %s", host.LastSeenAt)
+		case <-ticker.C:
 		}
 	}
-	prov.mu.Unlock()
-	if inspectsDuringCreate == 0 {
-		t.Fatalf("expected concurrent inspects while create blocked, order=%v", prov.order)
+	select {
+	case <-prov.inspected:
+	case <-ctx.Done():
+		t.Fatal("expected concurrent inspects while create blocked")
 	}
-
 	close(prov.unblockCreate)
 
-	waitDone := time.Now().Add(3 * time.Second)
-	for time.Now().Before(waitDone) {
+	ticker.Reset(15 * time.Millisecond)
+	for {
 		wk, err := st.GetWorker(ctx, createWorker.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if wk.State == core.WorkerRegistering && wk.ProviderHandle == "cid-new-worker" {
-			break
+			return
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	wk, err := st.GetWorker(ctx, createWorker.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if wk.State != core.WorkerRegistering || wk.ProviderHandle != "cid-new-worker" {
-		t.Fatalf("create did not complete cleanly: %+v", wk)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("create did not complete cleanly: %+v", wk)
+		case <-ticker.C:
+		}
 	}
 }
 

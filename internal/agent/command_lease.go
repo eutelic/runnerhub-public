@@ -57,7 +57,11 @@ func (c *Client) runCommand(ctx context.Context, p provider.Provider, cmd Comman
 		}
 		return execCtx.Err()
 	}
-	return c.postResult(execCtx, result)
+	if err := c.postResult(execCtx, result); err != nil {
+		return err
+	}
+	c.noteDeliveredJobDiagnostics(cmd, result)
+	return nil
 }
 
 func (c *Client) runProviderCommand(ctx context.Context, p provider.Provider, cmd Command, cap provider.Capabilities) (CommandResult, error) {

@@ -364,7 +364,7 @@ func (m *alertModel) deliver(outcome string, slow bool) bool {
 	if m.inFlight != nil || m.svc.fleetAlertsHeldAt(m.t.Context(), m.now) {
 		return false
 	}
-	d, ok, err := m.st.ClaimFleetAlertDelivery(m.t.Context(), m.now, m.now.Add(40*time.Second))
+	d, ok, err := m.st.ClaimFleetAlertDelivery(m.t.Context(), "", m.now, m.now.Add(40*time.Second))
 	m.must(err)
 	if !ok {
 		return false
@@ -417,7 +417,7 @@ func (m *alertModel) checkOpen(d store.FleetAlertDelivery, known *modelIncident)
 	if !alert.AcknowledgedAt.IsZero() && alertwebhook.SeverityRank(severity) <= alertwebhook.SeverityRank(alert.AcknowledgedSeverity) {
 		m.failf("open sent though acknowledged")
 	}
-	if alertwebhook.SeverityRank(severity) < alertwebhook.SeverityRank(m.svc.AlertNotifier.MinSeverity()) {
+	if alertwebhook.SeverityRank(severity) < alertwebhook.SeverityRank(m.svc.AlertNotifier.Destinations()[0].MinSeverity()) {
 		m.failf("open sent below the minimum severity")
 	}
 	at, again := known.announced[severity]
@@ -506,7 +506,8 @@ func (m *alertModel) prune() {
 		m.failf("prune changed pending events from %q to %q", pending, after)
 	}
 	recent := m.now.Add(-10 * time.Minute).UnixMilli()
-	if n := m.query(`SELECT count(*) FROM fleet_alert_deliveries WHERE state!='pending' AND NOT(state='cancelled' AND last_attempt_at>?)`, recent); len(n) > 1 || n > strconv.Itoa(modelHistory) {
+	// One more than the history: the last attempt is kept, even of an older event.
+	if n := m.query(`SELECT count(*) FROM fleet_alert_deliveries WHERE state!='pending' AND NOT(state='cancelled' AND last_attempt_at>?)`, recent); len(n) > 1 || n > strconv.Itoa(modelHistory+1) {
 		m.failf("%s finished events kept", n)
 	}
 	if n := m.query(`SELECT count(*) FROM fleet_alert_announcements n WHERE NOT EXISTS(SELECT 1 FROM fleet_alert_deliveries d WHERE d.incident_id=n.incident_id AND d.state='pending')
@@ -585,7 +586,7 @@ func (m *alertModel) settleFailing() {
 	m.settle(75)
 	rank := alertwebhook.SeverityRank
 	for _, alert := range m.openAlerts() {
-		if alert.MutedUntil.After(m.now) || rank(alert.Severity) < rank(m.svc.AlertNotifier.MinSeverity()) ||
+		if alert.MutedUntil.After(m.now) || rank(alert.Severity) < rank(m.svc.AlertNotifier.Destinations()[0].MinSeverity()) ||
 			(!alert.AcknowledgedAt.IsZero() && rank(alert.AcknowledgedSeverity) >= rank(alert.Severity)) || (alert.AcknowledgedSeverity == "" && !alert.AcknowledgedAt.IsZero()) {
 			continue
 		}

@@ -85,8 +85,8 @@ func TestNativeInstallerDoesNotRootExecuteUserMutableRunnerFiles(t *testing.T) {
 func TestNativeInstallerChecksPrivateHomeAsNativeAccount(t *testing.T) {
 	script := startAndroidNativeScript(Request{HostName: "builder-android", ControlPlaneURL: "https://runnerhub.example", AgentImage: "ghcr.io/eutelic/runnerhub-agent:latest"}, "token", "/tmp/token")
 	for _, want := range []string{
-		"sudo_cmd -u \"$NATIVE_USER\" df -Pk \"$NATIVE_HOME\"",
-		"sudo_cmd -u \"$NATIVE_USER\" cat \"$RUNNER_DIR/.runnerhub-runner-version\"",
+		"sudo_as \"$NATIVE_USER\" df -Pk \"$NATIVE_HOME\"",
+		"sudo_as \"$NATIVE_USER\" cat \"$RUNNER_DIR/.runnerhub-runner-version\"",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("permission-safe native home check missing %q", want)

@@ -2,6 +2,11 @@
 try{els.token.value=sessionStorage.getItem('runnerhub-token')||''}catch{}
 els.token.addEventListener('input',()=>{try{sessionStorage.setItem('runnerhub-token',els.token.value)}catch{}refresh()});
 bind('create','click',createPool);
+bind('access-form','submit',event=>{event.preventDefault();void addAccessGrant()});
+bind('access-grants','click',event=>{
+  const button=event.target.closest('button[data-access-remove]');
+  if(button)void removeAccessGrant(button);
+});
 bind('bulk-select-visible','click',()=>{
   els.repos.querySelectorAll('input[data-bulk-repo]:not(:disabled)').forEach(box=>bulkSelected.add(box.dataset.bulkRepo.toLowerCase()));
   rerenderRepositories();
@@ -223,11 +228,23 @@ els.hosts.addEventListener('click',e=>{
   const save=e.target.closest('button[data-host-tags]');
   if(save){saveHostTags(save);return}
   const overcommit=e.target.closest('button[data-host-cpu-overcommit]');
-  if(overcommit)saveHostCPUOvercommit(overcommit);
+  if(overcommit){saveHostCPUOvercommit(overcommit);return}
+  const availability=e.target.closest('button[data-host-availability-action]');
+  if(availability){saveHostAvailability(availability);return}
+  const wakeSettings=e.target.closest('button[data-host-wake-settings]');
+  if(wakeSettings){saveHostWakeSettings(wakeSettings);return}
+  const wake=e.target.closest('button[data-host-wake]');
+  if(wake)wakeHost(wake);
 });
 els.hosts.addEventListener('input',e=>{
   const overcommit=e.target.closest('[data-host-cpu-overcommit-input]');
   if(overcommit){hostCPUOvercommitDrafts.set(overcommit.dataset.hostCpuOvercommitInput,overcommit.value);return}
+  const availability=e.target.closest('[data-host-availability-field]');
+  if(availability){
+    const {hostAvailabilityId:id,hostAvailabilityField:name}=availability.dataset;
+    hostAvailabilityDrafts.set(id,{...hostAvailabilityDrafts.get(id),[name]:availability.value});
+    return;
+  }
   const field=e.target.closest('[data-host-priority-input],[data-host-tag-input],[data-host-placement-domain-input]');
   if(!field)return;
   const id=field.dataset.hostPriorityInput||field.dataset.hostTagInput||field.dataset.hostPlacementDomainInput;

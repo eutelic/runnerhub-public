@@ -381,3 +381,29 @@ func TestIdleReadinessTracksGitHubWithoutResettingAge(t *testing.T) {
 		now = now.Add(3 * time.Minute)
 	}
 }
+
+// GitHub's view of the runner can be the first sign that a job started.
+func TestBusyRunnerResetsAutomaticWakeCount(t *testing.T) {
+	for _, busy := range []bool{true, false} {
+		st, err := store.OpenSQLite(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		now := time.Now().UTC()
+		if err := st.UpsertHost(t.Context(), core.Host{ID: "h", State: core.HostOnline, LastSeenAt: now, LastAutoWake: &core.AutoWakeRecord{Reason: "r", Attempts: 2}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertWorker(t.Context(), core.Worker{ID: "w", HostID: "h", RunnerName: "runner", GitHubRunnerID: 5, State: core.WorkerRegistering, UpdatedAt: now.Add(-time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+		r := &Reconciler{Store: st, Now: func() time.Time { return now }, GitHub: busyGH{runner: githubrunner.Runner{ID: 5, Name: "runner", Status: "online", Busy: busy}}}
+		if err := r.Once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		h, err := st.GetHost(t.Context(), "h")
+		if err != nil || h.LastAutoWake == nil || (h.LastAutoWake.Attempts == 0) != busy || h.LastAutoWake.Reason != "r" {
+			t.Fatalf("busy=%v: %+v %v", busy, h.LastAutoWake, err)
+		}
+	}
+}

@@ -149,6 +149,9 @@ func (p *Provider) startDinDContainer(ctx context.Context, s *dindStartup, name,
 	if err != nil {
 		return "", err
 	}
+	if err := p.egress.startAllowed(s.Worker); err != nil {
+		return "", err
+	}
 	_, err = p.run.Run(ctx, p.cfg.DockerBinary, "start", id)
 	return id, errors.Join(err, ctx.Err())
 }
@@ -195,6 +198,10 @@ func (p *Provider) inspectDinDStartupContainer(ctx context.Context, name, worker
 }
 
 func (p *Provider) cleanupDinDStartup(ctx context.Context, s *dindStartup) error {
+	return p.cleanupDinDStartupWith(ctx, s, p.releaseEgress)
+}
+
+func (p *Provider) cleanupDinDStartupWith(ctx context.Context, s *dindStartup, releaseEgress func(context.Context, string) error) error {
 	stateWorker := safeID(s.Worker)
 	var result error
 	for _, role := range []string{"dind", "runner"} {
@@ -207,6 +214,9 @@ func (p *Provider) cleanupDinDStartup(ctx context.Context, s *dindStartup) error
 	}
 	if !s.Replay {
 		if err := p.cleanupWorkerAggregate(ctx, s.Worker, stateWorker, false, false); err != nil {
+			return err
+		}
+		if err := releaseEgress(ctx, p.workerStateDir(stateWorker)); err != nil {
 			return err
 		}
 		if err := os.RemoveAll(p.workerStateDir(stateWorker)); err != nil {
@@ -311,7 +321,10 @@ func (p *Provider) recoverDinDStartups(ctx context.Context) error {
 		}
 		s, err := readDinDStartup(dir.Name(), file.Name())
 		if err == nil {
-			err = p.cleanupDinDStartup(ctx, s)
+			err = p.cleanupDinDStartupWith(ctx, s, p.releaseEgressLater)
+		}
+		if errors.Is(err, errEgressBusy) {
+			continue // The record stays for the next heartbeat.
 		}
 		result = errors.Join(result, err)
 	}

@@ -62,6 +62,34 @@ without a prior failure or job result gets the reason “host unreachable;
 worker lost”. Existing job results and failures survive, and GitHub runner
 deregistration continues to retry.
 
+### Runners that never took a job
+
+A runner waiting for its first job counts as supply for a queued job, so a dead
+host would hold that job back for the whole threshold. After 10 minutes, not
+configurable, RunnerHub therefore stops counting such a runner if all of this
+holds:
+
+- its host has been unseen, and the control plane listening, for that long
+- RunnerHub knows its container and has no record of a job for it
+- GitHub reports it as offline and not busy
+- GitHub then deletes its registration, or says that it no longer exists
+
+If any of this fails or is unclear, the 2-hour rule above applies. After an
+error or a timeout, RunnerHub asks again with increasing delays, up to 30
+minutes. It does not ask again after GitHub refuses the deletion, or if it could
+not save GitHub's answer, for example because it was killed at that moment: the
+runner may have a job. Only seeing the runner online without a job lifts that.
+
+One pass spends at most 20 seconds on this, so many runners can take several
+passes. The runner that was due first goes first, and other runners are polled
+as usual.
+
+The worker moves to `cleanup_pending` and frees its pool slot. It keeps its
+physical reservation. If the host returns, its container is deleted, and it
+can't take a job because its registration is gone. If the host stays away, the
+worker is quarantined at the threshold like any other. The audit event is
+`unassigned_worker_released`.
+
 ### Time the control plane was not listening
 
 A host counts as lost only when it has been unseen for the whole threshold

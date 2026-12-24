@@ -39,7 +39,7 @@
 
   function admissionSummary(admission, healthy) {
     if (!admission) return null;
-    const {target, unmet, workers, waitReason} = admission;
+    const {target, unmet, workers, waitReason, waitDetail} = admission;
     const reported = Number.isSafeInteger(target) && target >= 0 &&
       Number.isSafeInteger(unmet) && unmet >= 0 && unmet <= target;
     const messages = {
@@ -47,11 +47,17 @@
       eligible_compute_exhausted: 'Compatible machines are short of free resources. Running, starting or cleaning up workers may still hold capacity.',
       higher_priority_reservation: 'An older request from another pool has priority on the available machines.',
       missing_listener: 'The scale-set listener has no recent ready heartbeat. Check its status before retrying.',
-      host_unavailable: 'Every compatible host is draining or disabled for scheduling. Re-enable a host or wait for maintenance to finish.',
+      host_unavailable: 'Every compatible host is draining, disabled for scheduling, outside its availability schedule or in a maintenance window. Check the hosts, or wait for a window to open.',
       host_incompatible: 'No recently online host can run this worker even when empty. Check host selectors, isolation and resource requirements.',
     };
-    const blocked = reported && unmet > 0 && waitReason !== 'none';
-    const warning = blocked ? (Object.hasOwn(messages, waitReason) ? messages[waitReason] :
+    // Jobs that wait for a sleeping host are often not in the listener target.
+    const wakeMessages = {
+      host_waking: 'Queued jobs are waiting for a sleeping host that is being woken.',
+      wake_blocked: 'A sleeping host could run queued jobs, but RunnerHub cannot wake it now.',
+    };
+    const wake = Object.hasOwn(wakeMessages, waitReason);
+    const blocked = wake || (reported && unmet > 0 && waitReason !== 'none');
+    const warning = wake ? [wakeMessages[waitReason], waitDetail].filter(Boolean).join(' ') : blocked ? (Object.hasOwn(messages, waitReason) ? messages[waitReason] :
       'The reason for the admission delay is unavailable.') : '';
     let demand = reported ? 'Listener target '+target+' · '+unmet+' more '+(unmet === 1 ? 'worker' : 'workers')+' needed' :
       'No current listener target reported';
@@ -375,19 +381,31 @@
 
   // Turns GET /api/v1/stuck-jobs into display text. Events are newest first.
   function describeStuckJobs(data) {
-    if (!data || !Array.isArray(data.events)) return {summary: 'Watchdog history is unavailable.', rows: []};
-    const modes = {
+    return describeWatchdog(data, {
       off: 'The watchdog is off.',
       'dry-run': 'The watchdog is in dry-run mode: it reports stuck jobs and never acts.',
       retry: 'The watchdog is in retry mode: it may refresh listener sessions, and re-run runs in allowed repositories.'
-    };
+    });
+  }
+
+  // The same for GET /api/v1/infra-retries.
+  function describeInfraRetries(data) {
+    return describeWatchdog(data, {
+      off: 'Infrastructure retries are off.',
+      'dry-run': 'Infrastructure retries are in dry-run mode: they report lost jobs and never re-run one.',
+      retry: 'Infrastructure retries are on: a lost job in an allowed repository may be re-run once.'
+    });
+  }
+
+  function describeWatchdog(data, modes) {
+    if (!data || !Array.isArray(data.events)) return {summary: 'Watchdog history is unavailable.', rows: []};
     const summary = (modes[data.mode] || 'Unknown watchdog mode: ' + data.mode + '.') + (data.events.length ? '' : ' Nothing is recorded.');
     const rows = data.events.slice(0, 20).map(event =>
       [event.createdAt, event.action + ' (' + event.result + ')', event.resourceId, event.safeDetail].filter(Boolean).join(' · '));
     return {summary, rows};
   }
 
-  const api = {describeStuckJobs, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
+  const api = {describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
   scope.RunnerHubQueueDiagnostics = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

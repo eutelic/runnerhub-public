@@ -60,6 +60,27 @@ func TestStuckJobWatchdogStopWorksWhenOff(t *testing.T) {
 	startStuckJobWatchdog(t.Context(), nil, nil, &apihttp.Service{})()
 }
 
+func TestInfraRetryWatchdogStartsAndStops(t *testing.T) {
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	gh := &slowGitHub{}
+	backend, err := githubrunner.NewHTTPBackendWithBaseURL(&http.Client{Transport: gh}, gh, "https://github.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"", "off", "dry-run", "retry"} {
+		t.Setenv("RUNNERHUB_INFRA_RETRY", mode)
+		svc := &apihttp.Service{}
+		startInfraRetryWatchdog(t.Context(), st, backend, svc)()
+		if want := strings.TrimPrefix(mode, "off"); svc.InfraRetryMode != want {
+			t.Fatalf("mode = %q, want %q", svc.InfraRetryMode, want)
+		}
+	}
+}
+
 // Work that never stops must not use up Docker's 10 seconds.
 func TestShutdownWaitsShareOneLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

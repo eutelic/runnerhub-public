@@ -331,3 +331,39 @@ func TestNativeRestartRecognizesAndStopsWorker(t *testing.T) {
 		t.Fatal("worker not stopped")
 	}
 }
+
+// The agent cancels a command's context as soon as Create returns. The runner
+// has to outlive it, or every native job dies right after it starts.
+func TestNativeRunnerOutlivesCreateContext(t *testing.T) {
+	runnerDir := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runnerDir, "run.sh"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(Config{RunnerDir: runnerDir, StateDir: stateDir, HostID: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h, err := p.Create(ctx, provider.WorkerSpec{
+		WorkerID: "outlives", PoolID: "test", RunnerName: "test", JITConfig: "dummy-config",
+		Labels: []string{"runnerhub"}, Isolation: core.IsolationHostPersistent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = p.Stop(context.Background(), h)
+		_ = p.Delete(context.Background(), h)
+	})
+	cancel()
+	// Long enough for a context-bound child to be killed and reaped.
+	time.Sleep(500 * time.Millisecond)
+	got, err := p.Inspect(context.Background(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != core.WorkerReady {
+		t.Fatalf("runner state after the create context ended = %s (%s), want %s", got.State, got.SafeDetail, core.WorkerReady)
+	}
+}

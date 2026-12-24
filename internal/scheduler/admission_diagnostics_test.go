@@ -29,6 +29,8 @@ func TestAdmissionWaitReasons(t *testing.T) {
 	draining.State = core.HostDraining
 	disabled := host
 	disabled.SchedulingDisabled = true
+	closed := host
+	closed.Unavailable = &core.HostUnavailability{Kind: core.UnavailableSchedule, Reason: "outside its availability schedule"}
 	staleDraining := draining
 	staleDraining.LastSeenAt = now.Add(-time.Minute)
 	mismatch := pool
@@ -57,6 +59,7 @@ func TestAdmissionWaitReasons(t *testing.T) {
 		{"heartbeat boundary", pool, []core.Host{stale}, nil, 1, "ready", false, false, "host_incompatible"},
 		{"draining host", pool, []core.Host{draining}, nil, 1, "ready", false, true, "host_unavailable"},
 		{"scheduling disabled host", pool, []core.Host{disabled}, nil, 1, "ready", false, false, "host_unavailable"},
+		{"host outside its schedule", pool, []core.Host{closed}, nil, 1, "ready", false, false, "host_unavailable"},
 		{"stale draining host", pool, []core.Host{staleDraining}, nil, 1, "ready", false, false, "host_incompatible"},
 		{"draining host selector mismatch", mismatch, []core.Host{draining}, nil, 1, "ready", false, false, "host_incompatible"},
 		{"draining alias with online peer", pool, []core.Host{draining, other}, nil, 1, "ready", false, false, "none"},

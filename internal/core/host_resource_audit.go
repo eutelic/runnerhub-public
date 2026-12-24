@@ -33,8 +33,11 @@ type HostResourceAudit struct {
 	// OrphanBudgetContainers are running aggregate budget containers whose
 	// runner is gone (#281).
 	OrphanBudgetContainers AuditOrphanDinD `json:"orphanBudgetContainers"`
-	BuildCacheBytes        *int64          `json:"buildCacheBytes,omitempty"`
-	UnavailableChecks      []string        `json:"unavailableChecks,omitempty"`
+	// RegistryMirror is set when the opt-in local registry mirror is enabled
+	// or its container still exists.
+	RegistryMirror    *AuditRegistryMirror `json:"registryMirror,omitempty"`
+	BuildCacheBytes   *int64               `json:"buildCacheBytes,omitempty"`
+	UnavailableChecks []string             `json:"unavailableChecks,omitempty"`
 }
 
 type AuditResourceNames struct {
@@ -59,6 +62,20 @@ type AuditStoppedContainer struct {
 	State      string    `json:"state"`
 	ExitCode   *int      `json:"exitCode,omitempty"`
 	FinishedAt time.Time `json:"finishedAt,omitzero"`
+}
+
+// AuditRegistryMirror describes the agent-managed registry mirror container.
+type AuditRegistryMirror struct {
+	Enabled bool `json:"enabled"`
+	// State is the Docker container state, or "missing".
+	State string `json:"state"`
+	// Status is whether workers get the mirror: healthy, starting, unavailable
+	// or low-disk-space. It is empty when the mirror is off.
+	Status string `json:"status,omitempty"`
+	// LeftoverVolume is set when the cache volume has no container.
+	LeftoverVolume bool   `json:"leftoverVolume,omitempty"`
+	CacheBytes     *int64 `json:"cacheBytes,omitempty"`
+	LimitBytes     int64  `json:"limitBytes,omitempty"`
 }
 
 type AuditOrphanDinD struct {
@@ -89,6 +106,9 @@ func (a *HostResourceAudit) Valid(now time.Time) bool {
 		if !IsAuditStoppedState(container.State) || (container.WorkerID != "" && !ValidResourceAuditName(container.WorkerID)) {
 			return false
 		}
+	}
+	if m := a.RegistryMirror; m != nil && (!ValidResourceAuditName(m.State) || (m.Status != "" && !ValidResourceAuditName(m.Status)) || m.LimitBytes < 0 || (m.CacheBytes != nil && *m.CacheBytes < 0)) {
+		return false
 	}
 	allowedChecks := []string{AuditCheckDocker, AuditCheckVolumes, AuditCheckContainers, AuditCheckNetworks}
 	if len(a.UnavailableChecks) > len(allowedChecks) {
@@ -147,6 +167,9 @@ func (h Host) ResourceAuditVerdict(now time.Time) (verdict, reason string) {
 		if item.count > 0 {
 			findings = append(findings, fmt.Sprintf("%d %s", item.count, item.label))
 		}
+	}
+	if a.RegistryMirror != nil && !a.RegistryMirror.Enabled {
+		findings = append(findings, "1 registry mirror container or volume left after it was turned off")
 	}
 	var unavailable string
 	if len(a.UnavailableChecks) > 0 {

@@ -23,5 +23,5 @@ func (s *SQLite) SetHostSchedulingDisabled(_ context.Context, id string, disable
 	}
 	host.SchedulingDisabled = disabled
 	s.hosts[id] = host
-	return host, nil
+	return s.withAvailability(host), nil
 }

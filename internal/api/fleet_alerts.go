@@ -37,20 +37,23 @@ func fleetPoolRepository(pool core.RunnerPool) string {
 }
 
 type fleetAlertCandidate struct {
-	ID       string
-	Title    string
-	Detail   string
-	Href     string
-	Severity string
-	Cause    string
-	Type     string
-	EntityID string
-	Repo     string
+	ID         string
+	Title      string
+	Detail     string
+	Href       string
+	Severity   string
+	Cause      string
+	Type       string
+	EntityID   string
+	EntityName string
+	Repo       string
 	// Pools, Since and Inherit are set when listener alerts are grouped.
 	Pools      []store.FleetAlertPool
 	Since      time.Time
 	Inherit    *store.FleetAlert
 	Individual bool
+	// Sustained means the condition already had its own time to clear.
+	Sustained bool
 }
 
 // RunFleetAlertMonitor continuously samples durable control-plane state. It
@@ -90,6 +93,9 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	if err != nil {
 		return err
 	}
+	if err := s.expireWakeCommands(ctx, hosts, now); err != nil {
+		return err
+	}
 	pools, err := s.Store.ListPools(ctx)
 	if err != nil {
 		return err
@@ -116,7 +122,7 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	candidates := detectServerFleetAlerts(hosts, pools, workers, statuses, false, now)
 	settling := s.recentlyListening(ctx, now)
 	if settling {
-		candidates = slices.DeleteFunc(candidates, func(c fleetAlertCandidate) bool { return c.Cause == causeHostOffline })
+		candidates = slices.DeleteFunc(candidates, func(c fleetAlertCandidate) bool { return c.Cause == causeHostOffline || c.Cause == causeHostWakeFailed })
 	}
 	open, err := alerts.ListOpenFleetAlerts(ctx)
 	if err != nil {
@@ -133,6 +139,7 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	current := make(map[string]struct{}, len(candidates))
 	for _, candidate := range candidates {
 		current[candidate.ID] = struct{}{}
+		candidate.EntityName = affectedName(candidate, hosts, pools)
 		if err := s.observeFleetAlert(ctx, alerts, candidate, now); err != nil {
 			return err
 		}
@@ -147,9 +154,7 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 		}
 		detail := "The condition is no longer detected."
 		unknown := listenerAlertSignalUnknown(previous, pools, statuses, false, now) ||
-			settling && previous.Cause == causeHostOffline && slices.ContainsFunc(hosts, func(h core.Host) bool {
-				return h.ID == previous.AffectedID && hostOffline(h, now)
-			})
+			hostAlertSignalUnknown(previous, hosts, settling, now)
 		if previous.ID == listenerIncidentID {
 			unknown = listeners.hold
 			if listeners.heldTitle != "" {
@@ -167,6 +172,42 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	}
 	s.fleetAlertsSampled.Store(true)
 	return nil
+}
+
+// hostAlertSignalUnknown reports whether an undetected host alert may still be
+// true: its host has not had time to reconnect, or is being woken once more.
+func hostAlertSignalUnknown(previous store.FleetAlert, hosts []core.Host, settling bool, now time.Time) bool {
+	i := slices.IndexFunc(hosts, func(h core.Host) bool { return h.ID == previous.AffectedID })
+	if i < 0 {
+		return false
+	}
+	switch previous.Cause {
+	case causeHostOffline:
+		return settling && hostOffline(hosts[i], now)
+	case causeHostWakeFailed:
+		state := hosts[i].WakeState(now)
+		return state == core.WakeWaking || settling && state == core.WakeFailed
+	}
+	return false
+}
+
+// affectedName is the display name of the host or pool a candidate is about.
+func affectedName(candidate fleetAlertCandidate, hosts []core.Host, pools []core.RunnerPool) string {
+	switch candidate.Type {
+	case "host":
+		for _, host := range hosts {
+			if host.ID == candidate.EntityID {
+				return host.Name
+			}
+		}
+	case "pool":
+		for _, pool := range pools {
+			if pool.ID == candidate.EntityID {
+				return pool.Name
+			}
+		}
+	}
+	return ""
 }
 
 // observeFleetAlert records one more observation of a detected condition.
@@ -196,7 +237,7 @@ func (s *Service) observeFleetAlert(ctx context.Context, alerts store.FleetAlert
 		alert.SeveritySince = now
 	}
 	alert.State = store.FleetAlertObserving
-	if !now.Before(alert.FirstSeenAt.Add(fleetAlertSustainment)) {
+	if candidate.Sustained || !now.Before(alert.FirstSeenAt.Add(fleetAlertSustainment)) {
 		alert.State = store.FleetAlertActive
 	}
 	alert.Title = candidate.Title
@@ -206,6 +247,7 @@ func (s *Service) observeFleetAlert(ctx context.Context, alerts store.FleetAlert
 	alert.Cause = candidate.Cause
 	alert.AffectedType = candidate.Type
 	alert.AffectedID = candidate.EntityID
+	alert.AffectedName = candidate.EntityName
 	alert.Repository = candidate.Repo
 	alert.AffectedPools = candidate.Pools
 	alert.Individual = candidate.Individual && alert.State == store.FleetAlertActive
@@ -311,10 +353,33 @@ func detectServerFleetAlerts(hosts []core.Host, pools []core.RunnerPool, workers
 	return out
 }
 
-const causeHostOffline = "host_offline"
+const (
+	causeHostOffline    = "host_offline"
+	causeHostWakeFailed = "host_wake_failed"
+)
 
 func hostOffline(host core.Host, now time.Time) bool {
 	return host.State == core.HostOffline && !host.LastSeenAt.IsZero() && now.Sub(host.LastSeenAt) >= fleetAlertSustainment
+}
+
+// offlineForMaintenance reports whether the host is in its maintenance window
+// and went silent during it. A last heartbeat can precede the start by up to
+// the time after which a silent host counts as stale. A weekly schedule does
+// not count: a host outside its hours is still expected to stay connected.
+func offlineForMaintenance(host core.Host, now time.Time) bool {
+	m := host.MaintenanceWindow
+	if m == nil || now.Before(m.Start) || !now.Before(m.End) {
+		return false
+	}
+	return host.LastSeenAt.After(maintenanceCutoff(m).Add(-time.Minute))
+}
+
+// Backdating maintenance cannot excuse an outage already in progress.
+func maintenanceCutoff(m *core.MaintenanceWindow) time.Time {
+	if m.SavedAt.After(m.Start) {
+		return m.SavedAt
+	}
+	return m.Start
 }
 
 // recentlyListening reports whether the control plane has listened for less
@@ -339,7 +404,13 @@ func detectHostAlerts(hosts []core.Host, now time.Time) []fleetAlertCandidate {
 				Href:   "/diagnostics.html", Severity: "critical", Cause: "lost_cleanup_full", Type: "host", EntityID: host.ID,
 			})
 		}
-		if !hostOffline(host, now) {
+		if alert, ok := egressIsolationAlert(host); ok {
+			out = append(out, alert)
+		}
+		if host.WakeState(now) == core.WakeFailed {
+			out = append(out, hostWakeAlert(host))
+		}
+		if !hostOffline(host, now) || offlineForMaintenance(host, now) {
 			continue
 		}
 		out = append(out, fleetAlertCandidate{
@@ -349,6 +420,43 @@ func detectHostAlerts(hosts []core.Host, now time.Time) []fleetAlertCandidate {
 		})
 	}
 	return out
+}
+
+// hostWakeAlert needs no further observation: the wake timeout has passed, or
+// the packet was not sent.
+func hostWakeAlert(host core.Host) fleetAlertCandidate {
+	alert := fleetAlertCandidate{
+		ID: "wake:" + host.ID, Title: "Host " + firstNonBlank(host.Name, host.ID) + " did not wake", Sustained: true,
+		Detail: "No agent heartbeat arrived after a wake request. Check its MAC address, its Wake-on-LAN setting, and that the sending agent is on the same network.",
+		Href:   "/diagnostics.html", Severity: "warning", Cause: causeHostWakeFailed, Type: "host", EntityID: host.ID,
+	}
+	if reason := host.WakeAttempt.Error; reason != "" {
+		alert.Detail = "The wake request failed: " + reason + "."
+	}
+	return alert
+}
+
+// egressIsolationAlert reports a host that could not restore the firewall rules
+// of its internet-only workers. An offline host has its own alert, and its last
+// report says nothing about now.
+func egressIsolationAlert(host core.Host) (fleetAlertCandidate, bool) {
+	name := firstNonBlank(host.Name, host.ID)
+	alert := fleetAlertCandidate{ID: "egress-isolation:" + host.ID, Href: "/diagnostics.html", Cause: "egress_isolation_lost", Type: "host", EntityID: host.ID}
+	switch state := host.SystemTags[core.EgressIsolationTag]; {
+	case host.State == core.HostArchived || host.State == core.HostOffline || state == "":
+		return fleetAlertCandidate{}, false
+	case state == core.EgressIsolationStopped:
+		// Jobs ran without isolation before the stop.
+		alert.Severity, alert.Title = "critical", "Internet-only workers stopped on "+name
+		alert.Detail = "The host could not restore their firewall rules, so their jobs failed. No restricted pool is placed there until it can."
+	default:
+		alert.Severity, alert.Title = "critical", "Internet-only workers may be unrestricted on "+name
+		alert.Detail = "The host cannot restore their firewall rules. The agent stops workers it can identify after a few failed attempts."
+	}
+	if reason := host.SystemTags[core.EgressUnavailableReasonTag]; reason != "" {
+		alert.Detail += " Reason: " + reason + "."
+	}
+	return alert, true
 }
 
 // detectListenerFleetAlerts distinguishes partial degradation from total loss

@@ -33,6 +33,9 @@ type Principal struct {
 	DisplayName string `json:"display_name,omitempty"`
 	Role        Role   `json:"role"`
 	MCP         bool   `json:"-"`
+	// Granted marks a GitHub sign-in admitted by an access grant. It carries
+	// Role but never the owner's authority, even with RoleAdmin.
+	Granted bool `json:"-"`
 }
 
 // WithPrincipal attaches p to ctx for downstream authorization checks.
@@ -83,6 +86,12 @@ func (p Principal) AtLeast(min Role) bool {
 // paired MCP credential.
 func (p Principal) IsAdmin() bool {
 	return !p.MCP && p.Role.IsAdmin()
+}
+
+// CanActAsOwner reports whether p may take actions reserved for the owner: the
+// owner's own session or another admin credential, but never an access grant.
+func (p Principal) CanActAsOwner() bool {
+	return p.IsAdmin() && !p.Granted
 }
 
 type SessionAuthenticator func(*http.Request) (Principal, bool)

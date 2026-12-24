@@ -1,6 +1,7 @@
 package ownerclaim
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,11 @@ const lockWait = 5 * time.Second
 // few seconds for another process. The kernel drops it if the holder dies.
 // It must not be taken again by the same goroutine while held.
 func Lock(dir string) (unlock func(), err error) {
+	return LockContext(context.Background(), dir)
+}
+
+// LockContext is Lock, but stops waiting when ctx ends and returns its error.
+func LockContext(ctx context.Context, dir string) (unlock func(), err error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -49,7 +55,12 @@ func Lock(dir string) (unlock func(), err error) {
 			f.Close()
 			return nil, errors.New("another process is changing RunnerHub ownership; try again")
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
 	}
 }
 

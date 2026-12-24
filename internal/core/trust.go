@@ -73,7 +73,7 @@ func ReservedUntrustedLabel(label string) bool {
 func ValidatePoolTrust(p RunnerPool) error {
 	switch p.EffectiveTrust() {
 	case TrustTrusted:
-		if ReservedUntrustedLabel(p.ScaleSetName) || p.EgressPolicy != "" {
+		if ReservedUntrustedLabel(p.ScaleSetName) || strings.HasPrefix(p.EgressPolicy, "untrusted-") {
 			return errors.New("untrusted scale-set names and egress profiles are reserved")
 		}
 		for _, label := range p.Labels {
@@ -81,7 +81,7 @@ func ValidatePoolTrust(p RunnerPool) error {
 				return errors.New("untrusted runner label on a trusted pool")
 			}
 		}
-		return nil
+		return validateTrustedEgress(p)
 	case TrustUntrusted:
 		return validateUntrustedPool(p)
 	default:
@@ -111,7 +111,7 @@ func validateUntrustedPool(p RunnerPool) error {
 	if p.Resources.CPUMillis <= 0 || p.Resources.MemoryBytes <= 0 || p.Resources.DiskBytes <= 0 {
 		return errors.New("untrusted workers require positive CPU, memory and disk limits")
 	}
-	if !strings.HasPrefix(p.EgressPolicy, "untrusted-") || !poolNamePattern.MatchString(p.EgressPolicy) {
+	if !strings.HasPrefix(p.EgressPolicy, "untrusted-") || !poolNamePattern.MatchString(p.EgressPolicy) || len(p.EgressAllow) > 0 {
 		return errors.New("untrusted workers require a dedicated untrusted-<name> egress policy")
 	}
 	return nil

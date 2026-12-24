@@ -134,8 +134,8 @@ func TestSetupReturnRefreshesDiscoveryAfterSignIn(t *testing.T) {
 	}
 	state, binding := signInFromSetup(t, setupFrom(m, "?installation_id=7"))
 	expires := time.Now().Add(time.Minute)
-	m.installationsCache["operator"] = installationCacheEntry{ExpiresAt: expires}
-	m.repositoriesCache["operator"] = repositoryCacheEntry{ExpiresAt: expires}
+	m.installationsCache["login:operator"] = installationCacheEntry{ExpiresAt: expires}
+	m.repositoriesCache["login:operator"] = repositoryCacheEntry{ExpiresAt: expires}
 	if rec := callbackFrom(m, state, binding); rec.Code != http.StatusFound {
 		t.Fatalf("callback = %d", rec.Code)
 	}
@@ -150,6 +150,7 @@ func TestSetupReturnWithSession(t *testing.T) {
 	m := newTestManager(t, t.TempDir(), &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return resp(r, int(status.Load()), `{"installations":[{"id":7,"account":{"login":"octo"}}]}`), nil
 	})})
+	recordOwner(t, m, "operator")
 	m.sessions["sid"] = session{Login: "operator", Token: "t", CSRF: "c", ExpiresAt: time.Now().Add(time.Hour)}
 	cookie := &http.Cookie{Name: sessionCookieName, Value: "sid"}
 	for query, want := range map[string]int{
@@ -182,6 +183,7 @@ func TestSetupReturnWithSession(t *testing.T) {
 
 func TestInstallWithoutInstallationsStillOpensGitHub(t *testing.T) {
 	m, _ := newOwnershipManager(t, Config{})
+	recordOwner(t, m, "operator")
 	m.sessions["sid"] = session{Login: "operator", Token: "t", CSRF: "c", ExpiresAt: time.Now().Add(time.Hour)}
 	req := httptest.NewRequest(http.MethodGet, testOrigin+"/auth/github/install", nil)
 	rec := httptest.NewRecorder()

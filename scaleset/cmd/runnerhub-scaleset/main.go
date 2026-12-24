@@ -47,6 +47,8 @@ type config struct {
 	rateLimit         *githubRateLimitTracker
 	// Set when the pool moves to another installation; see cleanupTransport.
 	cleanupInstallation *atomic.Int64
+	// The latest job statistics, for the manager's reports.
+	jobStats *jobStatsCell
 
 	RunnerGroupID       int
 	AllowedRepositories []string
@@ -395,6 +397,15 @@ type poolHealthResponse struct {
 	AdmissionFairness bool     `json:"admissionFairness"`
 	WarmAllowed       *bool    `json:"warmAllowed"`
 	MaxIdleAgeSeconds int      `json:"maxIdleAgeSeconds"`
+	// OutdatedEgressWorkers were created under a looser network profile.
+	OutdatedEgressWorkers []string `json:"outdatedEgressWorkers"`
+	// RetireRunners are idle runners on hosts that take no new work now.
+	RetireRunners []retireRunner `json:"retireRunners,omitempty"`
+}
+
+type retireRunner struct {
+	WorkerID       string `json:"workerId"`
+	GitHubRunnerID int64  `json:"githubRunnerId"`
 }
 
 type runnerHubHTTPError struct {
@@ -532,12 +543,31 @@ func (c runnerHubClient) poolHealth(ctx context.Context) (poolHealthResponse, er
 	return health, err
 }
 
+type scaleSetStatusReport struct {
+	PoolID string           `json:"poolId"`
+	State  string           `json:"state"`
+	Detail string           `json:"detail"`
+	Jobs   *jobStatusReport `json:"jobs,omitempty"`
+}
+
+type jobStatusReport struct {
+	Available  int `json:"available"`
+	AgeSeconds int `json:"ageSeconds"`
+}
+
 func (c runnerHubClient) scaleSetStatus(ctx context.Context, poolID, state, detail string) error {
-	return c.do(ctx, http.MethodPost, "/api/v1/scalesets/status", map[string]string{
-		"poolId": poolID,
-		"state":  state,
-		"detail": detail,
-	}, nil)
+	return c.reportStatus(ctx, scaleSetStatusReport{PoolID: poolID, State: state, Detail: detail})
+}
+
+func (c runnerHubClient) reportStatus(ctx context.Context, report scaleSetStatusReport) error {
+	err := c.do(ctx, http.MethodPost, "/api/v1/scalesets/status", report, nil)
+	var refused *runnerHubHTTPError
+	if report.Jobs != nil && errors.As(err, &refused) && refused.StatusCode == http.StatusBadRequest {
+		// Older control planes refuse fields they do not know.
+		report.Jobs = nil
+		return c.do(ctx, http.MethodPost, "/api/v1/scalesets/status", report, nil)
+	}
+	return err
 }
 
 func (c runnerHubClient) do(ctx context.Context, method, path string, body any, out any) error {
@@ -595,6 +625,7 @@ type scaler struct {
 	// The SDK calls Scale serially. Keep only the most recent message's demand.
 	lastAssignedJobs        int
 	hasAssignedStats        bool
+	jobStats                *jobStatsCell // may be nil
 	reportedAdmissionDemand bool
 
 	// When each idle runner's removal was last attempted, as a running number.
@@ -635,6 +666,7 @@ func (s *scaler) syncWorkers(workers []workerResponse) {
 // Scale implements the v0.5.0 listener protocol. Acknowledgement happens in
 // the SDK only after this method succeeds, so all operations must be retryable.
 func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMessage) error {
+	s.jobStats.observe(message, time.Now())
 	if message == nil {
 		if s.hasAssignedStats {
 			if _, err := s.HandleDesiredRunnerCount(ctx, s.lastAssignedJobs); err != nil && ctx.Err() == nil {
@@ -805,6 +837,11 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 	s.syncWorkers(workers)
 
 	health, healthErr := s.hub.poolHealth(ctx)
+	if healthErr == nil && len(health.OutdatedEgressWorkers) > 0 {
+		workers = s.retireOutdatedWorkers(ctx, workers, health.OutdatedEgressWorkers, budget)
+		// Retirement can change the advertised capacity before replacement.
+		health, healthErr = s.hub.poolHealth(ctx)
+	}
 	assignedTarget := desiredRunnerTarget(0, s.max, count)
 	minIdle := 0
 	if healthErr == nil && health.WarmAllowed != nil && *health.WarmAllowed {
@@ -819,7 +856,7 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 		return s.count(), nil
 	}
 	if s.count() > target {
-		s.retireIdleWorkers(ctx, workers, s.count()-target, 0, budget)
+		s.retireIdleWorkers(ctx, workers, health.RetireRunners, s.count()-target, 0, budget)
 		return s.count(), nil
 	}
 	if healthErr != nil {
@@ -829,7 +866,7 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 		return s.count(), nil
 	}
 	if health.MaxIdleAgeSeconds > 0 && s.count() > assignedTarget {
-		s.retireIdleWorkers(ctx, workers, s.count()-assignedTarget, health.MaxIdleAgeSeconds, budget)
+		s.retireIdleWorkers(ctx, workers, health.RetireRunners, s.count()-assignedTarget, health.MaxIdleAgeSeconds, budget)
 		// Retirement can change the advertised capacity before replacement.
 		if s.count() < target {
 			health, err = s.hub.poolHealth(ctx)
@@ -1012,6 +1049,7 @@ type managedListener struct {
 	closeStarted   time.Time
 	recoveryDetail string
 	installation   *atomic.Int64
+	jobStats       *jobStatsCell
 }
 
 func (l *managedListener) recordClosing(detail string, now time.Time) {
@@ -1423,8 +1461,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 			if !running.shouldReportStatus() {
 				continue
 			}
-			state, detail := running.status()
-			_ = hub.scaleSetStatus(ctx, key, state, detail)
+			_ = hub.reportStatus(ctx, running.report(key, time.Now()))
 		}
 		// Launch one new listener per GitHub App installation per cycle.
 		// Starting every configured repository at once produces a burst of
@@ -1466,8 +1503,9 @@ func runDynamicManager(ctx context.Context, base config) error {
 			cfg := configFromManaged(base, item)
 			cfg.rateLimit = tracker
 			cfg.cleanupInstallation = &atomic.Int64{}
+			cfg.jobStats = &jobStatsCell{}
 			childCtx, childCancel := context.WithCancel(ctx)
-			active[key] = managedListener{identity: identity, cancel: childCancel, fingerprint: fingerprint, installation: cfg.cleanupInstallation}
+			active[key] = managedListener{identity: identity, cancel: childCancel, fingerprint: fingerprint, installation: cfg.cleanupInstallation, jobStats: cfg.jobStats}
 			startedInstallations[item.AppInstallationID] = true
 			_ = hub.scaleSetStatus(ctx, key, "starting", "")
 			slog.Info("starting managed scale-set listener", "pool", key, "repository", item.RegistrationURL, "name", item.Name)
@@ -1544,7 +1582,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 				active[result.key] = running
 				delete(retries, result.key)
 				updateReadiness()
-				_ = hub.scaleSetStatus(ctx, result.key, "ready", running.recoveryDetail)
+				_ = hub.reportStatus(ctx, running.report(result.key, time.Now()))
 				continue
 			}
 			if blockListenerOnSessionCloseFailure(active, result.key, result.err) {
@@ -1757,6 +1795,7 @@ func runListener(ctx, managerCtx context.Context, c config, onReady func(), onCl
 		jobs:       sessions,
 		hub:        hub,
 		logger:     slog.Default(),
+		jobStats:   c.jobStats,
 	}
 
 	poller := &demandPoller{Client: sessions, scaler: sc}

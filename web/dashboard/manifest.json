@@ -4,6 +4,7 @@
   "dashboard/dom.js",
   "dashboard/api.js",
   "dashboard/navigation.js",
+  "dashboard/access.js",
   "dashboard/hosts.js",
   "dashboard/workers.js",
   "dashboard/queue.js",

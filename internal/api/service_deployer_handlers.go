@@ -106,6 +106,12 @@ func (s *Service) installDeployer(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, errors.New("deployer installation requires admin access"))
 		return
 	}
+	// The deployer sends the control plane's admin key to the health URL's
+	// host, so choosing that URL must not be open to a revocable grant.
+	if !auth.PrincipalFrom(r.Context()).CanActAsOwner() {
+		problem(w, 403, errors.New("only the RunnerHub owner can install the deployer"))
+		return
+	}
 	if s.DeployerBootstrap == nil {
 		problem(w, 503, errors.New("deployer bootstrap is not configured"))
 		return

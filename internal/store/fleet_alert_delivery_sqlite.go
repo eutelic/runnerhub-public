@@ -112,9 +112,18 @@ func (a fleetAlertAnnouncements) allows(d FleetAlertDelivery) bool {
 		!d.CreatedAt.Before(a.CriticalAt.Add(FleetAlertCriticalRepeat))
 }
 
-func announcementsTx(ctx context.Context, tx *sql.Tx, incidentID string) (fleetAlertAnnouncements, error) {
+// announcementKey is the row key of what one destination was told about an
+// incident. Incident IDs never contain a "|".
+func announcementKey(incidentID, destination string) string {
+	if destination == "" {
+		return incidentID
+	}
+	return incidentID + "|" + destination
+}
+
+func announcementsTx(ctx context.Context, tx *sql.Tx, incidentID, destination string) (fleetAlertAnnouncements, error) {
 	var data []byte
-	err := tx.QueryRowContext(ctx, `SELECT data FROM fleet_alert_announcements WHERE incident_id=?`, incidentID).Scan(&data)
+	err := tx.QueryRowContext(ctx, `SELECT data FROM fleet_alert_announcements WHERE incident_id=?`, announcementKey(incidentID, destination)).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fleetAlertAnnouncements{}, nil
 	}
@@ -129,13 +138,13 @@ func saveAnnouncementsTx(ctx context.Context, tx *sql.Tx, d FleetAlertDelivery, 
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO fleet_alert_announcements(incident_id,alert_id,data) VALUES(?,?,?) ON CONFLICT(incident_id) DO UPDATE SET data=excluded.data`, d.IncidentID, d.Alert.ID, data)
+	_, err = tx.ExecContext(ctx, `INSERT INTO fleet_alert_announcements(incident_id,alert_id,data) VALUES(?,?,?) ON CONFLICT(incident_id) DO UPDATE SET data=excluded.data`, announcementKey(d.IncidentID, d.Destination), d.Alert.ID, data)
 	return err
 }
 
 // recordAnnouncementTx notes an open event that was delivered or given up on.
 func recordAnnouncementTx(ctx context.Context, tx *sql.Tx, d FleetAlertDelivery) error {
-	a, err := announcementsTx(ctx, tx, d.IncidentID)
+	a, err := announcementsTx(ctx, tx, d.IncidentID, d.Destination)
 	if err != nil {
 		return err
 	}
@@ -150,15 +159,18 @@ func recordAnnouncementTx(ctx context.Context, tx *sql.Tx, d FleetAlertDelivery)
 	return saveAnnouncementsTx(ctx, tx, d, a)
 }
 
-// incidentReceivedTx reports whether any open event may have been received.
-func incidentReceivedTx(ctx context.Context, tx *sql.Tx, incidentID string) (bool, error) {
-	a, err := announcementsTx(ctx, tx, incidentID)
+// incidentReceivedTx reports whether the destination may have received any open
+// event.
+func incidentReceivedTx(ctx context.Context, tx *sql.Tx, incidentID, destination string) (bool, error) {
+	a, err := announcementsTx(ctx, tx, incidentID, destination)
 	if err != nil || a.Received {
 		return a.Received, err
 	}
 	// A request may be running, or have ended without a result.
 	events, err := fleetAlertDeliveriesTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE incident_id=?`, incidentID)
-	return slices.ContainsFunc(events, func(d FleetAlertDelivery) bool { return d.Event == FleetAlertEventOpen && maybeReceived(d) }), err
+	return slices.ContainsFunc(events, func(d FleetAlertDelivery) bool {
+		return d.Destination == destination && d.Event == FleetAlertEventOpen && maybeReceived(d)
+	}), err
 }
 
 // withdrawOpenEventsTx cancels the open events among the pending ones selected.
@@ -167,8 +179,12 @@ func withdrawOpenEventsTx(ctx context.Context, tx *sql.Tx, query string, args ..
 	if err != nil {
 		return err
 	}
+	return cancelTx(ctx, tx, events, func(d FleetAlertDelivery) bool { return d.Event == FleetAlertEventOpen })
+}
+
+func cancelTx(ctx context.Context, tx *sql.Tx, events []FleetAlertDelivery, which func(FleetAlertDelivery) bool) error {
 	for _, d := range events {
-		if d.Event != FleetAlertEventOpen {
+		if !which(d) {
 			continue
 		}
 		d.State = DeliveryCancelled
@@ -200,67 +216,96 @@ func fleetAlertDeliveriesTx(ctx context.Context, tx *sql.Tx, query string, args 
 	return out, rows.Err()
 }
 
-func fleetAlertEventID(parts ...string) string {
+// fleetAlertEventID is the stable ID of one event for one destination.
+func fleetAlertEventID(destination string, parts ...string) string {
+	if destination != "" {
+		parts = append(parts, destination)
+	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
 	return hex.EncodeToString(sum[:16])
 }
 
-func (s *SQLite) SaveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, event *FleetAlertDelivery) error {
+func (s *SQLite) SaveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, events []FleetAlertDelivery) error {
 	return s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
 		if err := saveFleetAlertTx(ctx, tx, alert); err != nil {
 			return err
 		}
-		keep := ""
-		if event != nil {
-			announced, err := announcementsTx(ctx, tx, incidentID)
+		var keep []string
+		for _, d := range events {
+			announced, err := announcementsTx(ctx, tx, incidentID, d.Destination)
 			if err != nil {
 				return err
 			}
-			if announced.allows(*event) {
-				d := *event
-				d.IncidentID = incidentID
-				// The same announcement always has the same ID, however often it
-				// is withdrawn and queued again.
-				if d.ID == "" {
-					d.ID = fleetAlertEventID(incidentID, d.Event, d.Alert.Severity, strconv.Itoa(announced.Criticals))
-				}
-				keep = d.ID
-				if err := queueFleetAlertDeliveryTx(ctx, tx, d); err != nil {
-					return err
-				}
+			if !announced.allows(d) {
+				continue
+			}
+			d.IncidentID = incidentID
+			// The same announcement always has the same ID, however often it is
+			// withdrawn and queued again.
+			if d.ID == "" {
+				d.ID = fleetAlertEventID(d.Destination, incidentID, d.Event, d.Alert.Severity, strconv.Itoa(announced.Criticals))
+			}
+			keep = append(keep, d.ID)
+			if err := queueFleetAlertDeliveryTx(ctx, tx, d); err != nil {
+				return err
 			}
 		}
-		return withdrawOpenEventsTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE incident_id=? AND state='pending' AND id!=?`, incidentID, keep)
+		pending, err := fleetAlertDeliveriesTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE incident_id=? AND state='pending'`, incidentID)
+		if err != nil {
+			return err
+		}
+		return cancelTx(ctx, tx, pending, func(d FleetAlertDelivery) bool {
+			return d.Event == FleetAlertEventOpen && !slices.Contains(keep, d.ID)
+		})
 	})
 }
 
-func (s *SQLite) ResolveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, event *FleetAlertDelivery) error {
+func (s *SQLite) ResolveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, events []FleetAlertDelivery) error {
 	return s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
 		if err := saveFleetAlertTx(ctx, tx, alert); err != nil {
 			return err
 		}
-		if err := withdrawOpenEventsTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE incident_id=? AND state='pending'`, incidentID); err != nil || event == nil {
+		if err := withdrawOpenEventsTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE incident_id=? AND state='pending'`, incidentID); err != nil {
 			return err
 		}
-		received, err := incidentReceivedTx(ctx, tx, incidentID)
-		if err != nil || !received {
-			return err
+		for _, d := range events {
+			received, err := incidentReceivedTx(ctx, tx, incidentID, d.Destination)
+			if err != nil {
+				return err
+			}
+			if !received {
+				continue
+			}
+			d.IncidentID = incidentID
+			if d.ID == "" {
+				d.ID = fleetAlertEventID(d.Destination, incidentID, d.Event)
+			}
+			if err := queueFleetAlertDeliveryTx(ctx, tx, d); err != nil {
+				return err
+			}
 		}
-		d := *event
-		d.IncidentID = incidentID
-		if d.ID == "" {
-			d.ID = fleetAlertEventID(incidentID, d.Event)
-		}
-		return queueFleetAlertDeliveryTx(ctx, tx, d)
+		return nil
 	})
 }
 
-func (s *SQLite) ClaimFleetAlertDelivery(ctx context.Context, now, retryAt time.Time) (FleetAlertDelivery, bool, error) {
+func (s *SQLite) ExpireFleetAlertDeliveries(ctx context.Context, configured []string, cutoff time.Time) error {
+	return s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
+		pending, err := fleetAlertDeliveriesTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE state='pending' AND next_attempt_at<?`, cutoff.UnixMilli())
+		if err != nil {
+			return err
+		}
+		return cancelTx(ctx, tx, pending, func(d FleetAlertDelivery) bool { return !slices.Contains(configured, d.Destination) })
+	})
+}
+
+func (s *SQLite) ClaimFleetAlertDelivery(ctx context.Context, destination string, now, retryAt time.Time) (FleetAlertDelivery, bool, error) {
 	var claimed FleetAlertDelivery
 	err := s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
 		d, err := fleetAlertDeliveryTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries AS d WHERE state='pending' AND next_attempt_at<=?
- AND NOT EXISTS(SELECT 1 FROM fleet_alert_deliveries AS e WHERE e.incident_id=d.incident_id AND e.state='pending' AND e.seq<d.seq)
- ORDER BY next_attempt_at,seq LIMIT 1`, now.UnixMilli())
+ AND COALESCE(json_extract(d.data,'$.destination'),'')=?
+ AND NOT EXISTS(SELECT 1 FROM fleet_alert_deliveries AS e WHERE e.incident_id=d.incident_id AND e.state='pending' AND e.seq<d.seq
+  AND COALESCE(json_extract(e.data,'$.destination'),'')=COALESCE(json_extract(d.data,'$.destination'),''))
+ ORDER BY next_attempt_at,seq LIMIT 1`, now.UnixMilli(), destination)
 		if err != nil {
 			return err
 		}
@@ -305,7 +350,7 @@ func (s *SQLite) FinishFleetAlertDelivery(ctx context.Context, d FleetAlertDeliv
 		}
 		// Definitely rejected. If the incident ended during the request, its
 		// resolve was queued in case the event arrived.
-		received, err := incidentReceivedTx(ctx, tx, d.IncidentID)
+		received, err := incidentReceivedTx(ctx, tx, d.IncidentID, d.Destination)
 		if err != nil || received {
 			return err
 		}
@@ -313,26 +358,23 @@ func (s *SQLite) FinishFleetAlertDelivery(ctx context.Context, d FleetAlertDeliv
 		if err != nil {
 			return err
 		}
-		for _, resolve := range resolves {
-			if resolve.Event != FleetAlertEventResolve {
-				continue
-			}
-			resolve.State = DeliveryCancelled
-			if err := updateFleetAlertDeliveryTx(ctx, tx, resolve); err != nil {
-				return err
-			}
-		}
-		return nil
+		return cancelTx(ctx, tx, resolves, func(r FleetAlertDelivery) bool {
+			return r.Destination == d.Destination && r.Event == FleetAlertEventResolve
+		})
 	})
 }
 
 func (s *SQLite) PruneFleetAlertDeliveries(ctx context.Context, now time.Time, keep int) (int, error) {
 	pruned := 0
 	err := s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
-		// A recently withdrawn event may still have a request in flight.
+		// A recently withdrawn event may still have a request in flight. The last
+		// attempt for each destination is what the dashboard shows for it.
 		old, err := fleetAlertDeliveriesTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE state!='pending'
  AND seq<=(SELECT seq FROM fleet_alert_deliveries WHERE state!='pending' ORDER BY seq DESC LIMIT 1 OFFSET ?)
- AND NOT(state='cancelled' AND last_attempt_at>?) ORDER BY seq LIMIT ?`,
+ AND NOT(state='cancelled' AND last_attempt_at>?)
+ AND id NOT IN (SELECT id FROM (SELECT id,ROW_NUMBER() OVER(PARTITION BY COALESCE(json_extract(data,'$.destination'),'') ORDER BY last_attempt_at DESC,seq DESC) AS nth
+  FROM fleet_alert_deliveries WHERE state!='pending' AND last_attempt_at>0) WHERE nth=1)
+ ORDER BY seq LIMIT ?`,
 			keep, now.Add(-10*time.Minute).UnixMilli(), fleetAlertDeliveryPruneBatch)
 		if err != nil {
 			return err
@@ -340,7 +382,7 @@ func (s *SQLite) PruneFleetAlertDeliveries(ctx context.Context, now time.Time, k
 		for _, d := range old {
 			// A withdrawn event that may have arrived is not recorded yet.
 			if d.Event == FleetAlertEventOpen && maybeReceived(d) {
-				a, err := announcementsTx(ctx, tx, d.IncidentID)
+				a, err := announcementsTx(ctx, tx, d.IncidentID, d.Destination)
 				if err != nil {
 					return err
 				}
@@ -356,19 +398,21 @@ func (s *SQLite) PruneFleetAlertDeliveries(ctx context.Context, now time.Time, k
 			}
 		}
 		pruned = len(old)
+		// The incident ID is the key up to any "|"; see announcementKey.
 		_, err = tx.ExecContext(ctx, `DELETE FROM fleet_alert_announcements WHERE incident_id IN (SELECT n.incident_id FROM fleet_alert_announcements n
- WHERE NOT EXISTS(SELECT 1 FROM fleet_alert_deliveries d WHERE d.incident_id=n.incident_id AND d.state='pending')
+ WHERE NOT EXISTS(SELECT 1 FROM fleet_alert_deliveries d WHERE d.incident_id IN (n.incident_id,substr(n.incident_id,1,instr(n.incident_id,'|')-1)) AND d.state='pending')
  AND NOT EXISTS(SELECT 1 FROM fleet_alerts a WHERE a.id=n.alert_id AND json_extract(a.data,'$.state') IN ('observing','active','resolving')) LIMIT ?)`, fleetAlertDeliveryPruneBatch)
 		return err
 	})
 	return pruned, err
 }
 
-func (s *SQLite) LastFleetAlertDelivery(ctx context.Context) (FleetAlertDelivery, error) {
+func (s *SQLite) LastFleetAlertDelivery(ctx context.Context, destination string) (FleetAlertDelivery, error) {
 	var out FleetAlertDelivery
 	err := s.fleetAlertTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		out, err = fleetAlertDeliveryTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE last_attempt_at>0 ORDER BY last_attempt_at DESC,seq DESC LIMIT 1`)
+		out, err = fleetAlertDeliveryTx(ctx, tx, `SELECT data FROM fleet_alert_deliveries WHERE last_attempt_at>0
+ AND COALESCE(json_extract(data,'$.destination'),'')=? ORDER BY last_attempt_at DESC,seq DESC LIMIT 1`, destination)
 		return err
 	})
 	return out, err

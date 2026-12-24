@@ -54,7 +54,7 @@ func validateBootstrapInput(in *bootstrapHostRequest) error {
 	return err
 }
 
-func (s *Service) runHostBootstrap(ctx context.Context, in bootstrapHostRequest, opID string) (core.Host, error) {
+func (s *Service) runHostBootstrap(ctx context.Context, in bootstrapHostRequest, opID, initiator string) (core.Host, error) {
 	tags, err := tagMap(in.Tags)
 	if err != nil {
 		return core.Host{}, err
@@ -74,7 +74,7 @@ func (s *Service) runHostBootstrap(ctx context.Context, in bootstrapHostRequest,
 		}
 		ttl = 5 * time.Minute
 	}
-	token, enrollment, err := s.Hub.IssueBootstrapToken(ctx, in.Name, tags, ttl)
+	token, enrollment, err := s.Hub.IssueBootstrapToken(ctx, in.Name, tags, initiator, ttl)
 	if err != nil {
 		return core.Host{}, err
 	}
@@ -290,7 +290,7 @@ func (s *Service) performHostBootstrapOperation(id string, in bootstrapHostReque
 		}
 		s.transitionHostOperation(ctx, id, state, step, detail, "")
 	})
-	host, err := s.runHostBootstrap(ctx, in, id)
+	host, err := s.runHostBootstrap(ctx, in, id, initiator)
 	// A timeout context cannot be used to persist the final operation state.
 	finalCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()

@@ -37,6 +37,9 @@
       <h3>Stuck-job watchdog</h3>
       <p class="muted">Recent findings and actions for jobs that no runner picked up. This list is read-only.</p>
       <div id="stuck-jobs" aria-live="polite">Checking the stuck-job watchdog…</div>
+      <h3>Infrastructure retries</h3>
+      <p class="muted">Recent decisions about jobs that failed because their host or worker was lost. This list is read-only.</p>
+      <div id="infra-retries" aria-live="polite">Checking infrastructure retries…</div>
     </section>
     <section class="card">
       <div class="section-head">
@@ -72,6 +75,7 @@
         </div>
       </div>
       <p class="muted">For clean pre-job container exits, set <code>RUNNERHUB_DIAGNOSTICS_ENABLED=true</code> on the agent service so the last 200 startup log lines are captured, redacted, and retained with the failed worker.</p>
+      <p class="muted">Runner diagnostics for workers that fail during a job are kept separately and are not in this bundle. Operators can open them from a worker’s lifecycle timeline when <code>RUNNERHUB_JOB_DIAGNOSTICS_ENABLED=true</code> is set on the agent.</p>
       <pre id="diag-status"></pre>
       <textarea id="support-bundle" class="support-bundle" spellcheck="false" aria-label="RunnerHub support bundle"></textarea>
     </section>

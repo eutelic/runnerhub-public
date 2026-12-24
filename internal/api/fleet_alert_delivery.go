@@ -1,12 +1,14 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/alertwebhook"
@@ -77,10 +79,10 @@ func fleetIncidentID(alert store.FleetAlert) string {
 }
 
 // announceableSeverity returns the highest severity of alert that has lasted
-// long enough to announce now, or "" if nothing should be waiting to be sent.
-// It depends only on the alert, never on what was sent before.
-func (s *Service) announceableSeverity(alert store.FleetAlert, now time.Time) string {
-	if s.AlertNotifier == nil || alert.MutedUntil.After(now) {
+// long enough to announce to this destination now, or "" if nothing should be
+// waiting to be sent there. It never depends on what was sent before.
+func (s *Service) announceableSeverity(alert store.FleetAlert, to *alertwebhook.Notifier, now time.Time) string {
+	if alert.MutedUntil.After(now) {
 		return ""
 	}
 	lasted := func(since time.Time) bool {
@@ -98,7 +100,7 @@ func (s *Service) announceableSeverity(alert store.FleetAlert, now time.Time) st
 	}
 	rank := alertwebhook.SeverityRank
 	acknowledged := !alert.AcknowledgedAt.IsZero() && (alert.AcknowledgedSeverity == "" || rank(severity) <= rank(alert.AcknowledgedSeverity))
-	if acknowledged || rank(severity) < rank(s.AlertNotifier.MinSeverity()) {
+	if acknowledged || !to.Wants(alert.Cause, severity) {
 		return ""
 	}
 	return severity
@@ -111,19 +113,23 @@ func (s *Service) saveFleetAlert(ctx context.Context, alerts store.FleetAlertSto
 	if !durable {
 		return alerts.UpsertFleetAlert(ctx, alert)
 	}
-	var event *store.FleetAlertDelivery
-	if detected {
-		if severity := s.announceableSeverity(alert, now); severity != "" {
+	var events []store.FleetAlertDelivery
+	if detected && s.AlertNotifier != nil {
+		for _, to := range s.AlertNotifier.Destinations() {
+			severity := s.announceableSeverity(alert, to, now)
+			if severity == "" {
+				continue
+			}
 			alert.Announced = true
 			snapshot := alert
 			snapshot.Severity = severity
-			event = &store.FleetAlertDelivery{Event: store.FleetAlertEventOpen, State: store.DeliveryPending, Alert: snapshot, CreatedAt: now, NextAttemptAt: now}
+			events = append(events, store.FleetAlertDelivery{Destination: to.Name(), Event: store.FleetAlertEventOpen, State: store.DeliveryPending, Alert: snapshot, CreatedAt: now, NextAttemptAt: now})
 		}
 	}
-	if err := outbox.SaveFleetAlertIncident(ctx, alert, fleetIncidentID(alert), event); err != nil {
+	if err := outbox.SaveFleetAlertIncident(ctx, alert, fleetIncidentID(alert), events); err != nil {
 		return err
 	}
-	if event != nil {
+	if len(events) > 0 {
 		s.AlertNotifier.Wake()
 	}
 	return nil
@@ -140,12 +146,18 @@ func (s *Service) saveResolvedFleetAlert(ctx context.Context, alerts store.Fleet
 	}
 	snapshot := alert
 	snapshot.Detail = detail
-	event := store.FleetAlertDelivery{Event: store.FleetAlertEventResolve,
-		State: store.DeliveryPending, Alert: snapshot, CreatedAt: now, NextAttemptAt: now}
+	next := now
 	if alert.MutedUntil.After(now) {
-		event.NextAttemptAt = alert.MutedUntil
+		next = alert.MutedUntil
 	}
-	if err := outbox.ResolveFleetAlertIncident(ctx, alert, incident, &event); err != nil {
+	// Whoever heard of the problem hears that it is over. The filters do not
+	// apply, because the cause and severity can change during an incident.
+	var events []store.FleetAlertDelivery
+	for _, to := range s.AlertNotifier.Destinations() {
+		events = append(events, store.FleetAlertDelivery{Destination: to.Name(), Event: store.FleetAlertEventResolve,
+			State: store.DeliveryPending, Alert: snapshot, CreatedAt: now, NextAttemptAt: next})
+	}
+	if err := outbox.ResolveFleetAlertIncident(ctx, alert, incident, events); err != nil {
 		return err
 	}
 	s.AlertNotifier.Wake()
@@ -153,17 +165,30 @@ func (s *Service) saveResolvedFleetAlert(ctx context.Context, alerts store.Fleet
 }
 
 type fleetAlertDeliveryStatus struct {
-	Configured bool `json:"configured"`
+	Configured   bool                    `json:"configured"`
+	DelaySeconds int64                   `json:"delaySeconds,omitempty"`
+	CanTest      bool                    `json:"canTest"`
+	Destinations []fleetAlertDestination `json:"destinations,omitempty"`
+}
+
+type fleetAlertDestination struct {
+	Name string `json:"name"`
 	// Endpoint is only the scheme and host, and only admins see it.
-	Endpoint     string                    `json:"endpoint,omitempty"`
-	Format       string                    `json:"format,omitempty"`
-	MinSeverity  string                    `json:"minSeverity,omitempty"`
-	DelaySeconds int64                     `json:"delaySeconds,omitempty"`
-	CanTest      bool                      `json:"canTest"`
-	Last         *fleetAlertDeliveryResult `json:"last,omitempty"`
+	Endpoint    string                    `json:"endpoint,omitempty"`
+	Format      string                    `json:"format"`
+	MinSeverity string                    `json:"minSeverity"`
+	Kinds       []string                  `json:"kinds,omitempty"`
+	Last        *fleetAlertDeliveryResult `json:"last,omitempty"`
+}
+
+// fleetAlertTestResult is delivered only if every destination accepted the test.
+type fleetAlertTestResult struct {
+	State   string                      `json:"state"`
+	Results []*fleetAlertDeliveryResult `json:"results"`
 }
 
 type fleetAlertDeliveryResult struct {
+	Destination   string    `json:"destination"`
 	Event         string    `json:"event"`
 	Title         string    `json:"title"`
 	State         string    `json:"state"`
@@ -175,7 +200,7 @@ type fleetAlertDeliveryResult struct {
 }
 
 func deliveryResult(d store.FleetAlertDelivery) *fleetAlertDeliveryResult {
-	out := &fleetAlertDeliveryResult{Event: d.Event, Title: d.Alert.Title, State: d.State, Attempts: d.Attempts,
+	out := &fleetAlertDeliveryResult{Destination: cmp.Or(d.Destination, alertwebhook.DefaultName), Event: d.Event, Title: d.Alert.Title, State: d.State, Attempts: d.Attempts,
 		LastAttemptAt: d.LastAttemptAt, StatusCode: d.LastStatus, Error: d.LastError}
 	if d.State == store.DeliveryPending {
 		out.NextAttemptAt = d.NextAttemptAt
@@ -188,21 +213,25 @@ func (s *Service) fleetAlertDelivery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, fleetAlertDeliveryStatus{})
 		return
 	}
-	n := s.AlertNotifier
-	out := fleetAlertDeliveryStatus{Configured: true, Format: n.Format(), MinSeverity: n.MinSeverity(), DelaySeconds: int64(n.Delay() / time.Second)}
-	if auth.PrincipalFrom(r.Context()).IsAdmin() {
-		out.CanTest = true
-		out.Endpoint = n.Endpoint()
-	}
-	if outbox, ok := s.Store.(store.FleetAlertDeliveryStore); ok {
-		last, err := outbox.LastFleetAlertDelivery(r.Context())
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			problem(w, http.StatusInternalServerError, err)
-			return
+	admin := auth.PrincipalFrom(r.Context()).IsAdmin()
+	outbox, durable := s.Store.(store.FleetAlertDeliveryStore)
+	out := fleetAlertDeliveryStatus{Configured: true, CanTest: admin, DelaySeconds: int64(s.AlertNotifier.Delay() / time.Second)}
+	for _, n := range s.AlertNotifier.Destinations() {
+		to := fleetAlertDestination{Name: n.DisplayName(), Format: n.Format(), MinSeverity: n.MinSeverity(), Kinds: n.Kinds()}
+		if admin {
+			to.Endpoint = n.Endpoint()
 		}
-		if err == nil {
-			out.Last = deliveryResult(last)
+		if durable {
+			last, err := outbox.LastFleetAlertDelivery(r.Context(), n.Name())
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				problem(w, http.StatusInternalServerError, err)
+				return
+			}
+			if err == nil {
+				to.Last = deliveryResult(last)
+			}
 		}
+		out.Destinations = append(out.Destinations, to)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -213,7 +242,7 @@ func (s *Service) testFleetAlertDelivery(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if s.AlertNotifier == nil {
-		problem(w, http.StatusConflict, errors.New("alert delivery is not configured; set RUNNERHUB_ALERT_WEBHOOK_URL"))
+		problem(w, http.StatusConflict, errors.New("alert delivery is not configured; set RUNNERHUB_ALERT_WEBHOOK_URL or RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS"))
 		return
 	}
 	sent, err := s.AlertNotifier.SendTest(r.Context())
@@ -225,6 +254,15 @@ func (s *Service) testFleetAlertDelivery(w http.ResponseWriter, r *http.Request)
 		problem(w, http.StatusInternalServerError, errors.New("the test was attempted but its result could not be saved"))
 		return
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "fleet_alert_delivery_test", ResourceType: "fleet_alert_delivery", ResourceID: sent.ID, Result: sent.State, SafeDetail: sent.LastError})
-	writeJSON(w, http.StatusOK, deliveryResult(sent))
+	out := fleetAlertTestResult{State: store.DeliveryDelivered}
+	for _, d := range sent {
+		result := deliveryResult(d)
+		if d.State != store.DeliveryDelivered {
+			out.State = store.DeliveryFailed
+		}
+		out.Results = append(out.Results, result)
+		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "fleet_alert_delivery_test", ResourceType: "fleet_alert_delivery", ResourceID: d.ID,
+			Result: d.State, SafeDetail: strings.TrimSuffix(result.Destination+": "+d.LastError, ": ")})
+	}
+	writeJSON(w, http.StatusOK, out)
 }

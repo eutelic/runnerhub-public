@@ -305,6 +305,7 @@
           <label>Authorized private repositories<select id="org-pool-repositories" multiple size="6"></select></label>
           <div class="resource-note muted">For a shared publisher pool, GitHub runner-group access must stay limited to the selected private repositories, and RunnerHub must have privileged workers enabled with a compatible Docker host.</div>
           <label>Allowed workflows (optional, comma-separated full refs)<input id="org-pool-workflows" placeholder="acme/app/.github/workflows/ci.yml@main"></label>
+          <div id="org-pool-egress"></div>
           <button type="button" id="org-pool-save">Create / update shared pool</button>
           <div id="org-pool-status" class="status-message" aria-live="polite"></div>
           <div id="org-pool-existing" class="profile-list"></div>
@@ -344,6 +345,26 @@
         <summary>Advanced: API token</summary>
         <input id="apitoken" type="password" autocomplete="off" aria-label="API token" placeholder="API token">
       </details>
+    </section>
+
+    <section id="access-section" class="card hidden" data-page-view="repositories">
+      <div class="card-head">
+        <div>
+          <div class="section-kicker">Sign-in</div>
+          <h2>Access</h2>
+          <div class="muted small">Let other people sign in with GitHub. Viewers can look, operators can run and change pools, admins can also manage hosts. Only you can manage access, MCP connections, the GitHub App and organization pools.</div>
+        </div>
+      </div>
+      <div id="access-grants" aria-live="off"></div>
+      <form id="access-form">
+        <div class="resource-grid">
+          <label>Type<select id="access-kind"><option value="user">GitHub user</option><option value="org">Organization</option><option value="team">Team</option></select></label>
+          <label>Name<input id="access-name" autocomplete="off" spellcheck="false" placeholder="user, org or org/team-slug"></label>
+          <label>Role<select id="access-role"><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="admin">Admin</option></select></label>
+        </div>
+        <button id="access-add" type="submit">Add access</button>
+      </form>
+      <div class="resource-note muted">Organizations and teams need the GitHub App installed there with the organization permission <strong>Members: read</strong>. Membership is checked again at least every 15 minutes.</div>
     </section>
 
     <section id="ci-efficiency-section" class="card" data-page-view="activity">
@@ -441,6 +462,7 @@
             <label>Minimum idle (admin)<input id="pool-min-idle" type="number" min="0" max="2" step="1" value="0"></label>
             <label>Runner group<input id="group" type="number" min="1" step="1" value="1"></label>
           </div>
+          <div id="pool-egress"></div>
           <button id="create">Create pool</button>
         </div>
       </details>
@@ -454,7 +476,7 @@
     </section>
   </main>
   <footer class="app-footer muted small">
-    RunnerHub is free software under the AGPL-3.0-only license. <a id="source-link" href="https://github.com/eutelic/runnerhub-public" target="_blank" rel="noopener noreferrer">Source code</a>
+    RunnerHub is free software under the AGPL-3.0-only license. <a id="source-link" href="https://github.com/eutelic/runnerhub-public" target="_blank" rel="noopener noreferrer">Source code</a> · <a id="support-link" href="https://eutelic.github.io/runnerhub-public/#coffee" target="_blank" rel="noopener noreferrer">Buy the author a coffee</a>
   </footer>
   <script src="/queue-diagnostics.js" defer></script>
   <script src="/app.js" defer></script>

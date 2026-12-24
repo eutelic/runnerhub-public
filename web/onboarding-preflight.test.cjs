@@ -214,10 +214,10 @@ test('guided preflight enables pool creation only when ready and invalidates on 
       github: {status: 'ready', private: true, installationId: 19, actionsPermission: 'read', permissionsKnown: true},
       labelRoutes: [],
       profiles: [],
-      hostChecks: [{hostId: 'h1', hostName: 'fast-node', provider: 'docker', os: 'linux', architecture: 'amd64', state: 'online', eligible: true}],
+      hostChecks: [{hostId: 'h1', hostName: 'fast-node', provider: 'docker', os: 'linux', architecture: 'amd64', state: 'online', eligible: true, unavailable: {reason: 'closed until Monday'}}],
       fixes: []
     },
-    '/api/v1/github/profile': {enabled: true}
+    '/api/v1/github/profile': {enabled: true, notice: 'No matching host takes new work right now'}
   });
   element('preflight-repo').value = 'acme/app';
   element('preflight-profile').value = 'fast';
@@ -226,6 +226,8 @@ test('guided preflight enables pool creation only when ready and invalidates on 
   await vm.runInContext('runOnboardingPreflight()', ctx);
   assert.equal(element('apply-preflight-pool').disabled, false);
 
+  assert.match(element('onboarding-preflight-results').innerHTML, /closed until Monday/);
+
   // Editing an input invalidates prior preflight.
   vm.runInContext('invalidateOnboardingPreflight()', ctx);
   assert.equal(element('apply-preflight-pool').disabled, true);
@@ -233,6 +235,7 @@ test('guided preflight enables pool creation only when ready and invalidates on 
   // Re-run preflight and create pool.
   await vm.runInContext('runOnboardingPreflight()', ctx);
   assert.equal(element('apply-preflight-pool').disabled, false);
+  vm.runInContext('const shown=[];message=text=>shown.push(text)', ctx);
   await vm.runInContext('applyOnboardingPreflightPool()', ctx);
 
   assert.ok(calls.includes('/api/v1/github/profile'));
@@ -243,6 +246,7 @@ test('guided preflight enables pool creation only when ready and invalidates on 
   assert.deepEqual(profileReq.tags, ['fast']);
   assert.match(element('onboarding-preflight-results').innerHTML, /Connection requested:/);
   assert.match(element('onboarding-preflight-results').innerHTML, /data-copy-runner-label="runnerhub-fast"/);
+  assert.match(vm.runInContext('shown.join("\\n")', ctx), /configured for acme\/app\. No matching host takes new work right now\./);
 
   // Sign-out / snapshot reset clears preflight state.
   vm.runInContext('clearDashboardSnapshot()', ctx);

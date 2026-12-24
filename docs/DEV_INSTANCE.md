@@ -138,6 +138,6 @@ identifying the instance. Neither mode changes App installations or pool setting
 If a job stays queued, check listener logs with
 `bash scripts/dev-instance.sh logs scaleset` and available capacity in the dashboard.
 
-## Practise a listener or host outage
+## Practise an outage
 
-`scripts/dev_failure_drill.py` stops this instance's listener or agent around one smoke job and checks that the job still runs. It only checks and prints its plan unless you add `--apply`. See [failure tests](FAILURE_TESTS.md#drill-on-the-dev-instance).
+`scripts/dev_failure_drill.py` breaks this instance's control plane, listener or agent around real jobs, or sends it a burst or a cancelled run, and checks that nothing is lost or left behind. It only checks and prints its plan unless you add `--apply`. See [failure tests](FAILURE_TESTS.md#drill-on-the-dev-instance).

@@ -74,13 +74,17 @@ func (p *Provider) collectResourceAudit(ctx context.Context) *core.HostResourceA
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		endpoint: "http://docker",
+		mirror:   p.probeSuffix(),
 	}
-	return engine.collect(ctx)
+	audit := engine.collect(ctx)
+	p.auditRegistryMirror(audit)
+	return audit
 }
 
 type auditDocker struct {
 	client   *http.Client
 	endpoint string
+	mirror   string // owner label value of this agent's registry mirror
 }
 
 var (
@@ -119,7 +123,7 @@ func (d auditDocker) get(ctx context.Context, path string, query url.Values, out
 
 func (d auditDocker) collect(ctx context.Context) *core.HostResourceAudit {
 	a := &core.HostResourceAudit{CollectedAt: time.Now().UTC()}
-	if !d.volumes(ctx, &a.DanglingVolumes) {
+	if !d.volumes(ctx, a) {
 		a.UnavailableChecks = append(a.UnavailableChecks, core.AuditCheckVolumes)
 	}
 	stopped, containersAvailable := d.containers(ctx, a)
@@ -136,11 +140,13 @@ func (d auditDocker) collect(ctx context.Context) *core.HostResourceAudit {
 	return a
 }
 
-func (d auditDocker) volumes(ctx context.Context, out *core.AuditDanglingVolumes) bool {
+func (d auditDocker) volumes(ctx context.Context, audit *core.HostResourceAudit) bool {
+	out := &audit.DanglingVolumes
 	var res struct {
 		Volumes []struct {
 			Name      string
 			CreatedAt string
+			Labels    auditWorkerLabels
 			UsageData *struct{ Size *int64 }
 		}
 		Warnings []string
@@ -153,6 +159,9 @@ func (d auditDocker) volumes(ctx context.Context, out *core.AuditDanglingVolumes
 	hasSizes := len(res.Warnings) == 0
 	for _, v := range res.Volumes {
 		recordAuditName(&out.AuditResourceNames, v.Name)
+		if d.mirror != "" && v.Labels.Role == registryMirrorRole && v.Labels.Mirror == d.mirror {
+			audit.RegistryMirror = &core.AuditRegistryMirror{State: "missing", LeftoverVolume: true}
+		}
 		createdAt, _ := time.Parse(time.RFC3339, v.CreatedAt)
 		if !createdAt.IsZero() && (out.OldestCreatedAt.IsZero() || createdAt.Before(out.OldestCreatedAt)) {
 			out.OldestCreatedAt = createdAt.UTC()
@@ -176,6 +185,7 @@ type auditWorkerLabels struct {
 	Worker string `json:"io.runnerhub.worker"`
 	Role   string `json:"io.runnerhub.role"`
 	Parent string `json:"io.runnerhub.parent"`
+	Mirror string `json:"io.runnerhub.registry-mirror"`
 }
 
 type auditDockerContainer struct {
@@ -226,6 +236,10 @@ func (d auditDocker) containers(ctx context.Context, audit *core.HostResourceAud
 	liveByID := make(map[string]string)
 	liveByName := make(map[string]bool)
 	for _, c := range rows {
+		if d.mirror != "" && c.Labels.Role == registryMirrorRole && c.Labels.Mirror == d.mirror {
+			audit.RegistryMirror = &core.AuditRegistryMirror{State: c.State}
+			continue
+		}
 		worker, role, owned := c.worker()
 		if !owned {
 			continue

@@ -28,7 +28,17 @@ func newTestManager(t *testing.T, dir string, client *http.Client) *Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recordOwner(t, m, "octouser")
 	return m
+}
+
+// recordOwner makes login the recorded owner, as its sign-in would have: an
+// owner session is honoured only while the owner record names its account.
+func recordOwner(t testing.TB, m *Manager, login string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(m.stateDir, OwnerFileName), []byte(login+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func sessionReq(sid string) *http.Request {
@@ -148,14 +158,17 @@ func TestRefreshPersistFailureIsRetried(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return resp(r, 200, `{"access_token":"new","expires_in":28800,"refresh_token":"rotated"}`), nil
 	})}
-	base := t.TempDir()
-	stateDir := filepath.Join(base, "state")
+	if os.Geteuid() == 0 {
+		t.Skip("needs a non-root user: root can write to a read-only directory")
+	}
+	stateDir := t.TempDir()
 	m := newTestManager(t, stateDir, client)
 	m.sessions["sid"] = expiringSession()
-	// Make the state dir un-creatable: a regular file occupies its path.
-	if err := os.WriteFile(stateDir, []byte("x"), 0o600); err != nil {
+	// The owner record stays readable, but no session file can be written.
+	if err := os.Chmod(stateDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.Chmod(stateDir, 0o700) })
 	if s, ok := m.sessionFor(sessionReq("sid"), false); !ok || s.RefreshToken != "rotated" {
 		t.Fatalf("session=%+v ok=%v", s, ok)
 	}
@@ -166,7 +179,7 @@ func TestRefreshPersistFailureIsRetried(t *testing.T) {
 		t.Fatal("persist failure not tracked")
 	}
 	// Disk recovers; the next request persists the rotated token.
-	if err := os.Remove(stateDir); err != nil {
+	if err := os.Chmod(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := m.sessionFor(sessionReq("sid"), false); !ok {
@@ -240,7 +253,7 @@ func TestInvalidateDiscoveryFencesInFlightFlight(t *testing.T) {
 	staleDone := make(chan struct{})
 	go func() { m.cachedInstallations(req.Context(), s); close(staleDone) }()
 	<-firstStarted
-	m.invalidateDiscovery("octouser")
+	m.invalidateDiscovery(session{Login: "octouser"})
 	items, err := m.cachedInstallations(req.Context(), s)
 	if err != nil || len(items) != 1 || items[0].ID != 2 {
 		t.Fatalf("post-invalidation read joined stale flight: %v %v", items, err)

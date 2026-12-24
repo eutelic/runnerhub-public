@@ -65,7 +65,7 @@ func (r *compositeResolver) classify(execution any, checkout bool, depth int) (s
 		return classifyPinnedWorkflowAction(exec)
 	}
 	if !checkout || r.read == nil || depth >= maxCompositeDepth || r.files >= maxCompositeSteps ||
-		slices.Contains(r.ancestors[:depth], dir) || !fs.ValidPath(dir) || dir == "." || strings.ContainsAny(dir, "\\${}@") {
+		slices.Contains(r.ancestors[:depth], dir) || dir != strings.TrimSpace(dir) || !fs.ValidPath(dir) || dir == "." || strings.ContainsAny(dir, "\\${}@") {
 		return shellClassification{unknown: true, compositeUnresolved: true}, nil
 	}
 	r.ancestors[depth] = dir

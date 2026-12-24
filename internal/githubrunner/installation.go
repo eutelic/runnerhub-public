@@ -54,6 +54,7 @@ func (s *GitHubAppTokenSource) ResolveInstallation(ctx context.Context, scope co
 		s.installationGen[key]++ // Requests already in flight must not publish.
 		delete(s.tokens, key)
 		delete(s.tokens, key+":actions-read")
+		delete(s.tokens, key+":actions-write")
 	}
 	return installation.ID, nil
 }

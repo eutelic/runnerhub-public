@@ -80,11 +80,18 @@ matching condition wins.
 | --- | --- |
 | `missing_listener` | The listener lacks a fresh ready heartbeat. |
 | `pool_concurrency` | Active workers occupy the pool limit. |
-| `host_unavailable` | A fresh host would fit, but every such host is draining or disabled for scheduling. |
+| `host_unavailable` | A fresh host would fit, but every such host is draining, disabled for scheduling, outside its availability schedule or in a maintenance window. |
 | `host_incompatible` | No fresh, enabled host can fit the worker even on an empty domain. |
 | `eligible_compute_exhausted` | Existing reservations prevent placement on every compatible domain. |
 | `higher_priority_reservation` | Fair admission is enabled and an earlier turn prevents placement, including after trying alternate hosts. |
+| `host_waking` | Queued jobs wait for a sleeping host that is [being woken](SELF_HOSTING.md#waking-a-host-automatically). |
+| `wake_blocked` | A sleeping host with automatic wake could run queued jobs, but was not woken. Also: a sleeping host, with or without automatic wake, has an idle runner that fills the pool's limit, so waking another host would not help, and that host is not being woken. |
 | `none` | No reported deficit or no identified scheduling blocker for the next worker. |
+
+The two wake reasons come from the last automatic wake check, about once a
+minute. They replace any other reason except `missing_listener` and
+`pool_concurrency`, and can appear without a `target`. `waitDetail` names the
+hosts.
 
 Each entry in `eligibleDomains` lists compatible agents and one physical
 budget. Residual resources account for live workers across all pools,

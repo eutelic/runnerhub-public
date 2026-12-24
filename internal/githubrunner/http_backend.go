@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/core"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -107,7 +108,15 @@ func (b *HTTPBackend) DeleteRunner(ctx context.Context, scope core.GitHubScope, 
 	if id <= 0 {
 		return errors.New("runner id must be positive")
 	}
-	return b.doJSON(ctx, scope, http.MethodDelete, b.runnerPath(scope, id), nil, http.StatusNoContent, nil)
+	err := b.doJSON(ctx, scope, http.MethodDelete, b.runnerPath(scope, id), nil, http.StatusNoContent, nil)
+	var upstream *appHTTPError
+	if errors.As(err, &upstream) {
+		switch upstream.status {
+		case http.StatusBadRequest, http.StatusConflict, http.StatusUnprocessableEntity:
+			return fmt.Errorf("%w: %w", ErrRemovalRefused, err)
+		}
+	}
+	return err
 }
 func (b *HTTPBackend) ListWorkflowJobs(ctx context.Context, scope core.GitHubScope, runID int64) ([]WorkflowJob, error) {
 	return b.listWorkflowJobs(ctx, scope, runID, "latest")
@@ -168,10 +177,35 @@ func (b *HTTPBackend) listWorkflowJobs(ctx context.Context, scope core.GitHubSco
 	}
 	return out, nil
 }
+
+var errTokenUnavailable = errors.New("get github token")
+
+// TransientReadError reports a failed GitHub read that may succeed later: no
+// usable credentials or access, a rate limit, a server, network or context
+// error, or a truncated response. Anything else, such as a path that is not a
+// file, will fail the same way again.
+func TransientReadError(err error) bool {
+	var status *appHTTPError
+	if errors.As(err, &status) {
+		switch {
+		case status.status == http.StatusUnauthorized, status.status == http.StatusTooManyRequests,
+			status.status >= http.StatusInternalServerError:
+			return true
+		case status.status == http.StatusForbidden:
+			// GitHub also answers 403 for content too large to serve.
+			return !strings.Contains(status.message, `"too_large"`)
+		}
+		return false
+	}
+	var network net.Error
+	return errors.As(err, &network) || errors.Is(err, errTokenUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (b *HTTPBackend) doJSON(ctx context.Context, scope core.GitHubScope, method, path string, body any, want int, out any) error {
 	token, err := b.tokens.Token(ctx, scope)
 	if err != nil {
-		return fmt.Errorf("get github token: %w", err)
+		return fmt.Errorf("%w: %w", errTokenUnavailable, err)
 	}
 	if strings.TrimSpace(token) == "" {
 		return errors.New("github token source returned an empty token")

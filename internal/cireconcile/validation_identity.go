@@ -32,6 +32,7 @@ const (
 	validationExclusionUnresolvedContext     = "unresolved-context"
 	validationExclusionWorkflowUnclassified  = "workflow-not-classified"
 	validationExclusionSideEffectingWorkflow = "side-effecting-workflow"
+	validationExclusionUnverifiedCheckout    = "unverified-checkout-tree"
 )
 
 const validationExclusionMutableSnapshotPublication = "mutable-snapshot-publication"
@@ -72,9 +73,18 @@ func (r *Reconciler) persistValidationExclusion(ctx context.Context, worker core
 		return nil
 	}
 	_, _, err := r.updateWorkerMetadata(ctx, worker, func(current *core.Worker) bool {
-		if current.ValidationExclusionAnalysisVersion == ciaudit.AnalyzerVersion && current.ValidationExclusionReason == reason {
+		// The API counts an identity before an exclusion, so drop any identity.
+		if current.ValidationExclusionAnalysisVersion == ciaudit.AnalyzerVersion && current.ValidationExclusionReason == reason &&
+			current.ValidationKey == "" {
 			return false
 		}
+		current.ValidationAnalysisVersion = ""
+		current.ValidationDefinitionHash = ""
+		current.ValidationInputHash = ""
+		current.ValidationContextHash = ""
+		current.ValidationFreshness = ""
+		current.ValidationKey = ""
+		current.ValidationWorkflowBlobSHA = ""
 		current.ValidationExclusionAnalysisVersion = ciaudit.AnalyzerVersion
 		current.ValidationExclusionReason = reason
 		return true
@@ -192,7 +202,8 @@ func (r *Reconciler) validationIdentity(
 	run store.CIWorkflowRun,
 	fileCache map[string]githubrunner.RepositoryFile,
 ) (ciaudit.ValidationIdentity, bool, error) {
-	if identity, ok := cachedWorkerIdentity(worker); ok {
+	// A stored identity never overrides the event rule below.
+	if identity, ok := cachedWorkerIdentity(worker); ok && checksOutHeadTree(run.Event) {
 		return identity, true, nil
 	}
 	if strings.TrimSpace(run.HeadTreeSHA) == "" ||
@@ -202,6 +213,9 @@ func (r *Reconciler) validationIdentity(
 		strings.TrimSpace(worker.GitHubRunnerOS) == "" ||
 		strings.TrimSpace(worker.HostID) == "" {
 		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(validationExclusionMissingMetadata, nil)
+	}
+	if !checksOutHeadTree(run.Event) {
+		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(validationExclusionUnverifiedCheckout, nil)
 	}
 	if worker.Isolation != core.IsolationContainerTrusted {
 		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(validationExclusionUnsupportedIsolation, nil)
@@ -272,6 +286,19 @@ func (r *Reconciler) validationIdentity(
 		return true
 	})
 	return identity, matched, err
+}
+
+// checksOutHeadTree reports whether a default checkout in a run of this event
+// gets the run's head commit, so that HeadTreeSHA is the tree the job tested.
+// pull_request and pull_request_review runs check out a merge with the base
+// branch and pull_request_target checks out the base branch. RunnerHub records
+// neither tree, so these and any event not listed here get no identity.
+func checksOutHeadTree(event string) bool {
+	switch strings.ToLower(strings.TrimSpace(event)) {
+	case "push", "merge_group", "workflow_dispatch", "schedule":
+		return true
+	}
+	return false
 }
 
 func cachedWorkerIdentity(worker core.Worker) (ciaudit.ValidationIdentity, bool) {

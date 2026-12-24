@@ -59,7 +59,7 @@ func readOptimizerReceipt(root *os.Root, job ciaudit.JobExecution, run store.CIW
 		return optimizerReceipt{}
 	}
 	var receipt optimizerReceipt
-	if json.Unmarshal(data, &receipt) != nil || receipt.Version != 1 || receipt.HeadSHA != run.HeadSHA || !receipt.Replaceable {
+	if json.Unmarshal(data, &receipt) != nil || receipt.Version != 1 || receipt.HeadSHA != run.HeadSHA {
 		return optimizerReceipt{}
 	}
 	return receipt
@@ -204,7 +204,7 @@ func persistOptimizerFindings(ctx context.Context, root *os.Root, metadata store
 		key := runIdentityKey(worker.Repository, worker.WorkflowRunID, worker.WorkflowRunAttempt)
 		run, ok := runs[key]
 		c := classifications[key]
-		if !ok || root == nil || worker.JobResult != "success" || !c.EligibleForSavings() {
+		if !ok || root == nil || worker.JobResult != "success" {
 			continue
 		}
 		job, ok := ciaudit.ExecutionFromWorker(worker)
@@ -212,6 +212,12 @@ func persistOptimizerFindings(ctx context.Context, root *os.Root, metadata store
 			continue
 		}
 		receipt := readOptimizerReceipt(root, job, run)
+		if !receipt.Replaceable || !c.EligibleForSavings() {
+			// A job that must run, such as an image publication, can still
+			// be the earlier build that a later replaceable job duplicates.
+			artifactAnalysis(job, receipt.Artifact, prior)
+			continue
+		}
 		dependency, dependencyCoverage := dependencyAnalysis(job, run, receipt.Dependency)
 		artifact, artifactCoverage := artifactAnalysis(job, receipt.Artifact, prior)
 		coverage := dependencyCoverage | artifactCoverage

@@ -81,6 +81,7 @@ choose may themselves contain a repository name.
 | `listener_state` | gauge | 1 for the current `state` of each enabled pool's GitHub listener. |
 | `host_state` | gauge | 1 for the current `state` of each host. |
 | `host_scheduling_enabled` | gauge | 0 when an operator turned off scheduling. |
+| `host_schedule_available` | gauge | 0 while the host's availability schedule or maintenance window keeps new work off it. |
 | `host_capacity_*`, `host_reserved_*` | gauge | `cpu_cores`, `memory_bytes`, `disk_bytes` and `gpus`. |
 | `open_alerts` | gauge | Open RunnerHub alerts by `severity` and `state`. |
 | `runner_requests_total` | counter | Runners requested. |
@@ -95,48 +96,36 @@ choose may themselves contain a repository name.
   reservations. Count each domain once:
   `sum(max by (domain) (runnerhub_host_reserved_cpu_cores))`.
 
-## Alert rules
+## Dashboard and alert rules
+
+RunnerHub ships a Grafana dashboard and example alert rules for these metrics.
+
+**Dashboard:** in Grafana, open **Dashboards > New > Import**, upload
+[`deploy/grafana/runnerhub.json`](../deploy/grafana/runnerhub.json) and import
+it. Then pick your Prometheus server under **Data source** at the top of the
+dashboard. **Pool** and **Host** filter the panels. "Reserved" panels show what
+RunnerHub set aside for workers, not measured CPU, memory or disk use.
+They can pass 100%: with CPU overcommit, after a host's capacity is lowered, or
+for an agent that is not taking work but shares a machine with a larger one.
+
+**Alert rules:** copy
+[`deploy/prometheus/alerts.yaml`](../deploy/prometheus/alerts.yaml) next to your
+Prometheus configuration and load it there:
 
 ```yaml
-groups:
-  - name: runnerhub
-    rules:
-      - alert: RunnerHubDown
-        expr: up{job="runnerhub"} == 0
-        for: 5m
-        annotations:
-          summary: RunnerHub is unreachable or cannot read its database
-      - alert: RunnerHubHostOffline
-        expr: runnerhub_host_state{state="offline"} == 1
-        for: 10m
-        annotations:
-          summary: "Host {{ $labels.host }} is offline"
-      - alert: RunnerHubListenerNotReady
-        expr: runnerhub_listener_state{state="ready"} == 0
-        for: 15m
-        annotations:
-          summary: "Pool {{ $labels.pool }} is not receiving GitHub jobs"
-      - alert: RunnerHubPoolWaiting
-        expr: runnerhub_pool_waiting_seconds > 900 unless on () runnerhub_maintenance_paused == 1
-        for: 5m
-        annotations:
-          summary: "Pool {{ $labels.pool }} has waited over 15 minutes for a worker"
-      - alert: RunnerHubSlowQueue
-        expr: histogram_quantile(0.95, sum by (le, pool_id, pool) (rate(runnerhub_queue_delay_seconds_bucket[30m]))) > 300
-        for: 15m
-        annotations:
-          summary: "Pool {{ $labels.pool }} takes over 5 minutes to start jobs"
-      - alert: RunnerHubStartupFailures
-        expr: runnerhub_recent_worker_failures{phase="startup"} >= 3
-        for: 5m
-        annotations:
-          summary: "Runners in pool {{ $labels.pool }} fail before a job starts"
-      - alert: RunnerHubPausedTooLong
-        expr: runnerhub_maintenance_paused == 1
-        for: 5h
-        annotations:
-          summary: A self-redeploy has paused CI for over 5 hours
+rule_files:
+  - alerts.yaml
 ```
+
+Check it with `promtool check rules alerts.yaml`, then reload Prometheus.
+`RunnerHubDown` also fires when Prometheus has no scrape job named `runnerhub`.
+If yours has another name, change it in both places in that rule. The
+thresholds and `severity` labels are starting points, so adjust them to your
+fleet and Alertmanager routes.
+
+The rules cover an unreachable control plane, a pool without a ready listener,
+an offline host, repeated startup failures, slow or stuck queues and a
+self-redeploy that pauses CI too long.
 
 The scale-set manager starts listeners one after another, so a large fleet can
 take several minutes to be ready after a restart. Keep the listener alert's

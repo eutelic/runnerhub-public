@@ -288,7 +288,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 	if alive {
 		return provider.WorkerState{State: core.WorkerReady, SafeDetail: "microvm process running"}, nil
 	}
-	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: "could not verify microvm identity or exit status"}, nil
+	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: core.MicroVMUnverifiedReason}, nil
 }
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)

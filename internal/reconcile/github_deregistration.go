@@ -47,38 +47,51 @@ func githubDeregistrationBackoff(attempt int) time.Duration {
 }
 
 func (r *Reconciler) reconcileGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time) error {
+	claimed, err := r.claimGitHubDeregistration(ctx, w, now, false)
+	if err != nil || claimed == nil {
+		return err
+	}
+	callCtx, cancel := context.WithTimeout(ctx, githubDeregistrationTimeout)
+	defer cancel()
+	err = r.GitHub.DeleteRunner(callCtx, w.Scope, w.GitHubRunnerID)
+	return r.finishGitHubDeregistration(ctx, *claimed, err)
+}
+
+// claimGitHubDeregistration returns the worker as saved for this attempt, or
+// nil if no attempt is due or the worker changed. jobPossible is saved with it.
+func (r *Reconciler) claimGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time, jobPossible bool) (*core.Worker, error) {
 	if r.GitHub == nil || !w.NeedsGitHubDeregistration() {
-		return nil
+		return nil, nil
 	}
 	retry := w.GitHubDeregistrationRetry
 	if retry == nil {
 		if w.State == core.WorkerDeleted {
-			return nil // Historical deletion without an explicit obligation.
+			return nil, nil // Historical deletion without an explicit obligation.
 		}
 		retry = &core.GitHubDeregistrationRetry{}
 	}
 	if now.Before(retry.NextAttemptAt) {
-		return nil
+		return nil, nil
 	}
 
 	// Persist the next due time before the request. This both claims the
 	// attempt and leaves a retry scheduled if the controller stops mid-call.
 	attempt := *retry
 	attempt.Attempts++
+	attempt.JobPossible = jobPossible
 	attempt.NextAttemptAt = now.Add(githubDeregistrationBackoff(attempt.Attempts)).UTC()
 	claimed := *w
 	claimed.GitHubDeregistrationRetry = &attempt
 	saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, *w, claimed)
 	if err != nil || !saved {
-		return err
+		return nil, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, githubDeregistrationTimeout)
-	defer cancel()
-	err = r.GitHub.DeleteRunner(callCtx, w.Scope, w.GitHubRunnerID)
-	return r.finishGitHubDeregistration(ctx, claimed, err != nil && !errors.Is(err, githubrunner.ErrNotFound))
+	return &claimed, nil
 }
 
-func (r *Reconciler) finishGitHubDeregistration(ctx context.Context, claimed core.Worker, failed bool) error {
+// finishGitHubDeregistration saves GitHub's answer to a claimed attempt.
+func (r *Reconciler) finishGitHubDeregistration(ctx context.Context, claimed core.Worker, answer error) error {
+	failed := answer != nil && !errors.Is(answer, githubrunner.ErrNotFound)
 	for range 3 {
 		current, err := r.Store.GetWorker(ctx, claimed.ID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -93,11 +106,15 @@ func (r *Reconciler) finishGitHubDeregistration(ctx context.Context, claimed cor
 		next := current
 		retry := *current.GitHubDeregistrationRetry
 		if failed {
-			if retry.Failed {
+			retry.Failed = true
+			retry.JobPossible = retry.JobPossible && errors.Is(answer, githubrunner.ErrRemovalRefused)
+			if retry == *current.GitHubDeregistrationRetry {
 				return nil // Keep the scheduled retry and the existing failure evidence.
 			}
-			retry.Failed = true
 			next.GitHubDeregistrationRetry = &retry
+			if current.State == core.WorkerBusy {
+				next.GitHubDeregistrationRetry = nil // Its job started meanwhile. Remove it without delay afterwards.
+			}
 		} else {
 			next.GitHubDeregistered = true
 			next.GitHubDeregistrationRetry = nil
@@ -107,6 +124,9 @@ func (r *Reconciler) finishGitHubDeregistration(ctx context.Context, claimed cor
 			return err
 		}
 		if saved {
+			if failed && current.GitHubDeregistrationRetry.Failed {
+				return nil // Already audited.
+			}
 			return r.auditGitHubDeregistration(ctx, current, failed)
 		}
 	}

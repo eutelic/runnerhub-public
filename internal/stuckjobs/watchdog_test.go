@@ -169,6 +169,110 @@ func TestWatchdogDoesNotFlagJobsItShouldNot(t *testing.T) {
 	}
 }
 
+// The job is over the threshold when its host comes online, but nothing has had
+// time to give it a runner.
+func TestWatchdogWaitsForWokenHost(t *testing.T) {
+	w, st, _ := newWatchdog()
+	now := t0
+	w.Now = func() time.Time { return now }
+	want := func(n int) {
+		t.Helper()
+		st.hosts[0].LastSeenAt = now
+		if found, err := w.Once(t.Context()); err != nil || len(found) != n || len(st.audit) != n {
+			t.Fatalf("found=%+v audit=%+v err=%v, want %d", found, st.audit, err, n)
+		}
+	}
+	st.hosts[0].WokeAt = t0.Add(-time.Second)
+	st.workers = []core.Worker{idleWorker()} // It was asleep as well.
+	want(0)
+	now = t0.Add(settleTime - 2*time.Second)
+	want(0)
+	now = t0.Add(settleTime)
+	want(1)
+}
+
+// A runner that slept with its host is not evidence that GitHub ignores it.
+func TestWatchdogIgnoresRunnerOfWokenHost(t *testing.T) {
+	w, st, _ := newWatchdog()
+	runner := idleWorker()
+	runner.HostID, runner.Resources = "h1", st.pools[0].Resources
+	st.pools[0].MaxConcurrency, st.workers = 1, []core.Worker{runner}
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 1 {
+		t.Fatalf("without a wake: found=%+v err=%v", found, err)
+	}
+	st.hosts[0].WokeAt = t0
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 0 {
+		t.Fatalf("after a wake: found=%+v err=%v", found, err)
+	}
+}
+
+// A runner created shortly before its host dropped off may still take the job.
+func TestWatchdogCountsStartingRunnerOfWokenHost(t *testing.T) {
+	w, st, _ := newWatchdog()
+	now := t0
+	w.Now = func() time.Time { return now }
+	woken := testHost()
+	woken.ID, woken.WokeAt = "h2", t0
+	st.hosts = append(st.hosts, woken) // h1 has room as well.
+	st.pools[0].MaxConcurrency = 10
+	threshold := DefaultPolicy().Threshold
+	st.workers = []core.Worker{{ID: "w", PoolID: "p1", HostID: "h2", State: core.WorkerStarting, Resources: st.pools[0].Resources, CreatedAt: t0.Add(time.Second - threshold)}}
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 0 {
+		t.Fatalf("starting: found=%+v err=%v", found, err)
+	}
+	now = t0.Add(time.Second)
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 1 {
+		t.Fatalf("over the threshold: found=%+v err=%v", found, err)
+	}
+}
+
+func TestWatchdogWokenHostHidesNoOtherStuckJob(t *testing.T) {
+	woken := testHost()
+	woken.ID, woken.WokeAt = "h2", t0
+	for name, setup := range map[string]func(*fakeStore){
+		"pool is at its limit without it": func(st *fakeStore) { st.hosts = append(st.hosts, woken) },
+		"awake host has one free slot": func(st *fakeStore) {
+			st.hosts[0].Capacity.CPUMillis = 1000
+			st.pools[0].MaxConcurrency = 10
+			st.hosts = append(st.hosts, woken)
+		},
+		"another pool's host": func(st *fakeStore) {
+			gpu := testPool()
+			gpu.ID, gpu.ScaleSetName, gpu.Labels, gpu.HostSelector = "gpu", "gpu", []string{"gpu"}, map[string]string{"gpu": "yes"}
+			woken := woken
+			woken.Tags = map[string]string{"gpu": "yes"}
+			st.pools = []core.RunnerPool{gpu, st.pools[0]}
+			st.hosts = append(st.hosts, woken)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, st, _ := newWatchdog()
+			setup(st)
+			if found, err := w.Once(t.Context()); err != nil || len(found) != 1 || found[0].PoolID != "p1" {
+				t.Fatalf("found=%+v err=%v", found, err)
+			}
+		})
+	}
+}
+
+// The woken host's workers must still count on the machine it shares.
+func TestWatchdogKeepsWokenHostsReservations(t *testing.T) {
+	w, st, _ := newWatchdog()
+	st.pools[0].MaxConcurrency = 10
+	st.hosts[0].Capacity.CPUMillis, st.hosts[0].PlacementDomainID = 1000, "box"
+	woken := st.hosts[0]
+	woken.ID, woken.WokeAt = "h2", t0
+	st.hosts = append(st.hosts, woken)
+	st.workers = []core.Worker{{ID: "w", PoolID: "p2", HostID: "h2", State: core.WorkerBusy, JobID: "1", Resources: st.pools[0].Resources}}
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 0 {
+		t.Fatalf("found=%+v err=%v, want none: the machine is full", found, err)
+	}
+	hosts, _ := settle(st.hosts, st.workers, t0, DefaultPolicy().Threshold)
+	if len(hosts) != 2 || hosts[1].State != core.HostOffline || st.hosts[1].State != core.HostOnline {
+		t.Fatalf("settled %+v, stored %+v", hosts, st.hosts)
+	}
+}
+
 func TestWatchdogRetriesFailedAudit(t *testing.T) {
 	w, st, _ := newWatchdog()
 	st.auditErr = errors.New("disk full")

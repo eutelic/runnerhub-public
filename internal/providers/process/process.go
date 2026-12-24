@@ -143,7 +143,12 @@ func (p *Provider) Create(ctx context.Context, s provider.WorkerSpec) (provider.
 	if err := os.Remove(exitPath); err != nil && !os.IsNotExist(err) {
 		return provider.WorkerHandle{}, err
 	}
-	cmd := nativeRunnerCommand(ctx, workerRunnerDir)
+	// Staging can be slow; do not start a runner nobody is waiting for.
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(dir)
+		return provider.WorkerHandle{}, err
+	}
+	cmd := nativeRunnerCommand(workerRunnerDir)
 	cmd.Dir = workerRunnerDir
 	cmd.Env = buildRunnerEnv(s, os.LookupEnv)
 	logf, err := os.OpenFile(filepath.Join(dir, "runner.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -236,7 +241,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 	}
 	// After an agent restart the local wait goroutine is unknown. Never
 	// report an unconfirmed exit as success.
-	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: "could not verify native runner identity or exit status"}, nil
+	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: core.NativeRunnerUnverifiedReason}, nil
 }
 func (p *Provider) Stop(ctx context.Context, h provider.WorkerHandle) error {
 	key := safe(h.ProviderID)

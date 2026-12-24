@@ -1,0 +1,67 @@
+# Example Prometheus alert rules for RunnerHub. See docs/METRICS.md.
+# RunnerHubDown needs the scrape job to be named "runnerhub". With another name
+# it fires all the time, so change both places in its expression.
+groups:
+  - name: runnerhub
+    rules:
+      - alert: RunnerHubDown
+        expr: up{job="runnerhub"} == 0 or absent(up{job="runnerhub"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: RunnerHub is unreachable, not scraped, or cannot read its database
+
+      # Listeners start one after another, so a large fleet can take several
+      # minutes to be ready after a restart. Keep "for" above that.
+      - alert: RunnerHubListenerNotReady
+        expr: runnerhub_listener_state{state="ready"} == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Pool {{ $labels.pool }} has no ready listener and is not receiving GitHub jobs"
+
+      - alert: RunnerHubHostOffline
+        expr: runnerhub_host_state{state="offline"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Host {{ $labels.host }} is offline"
+
+      # The metric already counts the last hour, so a short "for" is enough.
+      - alert: RunnerHubStartupFailures
+        expr: runnerhub_recent_worker_failures{phase="startup"} >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} runners in pool {{ $labels.pool }} failed before a job started in the last hour"
+
+      # Jobs that did start, but late. "for" is as long as the rate window, so
+      # one slow job cannot fire this alone.
+      - alert: RunnerHubSlowQueue
+        expr: histogram_quantile(0.95, sum by (le, pool_id, pool) (rate(runnerhub_queue_delay_seconds_bucket[30m]))) > 300
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pool {{ $labels.pool }} takes over 5 minutes to start jobs"
+
+      # Jobs that have not started at all, which the histogram cannot show.
+      - alert: RunnerHubPoolWaiting
+        expr: runnerhub_pool_waiting_seconds > 900 unless on () runnerhub_maintenance_paused == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pool {{ $labels.pool }} has waited over 15 minutes for a worker"
+
+      - alert: RunnerHubPausedTooLong
+        expr: runnerhub_maintenance_paused == 1
+        for: 5h
+        labels:
+          severity: warning
+        annotations:
+          summary: A self-redeploy has paused CI for over 5 hours

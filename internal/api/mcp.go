@@ -247,6 +247,12 @@ func (s *Service) mcpConnections(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "administrator required", http.StatusForbidden)
 		return
 	}
+	// A paired device keeps its access after the person who approved it loses
+	// theirs, so an access grant is not enough.
+	if !principal.CanActAsOwner() {
+		http.Error(w, "only the RunnerHub owner can manage MCP connections", http.StatusForbidden)
+		return
+	}
 	if r.Method == http.MethodPost {
 		if action, ok := strings.CutPrefix(form.Get("action"), "worker-"); ok {
 			s.decideWorkerApprovalForm(w, r, form.Get("id"), action)

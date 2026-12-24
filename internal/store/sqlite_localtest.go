@@ -24,6 +24,8 @@ type SQLite struct {
 	providerDeleteSeen map[string]bool
 	fleetAlerts        map[string]FleetAlert
 	listening          core.Listening
+	// Now is the clock for host availability schedules; nil means time.Now.
+	Now func() time.Time
 }
 
 func OpenSQLite(string) (*SQLite, error) {
@@ -49,6 +51,12 @@ func (s *SQLite) upsertHost(_ context.Context, v core.Host, setDomain bool) erro
 		// Heartbeats must not overwrite an operator's scheduling preference.
 		v.SchedulingDisabled = old.SchedulingDisabled
 		v.CPUOvercommitPercent = old.CPUOvercommitPercent
+		v.AvailabilitySchedule = old.AvailabilitySchedule
+		v.MaintenanceWindow = old.MaintenanceWindow
+		v.WakeSettings = old.WakeSettings
+		v.WakeAttempt = old.WakeAttempt
+		v.LastAutoWake = old.LastAutoWake
+		v.WokeAt = old.WokeAt
 		// Quarantined lost-worker entries change only through the release and
 		// resolve paths, never through a stale heartbeat or enrollment snapshot.
 		v.PendingLostCleanup = old.PendingLostCleanup
@@ -70,7 +78,7 @@ func (s *SQLite) GetHost(_ context.Context, id string) (core.Host, error) {
 	if !ok {
 		return core.Host{}, ErrNotFound
 	}
-	return v, nil
+	return s.withAvailability(v), nil
 }
 func (s *SQLite) UpdateHost(_ context.Context, id string, mutate func(*core.Host) error) (core.Host, error) {
 	s.mu.Lock()
@@ -89,14 +97,14 @@ func (s *SQLite) UpdateHost(_ context.Context, id string, mutate func(*core.Host
 		return core.Host{}, errors.New("host identity changed during update")
 	}
 	s.hosts[id] = host
-	return host, nil
+	return s.withAvailability(host), nil
 }
 func (s *SQLite) ListHosts(context.Context) ([]core.Host, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]core.Host, 0, len(s.hosts))
 	for _, v := range s.hosts {
-		out = append(out, v)
+		out = append(out, s.withAvailability(v))
 	}
 	return out, nil
 }
@@ -206,6 +214,17 @@ func (s *SQLite) LeaseCommands(ctx context.Context, hostID string, now, leaseUnt
 	return s.LeaseCommandsFiltered(ctx, hostID, now, leaseUntil, CommandLeaseFilter{Limit: limit})
 }
 
+// leaseRank orders wake commands before mutations and inspects last.
+func leaseRank(t agent.CommandType) int {
+	switch t {
+	case agent.CommandWakeHost:
+		return 0
+	case agent.CommandInspect:
+		return 2
+	}
+	return 1
+}
+
 func (s *SQLite) LeaseCommandsFiltered(_ context.Context, hostID string, now, leaseUntil time.Time, filter CommandLeaseFilter) ([]agent.Command, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -220,7 +239,7 @@ func (s *SQLite) LeaseCommandsFiltered(_ context.Context, hostID string, now, le
 		if rec.HostID != hostID || !rec.AckedAt.IsZero() {
 			continue
 		}
-		if rec.Command.Type != agent.CommandInspect {
+		if rec.Command.Type.UsesMutationSlot() {
 			pendingMutation[rec.Command.WorkerID] = true
 			if filter.InspectOnly {
 				continue
@@ -231,10 +250,8 @@ func (s *SQLite) LeaseCommandsFiltered(_ context.Context, hostID string, now, le
 		}
 	}
 	sort.Slice(all, func(i, j int) bool {
-		iInspect := all[i].Type == agent.CommandInspect
-		jInspect := all[j].Type == agent.CommandInspect
-		if iInspect != jInspect {
-			return !iInspect
+		if a, b := leaseRank(all[i].Type), leaseRank(all[j].Type); a != b {
+			return a < b
 		}
 		if all[i].CreatedAt.Equal(all[j].CreatedAt) {
 			return all[i].ID < all[j].ID
@@ -247,9 +264,9 @@ func (s *SQLite) LeaseCommandsFiltered(_ context.Context, hostID string, now, le
 		if len(out) >= limit {
 			break
 		}
-		if cmd.Type == agent.CommandInspect {
+		if !cmd.Type.UsesMutationSlot() {
 			if len(out)-mutations >= filter.inspectLimit(limit, mutations) {
-				break
+				continue
 			}
 			if pendingMutation[cmd.WorkerID] {
 				continue

@@ -74,6 +74,9 @@ func newPreflightGitHubManager(t *testing.T, handler http.HandlerFunc) *githubau
 	if err := os.WriteFile(filepath.Join(dir, "github-sessions.json"), sessions, 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, githubauth.OwnerFileName), []byte("octo\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	mgr, err := githubauth.New(githubauth.Config{
 		ClientID:     "client",
 		ClientSecret: "secret",
@@ -499,5 +502,22 @@ func TestOnboardingPreflightHostCapabilitiesLabelRoutingAndReadOnly(t *testing.T
 	audit, err := st.ListAudit(ctx, 20)
 	if err != nil || len(audit) != 0 {
 		t.Fatalf("preflight wrote audit events: %+v err=%v", audit, err)
+	}
+}
+
+func TestOnboardingAllowsScheduledHost(t *testing.T) {
+	host := core.Host{ID: "h", State: core.HostOnline, Provider: "docker",
+		Tags:        map[string]string{"isolation.container-trusted": "true"},
+		Capacity:    core.Resources{CPUMillis: 8000, MemoryBytes: 16 << 30, DiskBytes: 100 << 30},
+		Unavailable: &core.HostUnavailability{Kind: core.UnavailableSchedule, Reason: "closed until Monday"}}
+	pool := core.RunnerPool{Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30}}
+	checks, eligible := evaluateOnboardingHosts([]core.Host{host}, nil, pool, "", "")
+	if eligible != 1 || len(checks) != 1 || !checks[0].Eligible || checks[0].Unavailable == nil || checks[0].Unavailable.Reason != host.Unavailable.Reason {
+		t.Fatalf("expected eligible host with schedule note: %+v", checks)
+	}
+	pool.GitHubInstallationID = 1
+	route := buildPoolRoute(pool, []core.Host{host}, nil, scaleSetStatusResponse{}, time.Now())
+	if route.Status != "blocked" || !strings.Contains(route.Detail, "schedule") {
+		t.Fatalf("expected route to explain the temporary closure: %+v", route)
 	}
 }
