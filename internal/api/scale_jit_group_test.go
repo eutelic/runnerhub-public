@@ -71,6 +71,8 @@ func TestScaleJITAcceptsRealGitHubPayload(t *testing.T) {
 		{"another group", org, githubScaleSetRunner("shared", 1), false},
 		{"no scale set or URL", repo, githubScaleSetRunner("", 1), false},
 		{"URL still checked when present", repo, with(githubScaleSetRunner("runnerhub", 1), "GitHubUrl", "https://github.com/evil/repo"), false},
+		{"repository on Enterprise Server", repo, with(githubScaleSetRunner("runnerhub", 1), "GitHubUrl", "https://github.example.com/acme/app"), true},
+		{"another repository on Enterprise Server", repo, with(githubScaleSetRunner("runnerhub", 1), "GitHubUrl", "https://github.example.com/evil/app"), false},
 		{"another runner", repo, with(githubScaleSetRunner("runnerhub", 1), "AgentId", "17914"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

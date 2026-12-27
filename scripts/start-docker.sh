@@ -76,7 +76,7 @@ pool_id="${RUNNERHUB_POOL_ID:-pool-docker}"
 scale_name="${RUNNERHUB_SCALESET_NAME:-runnerhub}"
 max_runners="${RUNNERHUB_MAX_RUNNERS:-2}"
 runner_group_id="${RUNNERHUB_RUNNER_GROUP_ID:-1}"
-runner_image="${RUNNERHUB_RUNNER_IMAGE:-ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4}"
+runner_image="${RUNNERHUB_RUNNER_IMAGE:-ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f}"
 pool_isolation="${RUNNERHUB_POOL_ISOLATION:-container-trusted}"
 [[ "$max_runners" =~ ^[1-9][0-9]*$ ]] || fail "RUNNERHUB_MAX_RUNNERS must be a positive integer"
 [[ "$runner_group_id" =~ ^[1-9][0-9]*$ ]] || fail "RUNNERHUB_RUNNER_GROUP_ID must be a positive integer"
@@ -91,8 +91,22 @@ esac
 
 compose=(docker compose --env-file "$envfile" -f "$compose_file")
 
+# Shows the logs, and mentions port 8080 only when they say it was taken.
+fail_with_logs() {
+  local message="$1" logs
+  shift
+  logs="$("${compose[@]}" logs --tail=100 "$@" 2>&1 || true)"
+  printf '%s\n' "$logs" >&2
+  case "$logs" in
+    *"address already in use"*) message+=". The control plane listens on 127.0.0.1:8080, so port 8080 must be free" ;;
+  esac
+  fail "$message"
+}
+
 echo "Starting RunnerHub control plane and Docker host agent..."
-"${compose[@]}" up -d --build control agent
+if ! "${compose[@]}" up -d --build control agent; then
+  fail_with_logs "docker compose could not start the stack; see the output above" control agent
+fi
 
 healthy=false
 for _ in $(seq 1 60); do
@@ -103,8 +117,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 if [ "$healthy" != true ]; then
-  "${compose[@]}" logs --tail=100 control >&2 || true
-  fail "control plane did not become healthy"
+  fail_with_logs "control plane did not become healthy" control
 fi
 
 enrolled=false
@@ -138,15 +151,22 @@ printf -v pool_payload '{\n  "id": %s,\n  "name": "runnerhub",\n  "scope": {\n  
   "$pool_isolation_json" "$max_runners" "$runner_group_id" "$runner_image_json"
 
 echo "Configuring repository pool $pool_id for $owner/$repo with isolation $pool_isolation..."
-curl --fail-with-body --silent --show-error \
+# The response body says why a pool was refused.
+if ! response="$(curl --fail-with-body --silent --show-error \
   -X POST \
   -H "Authorization: Bearer ${RUNNERHUB_ADMIN_KEY}" \
   -H 'Content-Type: application/json' \
   http://127.0.0.1:8080/api/v1/pools \
-  -d "$pool_payload" >/dev/null
+  -d "$pool_payload")"; then
+  printf '%s\n' "$response" >&2
+  fail "RunnerHub refused the pool configuration"
+fi
 
 echo "Starting outbound GitHub scale-set listener..."
-"${compose[@]}" --profile autoscale up -d --build scaleset
+if ! "${compose[@]}" --profile autoscale up -d --build scaleset; then
+  "${compose[@]}" --profile autoscale logs --tail=100 control scaleset >&2 || true
+  fail "docker compose could not start the scale-set listener; see the output above"
+fi
 
 listener_ready=false
 for _ in $(seq 1 60); do

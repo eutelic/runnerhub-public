@@ -1,16 +1,28 @@
 package scheduler
 
-import "github.com/eutelic/runnerhub/internal/core"
+import (
+	"slices"
+	"strings"
+
+	"github.com/eutelic/runnerhub/internal/core"
+)
 
 // HostAccounting is the scheduler's view of a physical placement domain.
 // Each agent in a shared domain reports the same totals; callers must not sum
 // them across agents. Terminal workers retain reservations until provider cleanup.
 type HostAccounting struct {
-	Domain        string         `json:"domain"`
-	Capacity      core.Resources `json:"capacity"`
-	Reserved      core.Resources `json:"reserved"`
-	ActiveWorkers int            `json:"activeWorkers"`
-	BusyWorkers   int            `json:"busyWorkers"`
+	Domain string `json:"domain"`
+	// DomainSource is "configured" when an admin or agent set a placement
+	// domain, or "host" when the host is its own domain.
+	DomainSource string         `json:"domainSource"`
+	Capacity     core.Resources `json:"capacity"`
+	// CapacityHostIDs are the agents whose heartbeats supplied Capacity. With
+	// more than one, each resource is the lowest value reported. It is empty,
+	// and Capacity zero, while no agent in the domain is schedulable.
+	CapacityHostIDs []string       `json:"capacityHostIds"`
+	Reserved        core.Resources `json:"reserved"`
+	ActiveWorkers   int            `json:"activeWorkers"`
+	BusyWorkers     int            `json:"busyWorkers"`
 	// EffectiveCPUMillis is what placement may reserve in total right now;
 	// Capacity stays physical. They differ only while overcommit is active.
 	EffectiveCPUMillis int64 `json:"effectiveCpuMillis"`
@@ -44,6 +56,7 @@ func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]c
 			row.Capacity = h.Capacity
 		}
 		capacities[key] = true
+		row.CapacityHostIDs = append(row.CapacityHostIDs, h.ID)
 		domains[key] = row
 	}
 	applyCPUOvercommit(domains, hosts)
@@ -73,7 +86,14 @@ func SummarizeHosts(hosts []core.Host, workers []core.Worker) map[string]HostAcc
 	for _, h := range hosts {
 		key := PlacementDomainForWorker(byID, h.ID)
 		row := domains[key]
-		row.Domain = key
+		row.Domain, row.DomainSource = key, "host"
+		if strings.HasPrefix(key, "domain:") {
+			row.DomainSource = "configured"
+		}
+		row.CapacityHostIDs = slices.Sorted(slices.Values(row.CapacityHostIDs))
+		if row.CapacityHostIDs == nil {
+			row.CapacityHostIDs = []string{}
+		}
 		result[h.ID] = row
 	}
 	return result

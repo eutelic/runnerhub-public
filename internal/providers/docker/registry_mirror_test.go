@@ -861,4 +861,8 @@ func TestRestrictedWorkerIgnoresMirror(t *testing.T) {
 	if m := p.registryMirrorForWorker(t.Context(), spec, dir); len(m.daemon) == 0 {
 		t.Fatal("an open worker lost the mirror")
 	}
+	p.cfg.IsolateWorkers = true
+	if m := p.registryMirrorForWorker(t.Context(), spec, dir); len(m.daemon) != 0 {
+		t.Fatal("a worker on its own bridge was pointed at the mirror")
+	}
 }

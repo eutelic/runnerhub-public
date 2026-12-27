@@ -8,6 +8,16 @@ go test -tags failuretest ./tests/failure -count=1 -parallel 4
 
 They take just over a minute, plus the build, because one test waits for the one-minute lease on a host command. They need no Docker or GitHub access. Add `-run TestName -v` for one scenario. CI runs them when the control plane or the listener changes.
 
+### Soak
+
+`TestRandomRestartSoak` runs jobs while the control plane, agents and listener restart in random order, hosts lose power, messages arrive twice and one in 50 replies from GitHub is lost. It only runs when `RUNNERHUB_SOAK_JOBS` is set, so the command above skips it. The `restart-soak` workflow runs it every night on `main`, or by hand on any branch.
+
+```bash
+RUNNERHUB_SOAK_JOBS=1000 go test -tags failuretest ./tests/failure -run TestRandomRestartSoak -v -count=1 -timeout 60m
+```
+
+It prints its seed. `RUNNERHUB_SOAK_SEED` repeats the same choices, but not the exact timing. The last lines show the database size, goroutines and open files.
+
 ## What is real
 
 Each test runs the real scale-set listener binary, control-plane API, SQLite database, reconciler and agent client. GitHub is a local fake that keeps each message until it is deleted and gives each job to one runner. The container runtime is also a fake.
@@ -31,7 +41,9 @@ Each test runs the real scale-set listener binary, control-plane API, SQLite dat
 | Job is cancelled while queued | `TestCancelWhileQueued` |
 | Job is cancelled after its runner was requested | `TestCancelAfterRunnerRequested` |
 | Job is assigned to an idle runner that is being removed | `TestJobAssignedDuringScaleDown` |
+| Job runs and ends on an idle runner just before it is removed, also if the listener is killed then | `TestJobEndsDuringScaleDown` |
 | Listener is killed while removing an idle runner | `TestListenerKilledDuringScaleDown` |
+| Listener is killed after GitHub creates a runner, before the reply | `TestListenerKilledBeforeRunnerReply` |
 
 Tests where every host returns also check that no containers, registrations, active workers or messages are left, and that no job started twice.
 
@@ -39,12 +51,20 @@ Tests where every host returns also check that no containers, registrations, act
 
 If a host dies after RunnerHub started a runner on it but before that runner takes a job, the job starts on another host after about 10 minutes. RunnerHub first [removes the runner from GitHub](HOST_HISTORY_MERGE.md#runners-that-never-took-a-job). If GitHub doesn't confirm that, the job waits until the host counts as lost, 2 hours by default. The job runs sooner if the host comes back.
 
+## Interrupted runner requests
+
+GitHub can create a runner whose ID and credentials never reach the listener: because the listener stops, a new message interrupts the request, or the reply is lost. The runner then stays offline on GitHub.
+
+The listener writes down each runner's name before it asks GitHub, and removes that note before it passes the credentials on. A note that remains therefore belongs to a runner that never started. When the note is 30 minutes old, the listener looks the name up, at most once a minute, and removes the runner if its name and scale set match exactly. If that fails, it tries the other notes first and this one again later, without holding up jobs. It never touches a runner without such a note. That includes runners left behind before this version, or if the listener's state directory was lost.
+
+GitHub removes the rest itself. Its documentation says that an ephemeral runner is [removed automatically if it has not connected for more than one day](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/remove-runners). RunnerHub's runners are ephemeral. This was not tested.
+
 ## What these tests don't show
 
-- GitHub's real behaviour. Tests trigger session expiry and lost-runner failures directly, and backdate a lost host's last contact and the control plane's listening time instead of waiting for hours.
+- GitHub's real behaviour. The fake frees an unused session after 10 seconds. GitHub's own delay was not measured. Tests also trigger session expiry and lost-runner failures directly, and backdate a lost host's last contact and the control plane's listening time instead of waiting for hours.
 - What GitHub does with an offered job that its acquire reply leaves out. The fake leaves out cancelled and already acquired jobs. GitHub documents neither the reason nor whether such a job is offered again, and an [open question about it](https://github.com/actions/scaleset/issues/107) has no answer. RunnerHub asks twice, logs "GitHub did not confirm some offered jobs" and continues. GitHub's own listeners ask once and continue. If a job stays queued after that warning, cancel and re-run it. GitHub.com can also assign jobs without offering them first, which skips this step.
 - Whether GitHub refuses to delete a runner that has been given a job but has not started it. The fake refuses. RunnerHub only asks when GitHub reports the runner offline and not busy and its host has been silent for 10 minutes.
-- Runner registrations orphaned when the listener dies between GitHub creating one and the listener receiving it.
+- Whether real GitHub finds a runner by name the way the fake does. See [Interrupted runner requests](#interrupted-runner-requests).
 - The listener's managed mode, which reads its pools from the control plane. The tests use the single-pool mode, with the same message handling.
 - The `runnerhubd` process itself. The control plane restarts inside the test, with the same database and all connections dropped.
 
@@ -82,13 +102,17 @@ A drill passes when:
 - every worker is registered with the tester repository, so that its runner can be checked there;
 - no runner container is left, and the repository lists no runner that it didn't list before the dispatch.
 
-A drill is `INCOMPLETE` (exit status 3) if nothing failed but the jobs never reached the state the scenario is about: for example, no job was still queued while the control plane was down. It is not a pass.
+A drill is `INCOMPLETE` (exit status 3) if nothing failed but the jobs never reached the state the scenario is about: for example, no job was still queued while the control plane was down. It is not a pass. A job counts as queued only while GitHub names no runner for it. `queuedWithRunner` in the result lists the jobs that GitHub showed as `queued` with a runner name.
 
 After the run, the drill waits for cleanup and recorded job results. In `host-lost` this can take over 20 minutes, because RunnerHub doubles the delay between its attempts to remove the runner from GitHub.
 
-It prints one `DRILL_RESULT` line with the verdict, each problem, the queue-to-start times and how long cleanup took. `--out FILE` also saves the GitHub jobs and worker records.
+It prints one `DRILL_RESULT` line with the verdict, each problem, the queue-to-start times and how long cleanup took. `--out FILE` also saves the result, the GitHub jobs and the worker records. Always use it: a closed terminal loses the printed line.
 
-The script stops or kills only the control, listener or agent container inside `runnerhub-dev-docker`, and in `host-lost` the one runner container whose name GitHub gives for the drill's job. It refuses to run unless that instance has the dev label and its own Docker daemon, exactly one target matches the expected name, Compose labels and image, and the instance is idle. It holds the instance's lock, so a scheduled `update` skips its turn. It starts the container again even if it is interrupted with Ctrl+C, SIGTERM or a closed SSH session (SIGHUP, unless run under `nohup`), and retries once. Before it stops anything it prints the exact command that starts the container again, in case the script is killed or both attempts fail. If a drill with the longer workflow fails or is interrupted, it cancels its run.
+A record that the drill cannot read, or an interrupt, is a problem in the result, so the verdict is `fail`. After an interrupt the drill reads nothing more, cancels its run if it uses the longer workflow, writes the result and stops. Until it finishes, the `--out` file holds `fail`, so a killed drill cannot leave an earlier pass behind. A killed drill (`SIGKILL`, power loss) prints nothing.
+
+The drill reads the whole worker history, up to the API's largest offset of 100,000, and up to 10,000 jobs or runners. Past a limit it reports a problem instead of judging part of the list.
+
+The script stops or kills only the control, listener or agent container inside `runnerhub-dev-docker`, and in `host-lost` the one runner container whose name GitHub gives for the drill's job. It refuses to run unless that instance has the dev label and its own Docker daemon, exactly one target matches the expected name, Compose labels and image, and the instance is idle. It holds the instance's lock, so a scheduled `update` skips its turn. It restarts the container even if it is interrupted with Ctrl+C, SIGTERM or a closed SSH session (SIGHUP, unless run under `nohup`), and retries once. It uses `docker restart`, which waits for a stop that is still under way, and checks that the container runs. Only the first interrupt stops the drill. Later ones are ignored, so they cannot cut the restart short; if the first one arrives during the restart, the drill restarts again. Before it stops anything it prints the exact command that restarts the container, in case the script is killed or both attempts fail. If a drill with the longer workflow fails or is interrupted, it cancels its run.
 
 ### Live results
 

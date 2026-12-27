@@ -177,7 +177,11 @@ func (s *Service) applyQueueBackfill(ctx context.Context, group []core.Worker, j
 		// Honor a known REST ID even when a runner name is reused.
 		// Without one, require a unique runner regardless of display name.
 		job, found := githubrunner.MatchAssignedWorkflowJob(wk.RunnerName, "", wk.RESTJobID(), jobs)
-		if !found || job.CreatedAt.IsZero() || job.CreatedAt.After(wk.StartedAt) ||
+		latestStart := wk.StartedAt
+		if wk.StartedAtEstimated {
+			latestStart = wk.CompletedAt // The job started later than the estimate.
+		}
+		if !found || job.CreatedAt.IsZero() || job.CreatedAt.After(latestStart) ||
 			(!job.StartedAt.IsZero() && job.CreatedAt.After(job.StartedAt)) {
 			retryAfter[unmatchedWorkerKey(wk.ID)] = wk.StartedAt.Add(poolQueueWindow)
 			continue
@@ -189,8 +193,11 @@ func (s *Service) applyQueueBackfill(ctx context.Context, group []core.Worker, j
 				if core.IsBrokerJobID(wk.JobID) {
 					updated.GitHubJobID = strconv.FormatInt(verified.ID, 10)
 				}
-				if verified.ID > 0 && !verified.StartedAt.IsZero() && !verified.StartedAt.Before(verified.CreatedAt) && !verified.StartedAt.After(wk.StartedAt) {
+				if verified.ID > 0 && !verified.StartedAt.IsZero() && !verified.StartedAt.Before(verified.CreatedAt) && !verified.StartedAt.After(latestStart) {
 					updated.GitHubStartedAt = verified.StartedAt.UTC()
+					if updated.StartedAtEstimated {
+						updated.SettleJobStart(verified.StartedAt)
+					}
 				}
 			}
 		}

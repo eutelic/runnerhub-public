@@ -134,3 +134,70 @@ func TestAdmissionIntentExpirationAndRefresh(t *testing.T) {
 		t.Fatalf("expired intent kept its previous priority: %+v", refreshed)
 	}
 }
+
+// One slot, two pools that always want another worker.
+func TestAdmissionWeightGivesProportionalTurns(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		weights [2]int
+		want    string
+	}{
+		{"default", [2]int{0, 0}, "abababab"},
+		{"three to one", [2]int{3, 1}, "aaabaaab"},
+		{"one to two", [2]int{1, 2}, "abbabbab"},
+		{"stored value above the range", [2]int{99, 1}, "aaaaaaaaaab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, pools := singleSlotAdmissionService(t)
+			ctx, now := t.Context(), time.Now()
+			for i := range pools {
+				pools[i].AdmissionWeight = tc.weights[i]
+				if err := svc.Store.UpsertPool(ctx, pools[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := ""
+			for range tc.want {
+				now = now.Add(time.Millisecond)
+				for _, pool := range pools {
+					svc.recordAdmissionIntent(pool.ID, 1, now)
+				}
+				admitted := 0
+				// Ask in reverse, so that request order cannot explain the result.
+				for _, pool := range []core.RunnerPool{pools[1], pools[0]} {
+					if _, err := svc.selectAdmissionHost(ctx, pool, true, now); err != nil {
+						continue
+					}
+					admitted++
+					got += strings.TrimPrefix(pool.ID, "pool-")
+					// Later than the demand above, as a real create is.
+					now = now.Add(time.Millisecond)
+					svc.advanceAdmissionTurn(pool, now)
+					break
+				}
+				if admitted != 1 {
+					t.Fatalf("after %q nobody was admitted", got)
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("turns %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAdmissionTurnRestartsWithNewDemand(t *testing.T) {
+	svc, now := &Service{AdmissionFairness: true}, time.Now()
+	pool := core.RunnerPool{ID: "p", AdmissionWeight: 2}
+	svc.advanceAdmissionTurn(pool, now) // no demand: nothing to count
+	svc.recordAdmissionIntent("p", 5, now)
+	svc.advanceAdmissionTurn(pool, now.Add(time.Second))
+	if got := svc.admissionIntents["p"]; got.admitted != 1 || !got.WaitingSince.Equal(now) {
+		t.Fatalf("mid-turn intent=%+v", got)
+	}
+	expired := now.Add(admissionDemandTTL)
+	svc.recordAdmissionIntent("p", 5, expired)
+	if got := svc.admissionIntents["p"]; got.admitted != 0 || !got.WaitingSince.Equal(expired) {
+		t.Fatalf("intent after expiry=%+v", got)
+	}
+}

@@ -43,6 +43,9 @@ type InfraRetry struct {
 	HostBackAt time.Time `json:"hostBackAt,omitzero"`
 	CreatedAt  time.Time `json:"createdAt"`
 	UpdatedAt  time.Time `json:"updatedAt"`
+	// ClockCheckedAt and UncorrectedAt are used by CorrectDates.
+	ClockCheckedAt time.Time `json:"clockCheckedAt,omitzero"`
+	UncorrectedAt  time.Time `json:"uncorrectedAt,omitzero"`
 }
 
 // InfraRetryStore persists the watchdog's records and reads back its audit trail.

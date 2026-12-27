@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -27,6 +28,44 @@ const managedTestKey = "synthetic-nas-credential"
 type deploymentNAS struct {
 	pulls, jobs, checks atomic.Int32
 	fail                atomic.Bool
+
+	mu        sync.Mutex
+	inventory []map[string]any // nil serves the default apps below
+	pulled    []string
+}
+
+func (nas *deploymentNAS) apps() []map[string]any {
+	nas.mu.Lock()
+	defer nas.mu.Unlock()
+	if nas.inventory != nil {
+		return nas.inventory
+	}
+	return []map[string]any{
+		nasApp("demo", "RUNNING", "ghcr.io/acme/demo:latest"),
+		{"id": "other", "state": "RUNNING"},
+		{"id": "runnerhub", "state": "RUNNING"},
+		{"id": "runnerhub-deployer", "state": "RUNNING"},
+	}
+}
+
+func (nas *deploymentNAS) set(inventory ...map[string]any) {
+	nas.mu.Lock()
+	defer nas.mu.Unlock()
+	nas.inventory = inventory
+}
+
+func (nas *deploymentNAS) pulledApps() string {
+	nas.mu.Lock()
+	defer nas.mu.Unlock()
+	return strings.Join(nas.pulled, ",")
+}
+
+// nasApp is an app.query row for a custom Compose app. Its config holds the
+// service credential so that a leak of the raw row is caught.
+func nasApp(id, state string, images ...string) map[string]any {
+	return map[string]any{"id": id, "name": id, "state": state, "custom_app": true,
+		"active_workloads": map[string]any{"images": images},
+		"config":           map[string]string{"private": managedTestKey}}
 }
 
 // Exercise the real TLS WebSocket client, including asynchronous TrueNAS jobs.
@@ -58,18 +97,17 @@ func (nas *deploymentNAS) client(t *testing.T) *deployer.TrueNASClient {
 				}
 				resp["result"] = map[string]string{"response_type": "SUCCESS"}
 			case "app.query":
-				resp["result"] = []map[string]any{
-					{"id": "demo", "name": "demo", "state": "RUNNING", "custom_app": true,
-						"active_workloads": map[string]any{"images": []string{"ghcr.io/acme/demo:latest"}},
-						"config":           map[string]string{"private": managedTestKey}},
-					{"id": "other", "state": "RUNNING"},
-					{"id": "runnerhub", "state": "RUNNING"},
-					{"id": "runnerhub-deployer", "state": "RUNNING"},
-				}
+				resp["result"] = nas.apps()
 			case "app.pull_images":
-				if string(req.Params) != `["demo",{"redeploy":true}]` {
+				var params []any
+				_ = json.Unmarshal(req.Params, &params)
+				app, _ := params[0].(string)
+				if string(req.Params) != `["`+app+`",{"redeploy":true}]` || (app != "demo" && app != "second") {
 					t.Errorf("unexpected pull %s", req.Params)
 				}
+				nas.mu.Lock()
+				nas.pulled = append(nas.pulled, app)
+				nas.mu.Unlock()
 				nas.pulls.Add(1)
 				if nas.fail.Load() {
 					resp["error"] = map[string]any{"code": 42, "message": "sensitive middleware detail " + managedTestKey}
@@ -80,7 +118,7 @@ func (nas *deploymentNAS) client(t *testing.T) *deployer.TrueNASClient {
 				nas.jobs.Add(1)
 				resp["result"] = []map[string]any{{"id": 123, "state": "SUCCESS"}}
 			case "app.get_instance":
-				if string(req.Params) != `["demo",{}]` {
+				if p := string(req.Params); p != `["demo",{}]` && p != `["second",{}]` {
 					t.Errorf("unexpected health check %s", req.Params)
 				}
 				nas.checks.Add(1)

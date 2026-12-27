@@ -1,11 +1,16 @@
 package agenthub
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"github.com/eutelic/runnerhub/internal/agent"
+	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/store"
+	"log"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -153,5 +158,42 @@ func TestHubNextContextSurfacesStoreError(t *testing.T) {
 	cmds, err := h.NextContext(context.Background(), "host-1")
 	if !errors.Is(err, wantErr) || cmds != nil {
 		t.Fatalf("NextContext = (%+v, %v), want (nil, %v)", cmds, err, wantErr)
+	}
+}
+
+func TestIdleSleepStatusKeepsCommandOutputPrivate(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+	_, hub, id, caps := newInterleavingHub(t, "host")
+	beat := func(status string) string {
+		t.Helper()
+		caps.Labels = map[string]string{core.IdleSleepTag: status}
+		if err := hub.Heartbeat(t.Context(), agent.Heartbeat{HostID: id, Capabilities: caps}); err != nil {
+			t.Fatal(err)
+		}
+		h, err := hub.store.GetHost(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.SystemTags[core.IdleSleepTag]
+	}
+	for _, fixed := range []string{core.IdleSleepAllowed, "not supported without systemd"} {
+		if got := beat(fixed); got != fixed {
+			t.Errorf("%q became %q", fixed, got)
+		}
+	}
+	if logged.Len() != 0 {
+		t.Errorf("logged %s", &logged)
+	}
+	for _, raw := range []string{"the systemd version is unknown: exit status 1: 10.9.8.7", "odd output from 10.9.8.7"} {
+		logged.Reset()
+		if got := beat(raw); got == "" || strings.Contains(got, "10.9.8.7") {
+			t.Errorf("%q became %q", raw, got)
+		}
+		beat(raw)
+		if n := strings.Count(logged.String(), "10.9.8.7"); n != 1 {
+			t.Errorf("logged %d times: %s", n, &logged)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/agenthub"
 	"github.com/eutelic/runnerhub/internal/alertwebhook"
 	apihttp "github.com/eutelic/runnerhub/internal/api"
@@ -34,6 +35,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -54,13 +56,17 @@ func main() {
 	runSubcommand(os.Args[1:])
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Before the database is opened, so a refused upgrade leaves it as it was.
+	must(auth.CheckSecretLengths(os.Getenv))
+	must(checkAPIKeys(os.Getenv("RUNNERHUB_API_KEYS")))
+	enroll := mustEnv("RUNNERHUB_ENROLLMENT_TOKEN")
+	agentSecret := mustEnv("RUNNERHUB_AGENT_SECRET")
 	dbPath := env("RUNNERHUB_DB", "runnerhub.db")
 	backups := newBackups(dbPath)
+	historyRetention := historyRetentionEnv("RUNNERHUB_HISTORY_RETENTION_DAYS")
 	st, closeStore, err := openStore(ctx, dbPath, backups)
 	must(err)
 	defer closeStore()
-	enroll := mustEnv("RUNNERHUB_ENROLLMENT_TOKEN")
-	agentSecret := mustEnv("RUNNERHUB_AGENT_SECRET")
 	hub, err := agenthub.New(st, enroll, agentSecret)
 	must(err)
 	metrics := &telemetry.Metrics{}
@@ -74,7 +80,7 @@ func main() {
 		appIssuer = strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_ISSUER"))
 	}
 	clientSecret := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_CLIENT_SECRET"))
-	publicURL := strings.TrimSpace(os.Getenv("RUNNERHUB_PUBLIC_URL"))
+	publicURL := publicURLFrom(os.Getenv)
 	// An App created from the dashboard (GitHub App manifest flow) is used
 	// only when the environment configures none.
 	appDir := strings.TrimSpace(os.Getenv("RUNNERHUB_GITHUB_APP_DIR"))
@@ -114,7 +120,7 @@ func main() {
 	deployerRoot := env("RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT", "/data/deployer-bootstrap")
 	apiKeys, err := loadAPIKeys(os.Getenv, clientSecret, deployerRoot)
 	must(err)
-	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth, apiKeys)
+	authm, oidcClientCAs, oidcUnixSocket := buildAuthManager(grants, sessionAuth, apiKeys, publicURL)
 	if githubBrowser != nil {
 		githubBrowser.SetAdminAuthorizer(adminKeyAuthorizer(authm))
 		githubBrowser.SetAccessAuditor(apihttp.AuditGitHubAccess(st))
@@ -137,7 +143,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("RUNNERHUB_TRUSTED_PROXY_CIDRS: %v", err)
 	}
-	svc := &apihttp.Service{TrustedProxies: trustedProxies, Store: st, GitHub: gh, Catalog: catalog, GitHubAuth: githubBrowser, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: allowed, MaxResources: core.Resources{CPUMillis: 64000, MemoryBytes: 256 << 30}, RequirePinnedImages: boolEnv("RUNNERHUB_REQUIRE_PINNED_IMAGES", true), AllowPrivileged: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false)}, Metrics: metrics, Auth: authm, MCP: grants, Cache: cacheStore, Static: webui.Handler(), MachineBootstrap: machinebootstrap.SSH{}, MachineBootstrapURL: publicURL, MachineAgentImage: env("RUNNERHUB_MACHINE_AGENT_IMAGE", "ghcr.io/eutelic/runnerhub-agent:latest"), AgentUpdateTargetImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_IMAGE"), AgentUpdateTargetRevision: os.Getenv("RUNNERHUB_AGENT_UPDATE_REVISION"), AgentUpdateHelperImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_HELPER_IMAGE"), AgentUpdateEnabled: boolEnv("RUNNERHUB_AGENT_UPDATE_ENABLED", false), ControlPlaneRevision: version, DeployerBootstrap: deployerBootstrap}
+	svc := &apihttp.Service{TrustedProxies: trustedProxies, Exposure: &githubrunner.ExposureStatus{}, Store: st, GitHub: gh, Catalog: catalog, GitHubAuth: githubBrowser, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: allowed, MaxResources: core.Resources{CPUMillis: 64000, MemoryBytes: 256 << 30}, RequirePinnedImages: boolEnv("RUNNERHUB_REQUIRE_PINNED_IMAGES", true), AllowPrivileged: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false)}, Metrics: metrics, Auth: authm, MCP: grants, Cache: cacheStore, Static: webui.Handler(), MachineBootstrap: machinebootstrap.SSH{}, MachineBootstrapURL: publicURL, MachineAgentImage: env("RUNNERHUB_MACHINE_AGENT_IMAGE", "ghcr.io/eutelic/runnerhub-agent:latest"), AgentUpdateTargetImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_IMAGE"), AgentUpdateTargetRevision: os.Getenv("RUNNERHUB_AGENT_UPDATE_REVISION"), AgentUpdateHelperImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_HELPER_IMAGE"), AgentUpdateEnabled: boolEnv("RUNNERHUB_AGENT_UPDATE_ENABLED", false), ControlPlaneRevision: version, DeployerBootstrap: deployerBootstrap}
 	if appSetup != nil {
 		svc.GitHubAppSetup = appSetup
 	}
@@ -157,17 +163,29 @@ func main() {
 			}
 		}()
 	}
+	// Idle sleep must not suspend this machine. In a container this needs the
+	// host's machine-id file.
+	svc.MachineFingerprints = agent.CollectMachineFingerprints(os.DirFS("/"), agent.MachineFingerprintOptions{MachineIDFile: os.Getenv("RUNNERHUB_MACHINE_ID_FILE")}).Fingerprints
 	svc.WakeTimeout = durationEnv("RUNNERHUB_WAKE_TIMEOUT", core.DefaultWakeTimeout)
 	svc.AutoWakeCooldown = durationEnv("RUNNERHUB_AUTO_WAKE_COOLDOWN", core.DefaultAutoWakeCooldown)
+	svc.OwnerOnlyEnrollment, err = apihttp.ParseHostEnrollment(os.Getenv("RUNNERHUB_HOST_ENROLLMENT"))
+	must(err)
 	svc.AdmissionFairness = boolEnv("RUNNERHUB_ADMISSION_FAIRNESS", false)
+	svc.HistoryRetention = historyRetention
+	if boolEnv("RUNNERHUB_RUNNER_VERSION_CHECK", true) {
+		svc.RunnerVersionWatch = newRunnerVersionWatch(gh, dbPath)
+	}
 	hub.SetResultHandler(svc.HandleAgentResult)
 	// Deferred after st.Close, so it runs first.
 	defer startAlertWebhook(ctx, svc, st, publicURL)()
 	go svc.RunFleetAlertMonitor(ctx, time.Minute)
 	go svc.RunAutoWake(ctx)
+	go svc.RunIdleSleep(ctx)
+	go svc.RunRunnerVersionWatch(ctx)
 	go backups.Run(ctx, st)
 	go svc.RunWorkerQueueBackfill(ctx)
 	go svc.RunInstallationRecovery(ctx)
+	go svc.RunRepositoryIDBackfill(ctx)
 	if err := svc.RecoverAgentUpdates(ctx); err != nil {
 		log.Printf("agent update recovery could not inspect durable operations: %v", err)
 	}
@@ -177,6 +195,8 @@ func main() {
 		Progress:              ready.Loop("reconciler", reconcilerStallAfter),
 		Store:                 st,
 		GitHub:                gh,
+		Catalog:               catalog,
+		Exposure:              svc.Exposure,
 		Hub:                   hub,
 		Interval:              15 * time.Second,
 		HostLostAfter:         durationEnv("RUNNERHUB_HOST_LOST_AFTER", 0),
@@ -186,6 +206,7 @@ func main() {
 		DeleteResultMaxRows:   retentionCapEnv("RUNNERHUB_DELETE_RESULT_MAX_ROWS", store.DefaultDeleteResultMaxRows),
 
 		JobDiagnosticsRetention: retentionDaysEnv("RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS", 14),
+		HistoryRetention:        svc.HistoryRetention,
 	}
 	go func() {
 		if err := rec.Run(ctx); err != nil && ctx.Err() == nil {
@@ -228,6 +249,30 @@ func main() {
 	}
 }
 
+// newRunnerVersionWatch keeps GitHub's answers beside the database, so that a
+// restart does not repeat the daily requests.
+func newRunnerVersionWatch(gh githubrunner.Backend, dbPath string) *apihttp.RunnerVersionWatch {
+	watch := &apihttp.RunnerVersionWatch{EnterpriseServer: enterpriseServer(env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"))}
+	if schedules, ok := gh.(githubrunner.RunnerScheduleBackend); ok {
+		watch.Schedules = schedules
+	}
+	if dbPath != ":memory:" {
+		watch.StatePath = filepath.Join(filepath.Dir(dbPath), "runner-versions.json")
+	}
+	return watch
+}
+
+// enterpriseServer reports whether the API is neither github.com's nor that of
+// an enterprise in GitHub's cloud with its own ghe.com address.
+func enterpriseServer(apiURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil {
+		return true
+	}
+	host := strings.ToLower(u.Hostname())
+	return host != "api.github.com" && !strings.HasSuffix(host, ".ghe.com")
+}
+
 // serveAPI calls listening once nothing but serving is left to do. Reading the
 // certificate can stall, for example on a network filesystem, and no heartbeat
 // arrives meanwhile, so it comes first.
@@ -253,7 +298,7 @@ func serveAPI(server *http.Server, certFile, keyFile string, listening func()) e
 	return server.Serve(listener)
 }
 
-func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthenticator, apiKeys map[string]auth.Principal) (*auth.Manager, *x509.CertPool, string) {
+func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthenticator, apiKeys map[string]auth.Principal, publicURL string) (*auth.Manager, *x509.CertPool, string) {
 	trustOIDC := boolEnv("RUNNERHUB_TRUST_OIDC_HEADERS", false)
 	oidcUnixSocket := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_UNIX_SOCKET"))
 	oidcCAFile := strings.TrimSpace(os.Getenv("RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE"))
@@ -272,8 +317,23 @@ func buildAuthManager(grants *mcpaccess.Registry, sessionAuth auth.SessionAuthen
 		OIDCProxyClientCAs:   oidcClientCAs,
 		SessionAuthenticator: sessionAuth,
 		PairedAuthenticator:  newPairedAuthenticator(grants),
+		PublicURL:            publicURL,
 	})
+	if authm.LocalAdmin() {
+		log.Print("WARNING: no API key, GitHub sign-in or proxy sign-in is configured, so every program on this machine is an admin without a credential. Behind a reverse proxy, every visitor can be one too. Set RUNNERHUB_API_KEYS unless this is only for local development.")
+	}
 	return authm, oidcClientCAs, oidcUnixSocket
+}
+
+// checkAPIKeys refuses a RUNNERHUB_API_KEYS that is set but holds no key.
+// Without any key, loopback callers are trusted as admin, and a typo must not
+// turn that on. Compose passes an unset variable as "". A value of only spaces
+// is already refused by auth.CheckSecretLengths, which runs first.
+func checkAPIKeys(spec string) error {
+	if spec != "" && len(auth.ParseKeys(spec)) == 0 {
+		return errors.New("RUNNERHUB_API_KEYS names no usable key: each entry must be key:role or key:role:name, with the role admin, operator, viewer or scaler")
+	}
+	return nil
 }
 
 // loadAPIKeys parses the API keys and adds the optional metrics key, which must
@@ -360,6 +420,7 @@ func loadOIDCProxyClientCAs(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+// #nosec G703 -- the path comes only from the administrator's own setting, never from a request.
 func startOIDCProxyUnixListener(ctx context.Context, sockPath string, handler http.Handler) error {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0750); err != nil {
 		return fmt.Errorf("create OIDC proxy socket dir: %w", err)
@@ -415,7 +476,7 @@ func migrateLegacyRunnerPools(ctx context.Context, st *store.SQLite) error {
 				return err
 			}
 			_ = st.AppendAudit(ctx, core.AuditEvent{Actor: "system", Action: "migrate_runner_image", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: old + " -> " + next})
-			log.Printf("migrated pool %s from legacy moving runner image to immutable default", p.ID)
+			log.Printf("migrated pool %s to the current built-in runner image", p.ID)
 		}
 		byID[p.ID] = p
 	}
@@ -504,6 +565,15 @@ func retentionDaysEnv(k string, d int64) time.Duration {
 	}
 	return time.Duration(n) * 24 * time.Hour
 }
+
+// historyRetentionEnv returns zero or less if finished records are kept forever.
+func historyRetentionEnv(k string) time.Duration {
+	age := retentionDaysEnv(k, 0)
+	if err := store.CheckHistoryRetention(age); err != nil {
+		log.Fatalf("%s: %v", k, err)
+	}
+	return age
+}
 func retentionCapEnv(k string, d int) int {
 	v := strings.TrimSpace(os.Getenv(k))
 	if v == "" {
@@ -559,6 +629,26 @@ func adminKeyAuthorizer(authm *auth.Manager) func(string) bool {
 	}
 }
 
+// publicURLFrom returns RUNNERHUB_PUBLIC_URL without an empty or default port,
+// which browsers leave out of the Origin they send. The rest stays as written,
+// because GitHub compares the callback address with the registered one.
+func publicURLFrom(getenv func(string) string) string {
+	raw := strings.TrimSpace(getenv("RUNNERHUB_PUBLIC_URL"))
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	host := u.Host
+	if port := u.Port(); u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80" {
+		host = strings.TrimSuffix(host, port)
+	}
+	if host = strings.TrimSuffix(host, ":"); host == u.Host || host == "" {
+		return raw
+	}
+	u.Host = host
+	return u.String()
+}
+
 func newAppSetup(dir, publicURL, ownerFile string, authm *auth.Manager, stop func()) *githubappsetup.Manager {
 	m, err := githubappsetup.New(githubappsetup.Config{
 		Dir:       dir,
@@ -591,7 +681,7 @@ func noGitHubAppConfigured(values ...string) bool {
 func allowedImages() (map[string]struct{}, error) {
 	allowed := map[string]struct{}{}
 	for _, x := range strings.Split(env("RUNNERHUB_ALLOWED_IMAGES", images.DefaultRunnerImage), ",") {
-		if x = strings.TrimSpace(x); x != "" {
+		if x = images.ReplaceRetired(strings.TrimSpace(x)); x != "" {
 			allowed[x] = struct{}{}
 		}
 	}
@@ -627,6 +717,11 @@ func newGitHubBackend(issuer, slug string, savedKey []byte) (githubrunner.Backen
 // exits when it is only partially configured.
 func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDir string, dashboardApp bool, queueTokens githubauth.QueueTokenSource) *githubauth.Manager {
 	if clientSecret == "" && publicURL == "" {
+		return nil
+	}
+	if clientSecret == "" && boolEnv("RUNNERHUB_TRUST_OIDC_HEADERS", false) {
+		// Proxy sign-in needs the URL too, to recognize its own dashboard.
+		log.Print("GitHub sign-in is off because RUNNERHUB_GITHUB_CLIENT_SECRET is not set; people sign in through the proxy")
 		return nil
 	}
 	if clientID == "" || clientSecret == "" || slug == "" || publicURL == "" {

@@ -137,7 +137,7 @@ func (s *Service) renderPrometheus(ctx context.Context, now time.Time) (string, 
 	s.writeQueueMetrics(p, pools, workers, now)
 	writeWorkerMetrics(p, pools, workers, recent, now)
 	s.writeListenerMetrics(p, pools, now)
-	writeHostMetrics(p, hosts, workers)
+	writeHostMetrics(p, hosts, workers, now)
 	writeAlertMetrics(p, alerts)
 	s.writeProcessCounters(p)
 	return p.String(), nil
@@ -209,7 +209,7 @@ func writeWorkerMetrics(p *prometheusText, pools []core.RunnerPool, workers, rec
 	for _, w := range recent {
 		// As in fleet runtime health, a cleanup failure after a successful job
 		// is not a failed worker.
-		if w.FailedAt.IsZero() || w.FailedAt.Before(cutoff) || strings.EqualFold(w.JobResult, "success") || strings.EqualFold(w.JobResult, "succeeded") {
+		if !w.CountsAsFailed() || w.FailedAt.Before(cutoff) {
 			continue
 		}
 		phase := "startup"
@@ -240,7 +240,7 @@ func (s *Service) writeListenerMetrics(p *prometheusText, pools []core.RunnerPoo
 	}
 }
 
-func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worker) {
+func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worker, now time.Time) {
 	accounting := scheduler.SummarizeHosts(hosts, workers)
 	hosts = slices.DeleteFunc(slices.Clone(hosts), func(h core.Host) bool { return h.State == core.HostArchived })
 	p.family("runnerhub_host_state", "gauge", "1 for the current state of each host.")
@@ -255,7 +255,11 @@ func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worke
 	}
 	p.family("runnerhub_host_schedule_available", "gauge", "0 while the host's availability schedule or maintenance window keeps new work off it.")
 	for _, h := range hosts {
-		p.sample("runnerhub_host_schedule_available", oneIf(h.Unavailable == nil), "host_id", h.ID, "host", h.Name)
+		p.sample("runnerhub_host_schedule_available", oneIf(h.Unavailable == nil || h.Unavailable.Kind == core.UnavailableSleep), "host_id", h.ID, "host", h.Name)
+	}
+	p.family("runnerhub_host_sleeping", "gauge", "1 while the host is offline because RunnerHub put it to sleep.")
+	for _, h := range hosts {
+		p.sample("runnerhub_host_sleeping", oneIf(h.SleepState(now) == core.SleepSleeping), "host_id", h.ID, "host", h.Name)
 	}
 	for _, resource := range []struct {
 		name, help string

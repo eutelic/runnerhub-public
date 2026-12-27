@@ -2,15 +2,18 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	cachepkg "github.com/eutelic/runnerhub/internal/cache"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/fleet"
+	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 	"github.com/eutelic/runnerhub/internal/telemetry"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 )
 
@@ -50,11 +53,18 @@ func (s *Service) poolHealth(w http.ResponseWriter, r *http.Request) {
 	if len(demand) > 0 && !maintenance.Paused {
 		pools, err = s.Store.ListPools(r.Context())
 	}
-	status := warmStatus(p, pools, hosts, workers, demand, maintenance.Paused, now)
+	status := s.poolWarmStatus(r.Context(), p, pools, hosts, workers, demand, maintenance.Paused, now)
 	if err != nil {
 		status.WarmAllowed = false
 		status.WarmBlockedReason = "RunnerHub could not check competing pool demand"
+		status.WarmTarget, status.Adaptive = nil, nil
 	}
+	refusals, err := s.runnerRefusals(r.Context(), now)
+	if err != nil {
+		problem(w, 500, err)
+		return
+	}
+	applyRunnerRefusal(p, refusals, &health, &status, now)
 	writeJSON(w, 200, struct {
 		fleet.Health
 		poolWarmStatus
@@ -74,7 +84,7 @@ func (s *Service) runtimeHealth(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, err)
 		return
 	}
-	workers, err := s.Store.ListWorkers(r.Context())
+	workers, err := s.listPoolHistory(r.Context(), pools, 24*time.Hour)
 	if err != nil {
 		problem(w, 500, err)
 		return
@@ -91,11 +101,20 @@ func (s *Service) runtimeHealth(w http.ResponseWriter, r *http.Request) {
 		RoutingConflicts []string `json:"routingConflicts,omitempty"`
 		// These stay if the listener is too old to retire them.
 		OutdatedEgressWorkers []string `json:"outdatedEgressWorkers,omitempty"`
+		RepositoryNote        string   `json:"repositoryNote,omitempty"`
+		// Repositories of the pool by what GitHub says about their fork pull requests.
+		ForkWorkflows map[githubrunner.ForkWorkflows][]string `json:"forkWorkflows,omitempty"`
 	}
+	restricted := slices.ContainsFunc(pools, core.RunnerPool.RestrictsEgress)
 	out := make([]runtimeHealthView, 0, len(health))
 	for _, h := range health {
+		note := ""
+		if restricted { // Otherwise there is nothing to follow.
+			note = s.repositoryNote(byID[h.PoolID])
+		}
 		out = append(out, runtimeHealthView{RuntimeHealth: h, RoutingConflicts: poolRoutingConflicts(byID[h.PoolID], pools),
-			OutdatedEgressWorkers: outdatedEgressWorkers(byID[h.PoolID], workers)})
+			OutdatedEgressWorkers: outdatedEgressWorkers(byID[h.PoolID], workers), RepositoryNote: note,
+			ForkWorkflows: s.poolForkWorkflows(byID[h.PoolID])})
 	}
 	writeJSON(w, 200, out)
 }
@@ -186,7 +205,7 @@ func summarizePoolLatenciesAt(poolID string, workers []core.Worker, metrics *tel
 		RecentQueue: summarizeRecentPoolQueue(poolID, workers, now),
 	}
 }
-func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host, workers []core.Worker, now time.Time) map[string]any {
+func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host, workers, sizing []core.Worker, now time.Time) map[string]any {
 	capacity := scheduler.SummarizeCapacity(p, hosts, workers)
 	util := 0.0
 	if capacity.ActiveWorkers > 0 {
@@ -210,7 +229,7 @@ func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host
 	}
 	return map[string]any{
 		"current": p.MaxConcurrency, "recommended": recommended, "averageQueue": avgQueue.String(), "utilization": util,
-		"latencies": latencies, "capacity": capacity, "resourceSizing": cappedResourceRecommendation(p, workers, hosts), "autoTuneResources": p.AutoTuneResources,
+		"latencies": latencies, "capacity": capacity, "resourceSizing": cappedResourceRecommendation(p, sizing, hosts), "autoTuneResources": p.AutoTuneResources,
 	}
 }
 func (s *Service) poolRecommendation(w http.ResponseWriter, r *http.Request) {
@@ -219,26 +238,33 @@ func (s *Service) poolRecommendation(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, err)
 		return
 	}
-	workers, err := s.Store.ListWorkers(r.Context())
+	workers, err := s.listPoolHistory(r.Context(), []core.RunnerPool{p}, poolQueueWindow)
 	if err != nil {
 		problem(w, 500, err)
 		return
 	}
+	// Before listing the hosts: a slow read would make them look silent.
+	s.refreshWarmHistory(r.Context(), time.Now(), p)
 	hosts, err := s.Store.ListHosts(r.Context())
 	if err != nil {
 		problem(w, 500, err)
 		return
 	}
 	pools := []core.RunnerPool{p}
-	if p.MinIdle > 0 {
+	if p.WarmCeiling() > 0 {
 		pools, err = s.Store.ListPools(r.Context())
 		if err != nil {
 			problem(w, 500, err)
 			return
 		}
 	}
+	sizing, err := s.listSizingHistory(r.Context(), p)
+	if err != nil {
+		problem(w, 500, err)
+		return
+	}
 	compute := s.poolRecommendationView(r, pools, hosts, workers)
-	writeJSON(w, 200, compute(p))
+	writeJSON(w, 200, compute(p, sizing))
 }
 func (s *Service) poolRecommendationsAll(w http.ResponseWriter, r *http.Request) {
 	pools, err := s.Store.ListPools(r.Context())
@@ -246,11 +272,13 @@ func (s *Service) poolRecommendationsAll(w http.ResponseWriter, r *http.Request)
 		problem(w, http.StatusInternalServerError, err)
 		return
 	}
-	workers, err := s.Store.ListWorkers(r.Context())
+	workers, err := s.listPoolHistory(r.Context(), pools, poolQueueWindow)
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return
 	}
+	// Before listing the hosts: a slow read would make them look silent.
+	s.refreshWarmHistory(r.Context(), time.Now(), pools...)
 	hosts, err := s.Store.ListHosts(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
@@ -259,26 +287,36 @@ func (s *Service) poolRecommendationsAll(w http.ResponseWriter, r *http.Request)
 	compute := s.poolRecommendationView(r, pools, hosts, workers)
 	out := make(map[string]any, len(pools))
 	for _, p := range pools {
-		out[p.ID] = compute(p)
+		sizing, err := s.listSizingHistory(r.Context(), p)
+		if err != nil {
+			problem(w, http.StatusInternalServerError, err)
+			return
+		}
+		out[p.ID] = compute(p, sizing)
 	}
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Service) poolRecommendationView(r *http.Request, pools []core.RunnerPool, hosts []core.Host, workers []core.Worker) func(core.RunnerPool) map[string]any {
+func (s *Service) poolRecommendationView(r *http.Request, pools []core.RunnerPool, hosts []core.Host, workers []core.Worker) func(core.RunnerPool, []core.Worker) map[string]any {
 	now := time.Now().UTC()
 	demand := s.warmDemandSnapshot(now)
 	maintenance, maintenanceErr := s.maintenanceState(r.Context())
 	canEdit := s.canEditWarmSettings(r)
-	return func(p core.RunnerPool) map[string]any {
-		item := s.computePoolRecommendation(p, hosts, workers, now)
+	refusals := core.RunnerRefusals(workers, now)
+	return func(p core.RunnerPool, sizing []core.Worker) map[string]any {
+		item := s.computePoolRecommendation(p, hosts, workers, sizing, now)
 		item["canEditWarmSettings"] = canEdit
-		if p.MinIdle > 0 {
-			status := warmStatus(p, pools, hosts, workers, demand, maintenance.Paused, now)
+		item["admissionFairness"] = s.AdmissionFairness
+		if p.MinIdle > 0 || p.AdaptiveWarmMax > 0 {
+			status := s.poolWarmStatusFromMemory(p, pools, hosts, workers, demand, maintenance.Paused, now)
 			if maintenanceErr != nil {
 				status.WarmAllowed = false
 				status.WarmBlockedReason = "RunnerHub maintenance status unavailable"
+				status.WarmTarget, status.Adaptive = nil, nil
 			}
+			applyRunnerRefusal(p, refusals, &fleet.Health{}, &status, now)
 			item["warmStatus"] = status
+			item["warmUsage"] = summarizeWarmUsage(p.ID, workers, now)
 		}
 		return item
 	}
@@ -312,10 +350,16 @@ func (s *Service) versions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pools, _ := s.Store.ListPools(r.Context())
+	runners, err := s.runnerVersions(r.Context(), pools, hosts, time.Now().UTC())
+	if err != nil {
+		problem(w, 500, err)
+		return
+	}
 	writeJSON(w, 200, map[string]any{
-		"fleet":  fleet.Versions(hosts, workers),
-		"images": images.Inventory(pools, workers),
-		"agents": fleet.AgentVersions(hosts, s.ControlPlaneRevision, s.AgentUpdateTargetRevision),
+		"fleet":   fleet.Versions(hosts, workers),
+		"images":  images.Inventory(pools, workers),
+		"agents":  fleet.AgentVersions(hosts, s.ControlPlaneRevision, s.AgentUpdateTargetRevision),
+		"runners": runners,
 	})
 }
 func (s *Service) costEstimate(w http.ResponseWriter, r *http.Request) {
@@ -386,7 +430,7 @@ func (s *Service) authorizePoolWarmUpsert(r *http.Request, p core.RunnerPool) (c
 	if s.canEditWarmSettings(r) {
 		return before, exists, nil
 	}
-	if p.MinIdle != before.MinIdle || p.MaxIdleAgeSeconds != before.MaxIdleAgeSeconds {
+	if p.MinIdle != before.MinIdle || p.MaxIdleAgeSeconds != before.MaxIdleAgeSeconds || p.AdaptiveWarmMax != before.AdaptiveWarmMax {
 		return core.RunnerPool{}, false, errors.New("admin role required to update warm runner settings")
 	}
 	return before, exists, nil
@@ -399,6 +443,7 @@ func (s *Service) createPool(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &p) {
 		return
 	}
+	p.Image = images.ReplaceRetired(p.Image)
 	// Trusted organization pools need the owner session and shared-pool
 	// checks. Untrusted pools are always staged disabled and never register.
 	if p.Scope.Kind == core.ScopeOrganization && p.EffectiveTrust() != core.TrustUntrusted {
@@ -415,6 +460,18 @@ func (s *Service) createPool(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.keepPoolEgress(r, before, &p); err != nil {
 		problem(w, http.StatusForbidden, err)
+		return
+	}
+	// An omitted weight keeps the stored one: clients that predate it post
+	// the whole pool without it.
+	if p.AdmissionWeight == 0 {
+		p.AdmissionWeight = before.AdmissionWeight
+	} else if err := setAdmissionWeight(&p, p.AdmissionWeight); err != nil {
+		problem(w, 400, err)
+		return
+	}
+	if p.AdmissionTurnSize() != before.AdmissionTurnSize() && !s.canEditWarmSettings(r) {
+		problem(w, http.StatusForbidden, errAdmissionWeightAdmin)
 		return
 	}
 	if exists {
@@ -440,13 +497,14 @@ func (s *Service) createPool(w http.ResponseWriter, r *http.Request) {
 		problem(w, 409, err)
 		return
 	}
-	if !s.checkRepositoryPool(w, r, p, pools) {
+	notice, ok := s.checkRepositoryPool(w, r, &p, pools)
+	if !ok {
 		return
 	}
-	if err := s.Store.UpsertPool(r.Context(), p); err != nil {
+	if err := s.savePool(r.Context(), p); err != nil {
 		problem(w, 500, err)
 		return
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "create_pool", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: egressAuditDetail(p)})
-	writeJSON(w, 201, p)
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "create_pool", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: fmt.Sprintf("admissionWeight=%d ", p.AdmissionTurnSize()) + egressAuditDetail(p)})
+	writeJSON(w, 201, savedPool{p, notice})
 }

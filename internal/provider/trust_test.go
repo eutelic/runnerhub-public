@@ -55,6 +55,7 @@ func TestUntrustedPolicyOverrides(t *testing.T) {
 		"custom image":  func(p *core.RunnerPool) { p.Image = "custom" },
 		"tune":          func(p *core.RunnerPool) { p.AutoTuneResources = true },
 		"warm":          func(p *core.RunnerPool) { p.MinIdle = 1 },
+		"adaptive warm": func(p *core.RunnerPool) { p.AdaptiveWarmMax = 1 },
 		"label collision": func(p *core.RunnerPool) {
 			p.TrustClass = core.TrustTrusted
 			p.EgressPolicy = ""

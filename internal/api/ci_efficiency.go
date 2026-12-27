@@ -16,21 +16,24 @@ import (
 )
 
 type ciEfficiencyCoverage struct {
-	Optimizer                         map[string]ciOptimizerCoverage `json:"optimizer"`
-	ExecutionLedger                   bool                           `json:"executionLedger"`
-	WasteFindings                     bool                           `json:"wasteFindings"`
-	ExecutionJobs                     int                            `json:"executionJobs"`
-	QueueSamples                      int                            `json:"queueSamples"`
-	QueueCoveragePercent              float64                        `json:"queueCoveragePercent"`
-	ValidationIdentityJobs            int                            `json:"validationIdentityJobs"`
-	ValidationIdentityCoveragePercent float64                        `json:"validationIdentityCoveragePercent"`
-	ValidationExcludedJobs            int                            `json:"validationExcludedJobs"`
-	ValidationPendingJobs             int                            `json:"validationPendingJobs"`
-	ValidationExclusions              map[string]int                 `json:"validationExclusions,omitempty"`
-	FindingsWindowStart               *time.Time                     `json:"findingsWindowStart,omitempty"`
-	FindingsLookbackSeconds           int64                          `json:"findingsLookbackSeconds,omitempty"`
-	AnalysisWindowComplete            bool                           `json:"analysisWindowComplete"`
-	Detail                            string                         `json:"detail,omitempty"`
+	Optimizer       map[string]ciOptimizerCoverage `json:"optimizer"`
+	ExecutionLedger bool                           `json:"executionLedger"`
+	WasteFindings   bool                           `json:"wasteFindings"`
+	ExecutionJobs   int                            `json:"executionJobs"`
+	// EstimatedStartJobs are the ExecutionJobs whose start is an estimate. Their
+	// runtime counts, but their queue time does not.
+	EstimatedStartJobs                int            `json:"estimatedStartJobs,omitempty"`
+	QueueSamples                      int            `json:"queueSamples"`
+	QueueCoveragePercent              float64        `json:"queueCoveragePercent"`
+	ValidationIdentityJobs            int            `json:"validationIdentityJobs"`
+	ValidationIdentityCoveragePercent float64        `json:"validationIdentityCoveragePercent"`
+	ValidationExcludedJobs            int            `json:"validationExcludedJobs"`
+	ValidationPendingJobs             int            `json:"validationPendingJobs"`
+	ValidationExclusions              map[string]int `json:"validationExclusions,omitempty"`
+	FindingsWindowStart               *time.Time     `json:"findingsWindowStart,omitempty"`
+	FindingsLookbackSeconds           int64          `json:"findingsLookbackSeconds,omitempty"`
+	AnalysisWindowComplete            bool           `json:"analysisWindowComplete"`
+	Detail                            string         `json:"detail,omitempty"`
 	// Gaps names each blind spot in the analysis, blocking ones first, with
 	// the operator action that closes it.
 	Gaps []ciEfficiencyGap `json:"gaps,omitempty"`
@@ -101,6 +104,9 @@ type ciEfficiencyFindingDetail struct {
 	// CriticalPathUnavailable names why.
 	CriticalPathSavingsSeconds *float64 `json:"criticalPathSavingsSeconds,omitempty"`
 	CriticalPathUnavailable    string   `json:"criticalPathUnavailable,omitempty"`
+	// PatchAdvisoryID is the advisory whose patch addresses this finding.
+	PatchAdvisoryID  string `json:"patchAdvisoryId,omitempty"`
+	PatchUnavailable string `json:"patchUnavailable,omitempty"`
 }
 
 type ciEfficiencyExecutionPath struct {
@@ -138,13 +144,15 @@ type ciEfficiencyResponse struct {
 	Analyzer        ciEfficiencyAnalyzerStatus  `json:"analyzer"`
 	ExecutionPaths  *ciEfficiencyExecutionPaths `json:"executionPaths,omitempty"`
 	Findings        []ciEfficiencyFindingDetail `json:"findings,omitempty"`
-	// CriticalPath is the wall-clock counterpart of Waste.ProvablyAvoidable,
+	// CriticalPath is the execution critical path counterpart of Waste.ProvablyAvoidable,
 	// present only when workflow metadata is persisted.
 	CriticalPath *ciEfficiencyCriticalPath `json:"criticalPath,omitempty"`
 	// Workflows and Advisories are present only when workflow metadata is
 	// persisted; nil means static workflow analysis is unavailable.
 	Workflows  *ciEfficiencyWorkflowCoverage `json:"workflows,omitempty"`
 	Advisories []ciEfficiencyAdvisory        `json:"advisories,omitempty"`
+	// Realized compares runs before and after a fix that landed in the window.
+	Realized []ciRealizedSavings `json:"realizedSavings,omitempty"`
 	// Hotspots rank workflow jobs by measured runner time. They need no
 	// GitHub metadata, so they stay useful while coverage gaps are open.
 	Hotspots []ciEfficiencyHotspot `json:"hotspots,omitempty"`
@@ -255,6 +263,8 @@ func attachWorkflowEvidence(response *ciEfficiencyResponse, runs, coverageRuns [
 	coverage, latest := summarizeWorkflowCoverage(response.Repository, runs)
 	response.Workflows = coverage
 	response.Advisories = buildWorkflowAdvisories(response.Repository, latest, runs, response.Findings)
+	linkFindingPatches(response.Findings, response.Advisories, coverageRuns)
+	response.Realized = measureRealizedSavings(response.Repository, latest, runs, repoWorkers, response.Findings)
 	repoJobs := repositoryJobsInWindow(response.Repository, response.WindowStart, response.WindowEnd, repoWorkers)
 	// coverageRuns includes older runs re-run inside the window, so their
 	// jobs are not misreported as missing metadata.
@@ -335,6 +345,7 @@ func summarizeCIEfficiencyAtWithAnalyzer(repository, windowName string, window t
 	validationPendingJobs := 0
 	validationExclusions := map[string]int{}
 	counts := ciJobCoverageCounts{}
+	estimatedStarts := 0
 	queueFillCutoff := now.Add(-poolQueueWindow)
 	for _, entry := range repoJobs {
 		worker, job := entry.worker, entry.job
@@ -356,6 +367,13 @@ func summarizeCIEfficiencyAtWithAnalyzer(repository, windowName string, window t
 		}
 		if worker.Usage.Samples == 0 {
 			counts.missingUsage++
+		}
+		if worker.StartedAtEstimated {
+			estimatedStarts++
+		}
+		if hasEstimatedQueueStart(worker) {
+			counts.queueStartEstimated++
+			continue
 		}
 		started := queueStart(worker)
 		if worker.QueuedAt.IsZero() || started.IsZero() || started.Before(worker.QueuedAt) {
@@ -416,6 +434,7 @@ func summarizeCIEfficiencyAtWithAnalyzer(repository, windowName string, window t
 		Findings: details,
 		Hotspots: summarizeHotspots(repository, repoJobs, report.Total.RunnerSeconds),
 	}
+	response.Coverage.EstimatedStartJobs = estimatedStarts
 	response.Coverage.Gaps = buildJobCoverageGaps(repository, counts)
 	finalizeCIEfficiencyGaps(&response)
 	return response

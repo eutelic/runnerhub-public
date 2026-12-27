@@ -36,6 +36,11 @@ const (
 	// accessRecheckInterval bounds how long a granted session runs on an old
 	// membership answer, even if its GitHub token never needs a refresh.
 	accessRecheckInterval = 15 * time.Minute
+	// rateLimitPause is GitHub's minimum wait after a rate limit that does not
+	// say when to come back.
+	rateLimitPause = time.Minute
+	// grantProblemTimeout bounds how long listing grants waits for GitHub.
+	grantProblemTimeout = 5 * time.Second
 )
 
 // grantRoles are the roles a grant can carry. The scaler role is a machine
@@ -87,6 +92,10 @@ func (g AccessGrant) activeFor(owner ownerRecord) bool {
 type ListedGrant struct {
 	AccessGrant
 	Inactive bool `json:"inactive"`
+	// Problem says why GitHub may not confirm an organization's or team's
+	// memberships, usually because the App lacks Members: read. Until that is
+	// fixed the grant admits nobody.
+	Problem string `json:"problem,omitempty"`
 }
 
 // AccessEvent reports a sign-in, role change or ended session of a person
@@ -284,7 +293,7 @@ func (m *Manager) ownerSession(r *http.Request, requireCSRF bool) (session, owne
 
 // Grants lists the access grants for the owner, including inactive ones.
 func (m *Manager) Grants(r *http.Request) ([]ListedGrant, error) {
-	_, owner, err := m.ownerSession(r, false)
+	s, owner, err := m.ownerSession(r, false)
 	if err != nil {
 		return nil, err
 	}
@@ -294,10 +303,113 @@ func (m *Manager) Grants(r *http.Request) ([]ListedGrant, error) {
 		return nil, errGrantsUnreadable
 	}
 	out := make([]ListedGrant, 0, len(grants))
+	asked := false
+	var installations []Installation
+	var askErr error
 	for _, g := range grants {
-		out = append(out, ListedGrant{AccessGrant: g, Inactive: !g.activeFor(owner)})
+		l := ListedGrant{AccessGrant: g, Inactive: !g.activeFor(owner)}
+		if g.Kind != grantUser && !l.Inactive {
+			if !asked {
+				asked = true
+				// The list must stay usable, to remove a grant, while GitHub
+				// is slow.
+				ctx, cancel := context.WithTimeout(r.Context(), grantProblemTimeout)
+				installations, askErr = m.cachedInstallations(ctx, s)
+				cancel()
+			}
+			org, _, _ := strings.Cut(g.Name, "/")
+			if askErr != nil {
+				l.Problem = "RunnerHub could not ask GitHub whether the App may read the members of " + org + "."
+			} else {
+				l.Problem = membershipProblem(installations, g.organizationID(), org)
+			}
+		}
+		out = append(out, l)
 	}
 	return out, nil
+}
+
+// organizationID is the organization whose membership g depends on.
+func (g AccessGrant) organizationID() int64 {
+	if g.Kind == grantTeam {
+		return g.OrgID
+	}
+	return g.GitHubID
+}
+
+// membershipProblem explains why the App cannot read the members of an
+// organization, or returns "". It is advice for the owner, never a decision:
+// only GitHub's membership answers admit anyone. id is the organization's
+// GitHub ID, or zero to match by login.
+func membershipProblem(installations []Installation, id int64, org string) string {
+	for _, i := range installations {
+		if id > 0 && i.accountID != id || id == 0 && !strings.EqualFold(i.Account, org) {
+			continue
+		}
+		switch {
+		case i.suspended:
+			return "The GitHub App's installation on " + org + " is suspended, so GitHub can't confirm who is a member."
+		case i.PermissionsKnown && i.membersPermission != "read" && i.membersPermission != "write":
+			return "The GitHub App has no permission to read the members of " + org + ", so GitHub can't confirm who is a member. " +
+				"In the App's settings on GitHub, set the organization permission Members to Read-only, then accept the change on " + org + "'s installation page."
+		}
+		return ""
+	}
+	return "GitHub doesn't show you an installation of the App on " + org + ". If it isn't installed there, GitHub can't confirm who is a member."
+}
+
+// AdminAccess says whether a GitHub login still has admin access.
+type AdminAccess string
+
+const (
+	AdminAccessYes     AdminAccess = "yes"
+	AdminAccessNo      AdminAccess = "no"
+	AdminAccessUnknown AdminAccess = "unknown"
+)
+
+// AdminAccess returns, for the owner's session, a function that says whether a
+// login has admin access now. It uses only what RunnerHub has stored: with an
+// organization or team grant for admins, anyone without a session may be a
+// member, so the answer is unknown. Logins can be renamed, so it is a hint for
+// the owner and must not decide access.
+func (m *Manager) AdminAccess(r *http.Request) (func(login string) AdminAccess, error) {
+	_, owner, err := m.ownerSession(r, false)
+	if err != nil {
+		return nil, err
+	}
+	grants, err := m.readGrants()
+	if err != nil {
+		log.Printf("github auth: %v", err)
+		return nil, errGrantsUnreadable
+	}
+	known := map[string]bool{strings.ToLower(owner.Login): true}
+	admin := map[string]bool{}
+	otherwise := AdminAccessNo
+	for _, g := range grants {
+		if !g.activeFor(owner) || g.Role != "admin" {
+			continue
+		}
+		admin[g.ID] = true
+		if g.Kind == grantUser {
+			known[strings.ToLower(g.Name)] = true
+		} else {
+			otherwise = AdminAccessUnknown
+		}
+	}
+	now := time.Now()
+	m.mu.Lock()
+	for _, s := range m.sessions {
+		if admin[s.GrantID] && now.Before(s.ExpiresAt) {
+			known[strings.ToLower(s.Login)] = true
+		}
+	}
+	m.mu.Unlock()
+	return func(login string) AdminAccess {
+		if known[strings.ToLower(login)] {
+			return AdminAccessYes
+		}
+		return otherwise
+	}, nil
 }
 
 // AddGrant resolves name on GitHub with the owner's token and stores a grant.
@@ -320,7 +432,7 @@ func (m *Manager) AddGrant(r *http.Request, kind, name, role string) (AccessGran
 		return AccessGrant{}, err
 	}
 	g := AccessGrant{ID: id, Kind: kind, Name: name, Role: role, CreatedAt: time.Now().UTC(), CreatedBy: owner.Login, CreatedByID: owner.ID}
-	if err := m.resolveGrant(r.Context(), s.Token, &g); err != nil {
+	if err := m.resolveGrant(r.Context(), s, &g); err != nil {
 		return AccessGrant{}, err
 	}
 	if !validGrant(g) {
@@ -354,7 +466,8 @@ func (m *Manager) AddGrant(r *http.Request, kind, name, role string) (AccessGran
 // resolveGrant fills in GitHub's IDs and spelling for g.Name. For an
 // organization or team the call needs the same permission as the later
 // membership checks, so a grant that could never work is refused here.
-func (m *Manager) resolveGrant(ctx context.Context, token string, g *AccessGrant) error {
+func (m *Manager) resolveGrant(ctx context.Context, s session, g *AccessGrant) error {
+	token := s.Token
 	if g.Kind == grantUser {
 		var u githubUser
 		if err := m.apiGETCtx(ctx, token, "/users/"+g.Name, &u); err != nil {
@@ -366,11 +479,10 @@ func (m *Manager) resolveGrant(ctx context.Context, token string, g *AccessGrant
 		g.GitHubID, g.Name = u.ID, u.Login
 		return nil
 	}
-	const hint = "; check the name, that you are a member, and that the GitHub App is installed on the organization with the organization permission Members: read"
 	org, slug, _ := strings.Cut(g.Name, "/")
 	mem, err := m.orgMembership(ctx, token, org)
 	if err != nil {
-		return grantLookupError(err, "GitHub did not confirm your membership of "+org+hint)
+		return m.orgLookupError(ctx, s, err, org, "GitHub did not confirm your membership of "+org)
 	}
 	if !mem.active() {
 		return &GrantError{http.StatusBadRequest, "you are not an active member of " + org}
@@ -384,10 +496,37 @@ func (m *Manager) resolveGrant(ctx context.Context, token string, g *AccessGrant
 		Slug string `json:"slug"`
 	}
 	if err := m.apiGETCtx(ctx, token, "/orgs/"+mem.Organization.Login+"/teams/"+slug, &team); err != nil {
-		return grantLookupError(err, "GitHub did not return the team "+g.Name+hint)
+		return m.orgLookupError(ctx, s, err, org, "GitHub did not return the team "+g.Name)
 	}
 	g.GitHubID, g.OrgID, g.Name = team.ID, mem.Organization.ID, mem.Organization.Login+"/"+team.Slug
 	return nil
+}
+
+// orgLookupError is grantLookupError for an organization or team. A refusal
+// also says what is wrong with the App's installation, if RunnerHub can tell.
+func (m *Manager) orgLookupError(ctx context.Context, s session, err error, org, denied string) error {
+	out := grantLookupError(err, denied)
+	var refused *GrantError
+	if !errors.As(out, &refused) || refused.Status != http.StatusBadRequest {
+		return out
+	}
+	var api *githubAPIError
+	if errors.As(err, &api) && api.SSORequired {
+		refused.Detail += ". " + org + " requires SAML single sign-on: sign in at https://github.com/orgs/" + org + "/sso, then sign out of RunnerHub and sign in again"
+		return refused
+	}
+	// The owner may have just changed the installation on GitHub.
+	m.invalidateDiscovery(s)
+	ctx, cancel := context.WithTimeout(ctx, grantProblemTimeout)
+	defer cancel()
+	if installations, err := m.cachedInstallations(ctx, s); err == nil {
+		if problem := membershipProblem(installations, 0, org); problem != "" {
+			refused.Detail += ". " + strings.TrimSuffix(problem, ".")
+			return refused
+		}
+	}
+	refused.Detail += "; check the name, that you are a member, and that the GitHub App is installed on the organization with the organization permission Members: read"
+	return refused
 }
 
 func grantLookupError(err error, denied string) error {
@@ -514,6 +653,9 @@ func (m *Manager) grantAdmits(ctx context.Context, token string, g AccessGrant, 
 			Role  string `json:"role"`
 		}
 		err = m.apiGETCtx(ctx, token, fmt.Sprintf("/organizations/%d/team/%d/memberships/%s", g.OrgID, g.GitHubID, url.PathEscape(u.Login)), &mem)
+		// GitHub reports organization owners as maintainers. Its documentation
+		// does not say whether it does so for owners outside the team, who
+		// would then pass; they could add themselves to the team anyway.
 		admitted = mem.State == "active" && (mem.Role == "member" || mem.Role == "maintainer")
 	}
 	var api *githubAPIError
@@ -577,28 +719,41 @@ func (m *Manager) signInGrant(ctx context.Context, token string, u githubUser) (
 
 // checkedAt is the time to record for a membership answer asked at started.
 // uncertain is matchGrant's error beside a match: a higher grant could not be
-// verified, so the answer is aged to be asked again tokenRefreshBackoff from
-// now instead of after a full accessRecheckInterval. That pause runs from the
+// verified, so the answer is aged to be asked again after retryPause instead of
+// after a full accessRecheckInterval. That pause runs from the
 // end of the check: one that took as long as the pause must not be due again
 // the moment it is stored.
 func checkedAt(started time.Time, uncertain error) time.Time {
 	if uncertain != nil {
-		return time.Now().Add(tokenRefreshBackoff - accessRecheckInterval)
+		return time.Now().Add(retryPause(uncertain) - accessRecheckInterval)
 	}
 	return started
 }
 
 // retryPause is how long to wait before asking GitHub again after err: at
-// least tokenRefreshBackoff, and as long as a rate limit's Retry-After asks,
-// up to accessRecheckInterval.
+// least tokenRefreshBackoff and at most accessRecheckInterval. In between it
+// follows GitHub's rules for rate limits: wait for Retry-After, else until
+// X-RateLimit-Reset if no requests remain, else a minute.
 func retryPause(err error) time.Duration {
 	var api *githubAPIError
-	if errors.As(err, &api) {
-		if secs, perr := strconv.Atoi(strings.TrimSpace(api.RetryAfter)); perr == nil && secs > 0 {
-			return min(max(time.Duration(secs)*time.Second, tokenRefreshBackoff), accessRecheckInterval)
+	if !errors.As(err, &api) {
+		return tokenRefreshBackoff
+	}
+	pause := tokenRefreshBackoff
+	if secs, err := strconv.ParseInt(strings.TrimSpace(api.RetryAfter), 10, 32); err == nil && secs > 0 {
+		pause = time.Duration(secs) * time.Second
+	} else if api.rateLimited() {
+		pause = rateLimitPause
+		reset, err := strconv.ParseInt(strings.TrimSpace(api.RateReset), 10, 64)
+		if err == nil && strings.TrimSpace(api.RateRemaining) == "0" {
+			// Bound the value before converting it, so that it cannot overflow.
+			// Reset is in whole seconds: come back just after it.
+			now := time.Now().Unix()
+			reset = min(max(reset, now), now+int64(accessRecheckInterval/time.Second))
+			pause = time.Duration(reset-now+1) * time.Second
 		}
 	}
-	return tokenRefreshBackoff
+	return min(max(pause, tokenRefreshBackoff), accessRecheckInterval)
 }
 
 // mayRecover reports whether err leaves open what GitHub would say: a network

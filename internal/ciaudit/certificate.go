@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/eutelic/runnerhub/internal/core"
 )
 
 // ValidateValidationCertificate rejects incomplete certificate records before
@@ -47,7 +49,7 @@ func EquivalentValidationFinding(job JobExecution, identity ValidationIdentity, 
 	if err != nil || key != strings.TrimSpace(certificate.Key) {
 		return Finding{}, false
 	}
-	if !strings.EqualFold(strings.TrimSpace(certificate.Result), "success") {
+	if !core.ExplicitSuccess(certificate.Result) {
 		return Finding{}, false
 	}
 	if !certificate.CompletedAt.Before(job.StartedAt) {

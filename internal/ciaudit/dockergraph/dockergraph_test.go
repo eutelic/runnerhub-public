@@ -56,7 +56,8 @@ func TestRestrictedGraphRejectsUnmodeledInputs(t *testing.T) {
 		"ADD source /src", "COPY docs/*.md /docs/", "COPY --from=0 /out /out",
 		"COPY --from=build /out", "COPY source --from=build /out",
 		"RUN --mount=type=bind,source=. ls", "ONBUILD COPY source /src",
-		"FROM scratch AS Invalid", "COPY dir/../secret /src",
+		"FROM scratch AS Invalid", "COPY dir/../secret /src", "COPY /absolute /src",
+		"COPY a\u00a0b /src", "COPY a\vb /src", "COPY a\u2003b c /src", "\u00a0COPY a /src",
 	} {
 		t.Run(instruction, func(t *testing.T) {
 			if _, err := ParseRestricted("FROM scratch AS build\n" + instruction); err == nil {
@@ -101,5 +102,17 @@ func TestCopyContextRootWithTrailingSlash(t *testing.T) {
 	}
 	if !got["build"] || !got["final"] {
 		t.Fatalf("COPY ./ must invalidate build and final: %v", got)
+	}
+}
+
+func TestAbsoluteSourceInsideAnEarlierStage(t *testing.T) {
+	graph, err := ParseRestricted("FROM scratch AS build\nCOPY src/ /src/\nFROM scratch AS final\nCOPY --from=build /out/app /app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for changed, want := range map[string]bool{"src/main.go": true, "out/app": false} {
+		if got, err := graph.AffectedTargets([]string{changed}, "final"); err != nil || got["final"] != want {
+			t.Errorf("change to %s: got %v, %v", changed, got, err)
+		}
 	}
 }

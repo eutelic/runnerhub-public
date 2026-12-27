@@ -141,8 +141,8 @@ func (s *SQLite) archiveHost(ctx context.Context, id, targetID string, now time.
 		}
 	}
 
-	var pending int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent_commands WHERE host_id=? AND acked_at IS NULL", id).Scan(&pending); err != nil {
+	pending, err := countPendingCommands(ctx, tx, id)
+	if err != nil {
 		return core.Host{}, report, err
 	}
 	if pending > 0 {

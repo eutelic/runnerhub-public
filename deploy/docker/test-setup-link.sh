@@ -30,8 +30,8 @@ for caps in "" "--cap-drop=ALL --cap-add=CHOWN --cap-add=SETUID --cap-add=SETGID
     -e RUNNERHUB_DB=/data/runnerhub.db \
     -e RUNNERHUB_ENROLLMENT_TOKEN=test-enrollment-token \
     -e RUNNERHUB_AGENT_SECRET=test-agent-secret-012345678901234567890123456789 \
-    -e RUNNERHUB_ADMIN_KEY=test-admin \
-    -e RUNNERHUB_SCALESET_KEY=test-scaler \
+    -e RUNNERHUB_ADMIN_KEY=test-admin-key-0123 \
+    -e RUNNERHUB_SCALESET_KEY=test-scaler-key-0123 \
     -e RUNNERHUB_PUBLIC_URL=http://localhost:8080 \
     -e RUNNERHUB_GITHUB_APP_DIR=/data/github-app \
     -e RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=/dev/null \

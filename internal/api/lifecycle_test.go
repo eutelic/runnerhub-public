@@ -477,7 +477,7 @@ func TestScaleCompletionBeforeStartedRequiresAndPersistsMatchingJobIdentity(t *t
 		t.Fatal(err)
 	}
 	if got.State != core.WorkerCompleted || got.JobID != "5678" || got.WorkflowRunID != 1234 ||
-		got.Repository != "acme/app" || got.StartedAt.IsZero() == false || got.CompletedAt.IsZero() {
+		got.Repository != "acme/app" || !got.StartedAtEstimated || got.CompletedAt.IsZero() {
 		t.Fatalf("early terminal event did not preserve truthful lifecycle identity: %+v", got)
 	}
 }

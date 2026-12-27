@@ -243,3 +243,22 @@ func TestManualBrokerReconciliationChecksRESTURL(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileReplacesLateStart(t *testing.T) {
+	end := time.Now().UTC().Add(-47 * time.Hour).Truncate(time.Second)
+	job := githubrunner.WorkflowJob{ID: 100000000001, Name: "publish (agent, runnerhub-agent)", Status: "completed", Conclusion: "success",
+		RunnerName: "runnerhub-abc", StartedAt: end.Add(-5 * time.Minute), CompletedAt: end}
+	svc, st := makeReconciliationService(t, []githubrunner.WorkflowJob{job})
+	defer st.Close()
+	worker := busyReconcileWorker()
+	worker.StartedAt = end.Add(time.Hour)
+	if err := st.UpsertWorker(t.Context(), worker); err != nil {
+		t.Fatal(err)
+	}
+	if rr := postReconciliation(svc, "admin-key"); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rr.Code, rr.Body)
+	}
+	if got, err := st.GetWorker(t.Context(), worker.ID); err != nil || !got.StartedAt.Equal(job.StartedAt) || got.StartedAtEstimated || !got.CompletedAt.Equal(end) {
+		t.Errorf("start %v end %v (%v)", got.StartedAt, got.CompletedAt, err)
+	}
+}

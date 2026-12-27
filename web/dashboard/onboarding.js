@@ -35,14 +35,19 @@ function renderOnboardingChecklist(hosts,pools,statuses,installations,repos){
     {ok:connected.length>0,title:'Standard runner connected',help:connected.length+' connected runner pool(s)',href:'#repositories-section'},
     {ok:connected.some(pool=>readyIDs.has(pool.id)),title:'Scale-set listener ready',help:connected.filter(pool=>readyIDs.has(pool.id)).length+' of '+connected.length+' ready',href:'/diagnostics.html'}
   ];
+  // A null argument never loaded; say so instead of counting it as zero.
+  // In the order of checks; the session is known either way.
+  const unknown=[false,installations===null,hosts===null,repos===null,pools===null,pools===null||statuses===null];
+  checks.forEach((item,i)=>{if(unknown[i]){item.ok=false;item.help='Could not be loaded'}});
   const count=checks.filter(item=>item.ok).length;
+  const unchecked=unknown.filter(Boolean).length;
   const listenerReady=connected.some(pool=>readyIDs.has(pool.id));
   const stages=[
-    {ok:connected.length>0,label:'1. Connection requested',detail:connected.length>0?'Pool configured':'Not connected'},
-    {ok:listenerReady,label:'2. Listener ready',detail:listenerReady?'Scale-set online':'Waiting for listener'},
+    {ok:connected.length>0,label:'1. Connection requested',detail:pools===null?'Unknown':connected.length>0?'Pool configured':'Not connected'},
+    {ok:listenerReady,label:'2. Listener ready',detail:pools===null||statuses===null?'Unknown':listenerReady?'Scale-set online':'Waiting for listener'},
     {ok:Boolean(verifiedSmokeJob),label:'3. Smoke workflow succeeded',detail:verifiedSmokeJob?('Verified on '+verifiedSmokeJob.repository):'Not verified'}
   ];
-  container.innerHTML='<div class="quickstart-summary">'+count+' / '+checks.length+' preflight checks passed</div>'+
+  container.innerHTML='<div class="quickstart-summary">'+count+' / '+checks.length+' preflight checks passed'+(unchecked?' · '+unchecked+' could not be checked':'')+'</div>'+
     '<div class="quickstart-grid">'+checks.map(item=>
       '<a class="quickstart-item" href="'+item.href+'"><span class="'+(item.ok?'state-good':'state-warn')+'">'+
       (item.ok?'✓':'!')+'</span><span><strong>'+esc(item.title)+'</strong>'+
@@ -63,7 +68,7 @@ function populatePreflightRepositories(repos,pools){
       .map(p=>p.scope.owner+'/'+p.scope.repository)
   ])].sort((a,b)=>a.localeCompare(b));
   if(list)list.innerHTML=names.map(name=>'<option value="'+esc(name)+'"></option>').join('');
-  if(input&&!String(input.value||'').trim()&&Array.isArray(repos)){
+  if(input&&!String(input.value||'').trim()&&Array.isArray(repos)&&pools!==null){
     const connected=new Set((Array.isArray(pools)?pools:[])
       .filter(p=>p?.scope?.kind==='repository'&&Number(p.githubInstallationId)>0&&isStandardPool(p))
       .map(p=>(p.scope.owner+'/'+p.scope.repository).toLowerCase()));
@@ -237,11 +242,39 @@ function renderOnboardingPreflightResults(result){
     ? '<div class="preflight-block"><div class="muted small">'+limitations.map(item=>esc(item)).join(' ')+'</div></div>'
     : '';
 
-  container.innerHTML=summary+ghBlock+
+  container.innerHTML=summary+ghBlock+renderConnectionOptions(result)+
     '<div class="preflight-block"><h4>Label routing for '+esc(result?.repository||'')+'</h4>'+routesHtml+'</div>'+
     (profilesHtml?'<div class="preflight-block"><h4>Preset capabilities</h4>'+profilesHtml+'</div>':'')+
     '<div class="preflight-block"><h4>Host capability checks</h4>'+hostsHtml+'</div>'+
     fixesHtml+limitationsHtml;
+}
+
+const CONNECTION_KINDS=['shared-standard','shared-publisher','dedicated'];
+
+function renderConnectionOptions(result){
+  const options=(Array.isArray(result?.connectionOptions)?result.connectionOptions:[]).filter(o=>CONNECTION_KINDS.includes(o?.kind));
+  if(!options.length)return '';
+  return '<div class="preflight-block"><h4>How to connect this repository</h4><div class="preflight-profiles">'+options.map(o=>{
+    const badge=o.connected?'<span class="badge">connected</span>':o.recommended?'<span class="badge">recommended</span>'
+      :o.available?'<span class="badge neutral">available</span>':'<span class="badge warn">not available</span>';
+    return '<div class="preflight-profile-card"><div class="preflight-profile-head"><strong>'+esc(o.title)+'</strong> '+badge+'</div>'+
+      '<div class="muted small"><code>'+esc('runs-on: '+JSON.stringify(o.label))+'</code>'+(o.poolName?' · '+esc(o.poolName):'')+'</div>'+
+      '<div class="muted small">'+esc(o.detail)+'</div>'+
+      (o.available&&!o.connected?'<button type="button" class="secondary compact" data-connection-kind="'+esc(o.kind)+'">Choose</button>':'')+'</div>';
+  }).join('')+'</div></div>';
+}
+
+// Choosing only fills in the matching form; nothing is saved here.
+function chooseConnection(kind){
+  const option=(lastOnboardingPreflight?.connectionOptions||[]).find(o=>o.kind===kind&&o.available);
+  if(!option)return;
+  if(kind==='dedicated'){
+    document.getElementById('preflight-profile').value='standard';
+    applyOnboardingPreflightPreset();
+    message('Dedicated repository pool selected. Run the preflight check again, then create the pool.');
+    return;
+  }
+  prefillOrganizationPool(lastOnboardingPreflight.repository,option);
 }
 
 async function runOnboardingPreflight(){
@@ -296,7 +329,7 @@ async function applyOnboardingPreflightPool(){
   let saved;
   try{
     if(label==='runnerhub'&&payload.isolation==='container-trusted'&&!(payload.tags||[]).length){
-      await j('/api/v1/github/connect',{
+      saved=await j('/api/v1/github/connect',{
         method:'POST',
         headers:{'content-type':'application/json'},
         body:JSON.stringify({
@@ -309,7 +342,7 @@ async function applyOnboardingPreflightPool(){
         })
       });
     }else if(label==='runnerhub-publisher'){
-      await j('/api/v1/github/publisher',{
+      saved=await j('/api/v1/github/publisher',{
         method:'POST',
         headers:{'content-type':'application/json'},
         body:JSON.stringify({
@@ -338,7 +371,9 @@ async function applyOnboardingPreflightPool(){
     }
     const repo=lastOnboardingPreflight.repository;
     message('Pool '+label+' configured for '+repo+'. '+(saved?.notice?saved.notice+'. ':'')+'Wait for listener readiness, then run a smoke workflow.','success');
+    const epoch=pageEpoch;
     await refresh();
+    if(epoch!==pageEpoch)return; // Someone else may be looking now.
     const container=document.getElementById('onboarding-preflight-results');
     if(container){
       const notice='<div class="status-message success"><strong>Connection requested:</strong> Pool <code>'+esc(label)+

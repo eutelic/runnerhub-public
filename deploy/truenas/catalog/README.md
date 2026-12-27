@@ -9,8 +9,8 @@ deployment:
 - the agent provider is fixed to `docker`;
 - the TrueNAS `midclt` provider and middleware API access are not used;
 - privileged worker/DinD mode is not exposed;
-- the GitHub App is created from the RunnerHub dashboard by default, using the
-  generated admin key; credentials of an existing App can instead be entered as
+- the GitHub App is created from the RunnerHub dashboard by default, using a
+  one-time setup link; credentials of an existing App can instead be entered as
   masked form values, which the short-lived bootstrap container materializes
   into the app's private secrets storage;
 - control and scale-set containers get only `CHOWN`, `SETGID` and `SETUID`.
@@ -20,22 +20,91 @@ deployment:
   socket;
 - runtime images use a versioned RunnerHub release tag rather than `latest`.
 
-Before upstream submission:
+## Using the catalog app
 
-1. Publish the RunnerHub source repository and select an open-source license.
-2. Publish a signed/annotated RunnerHub release (the initial overlay targets
-   `v0.1.0`) and make all referenced GHCR images anonymously pullable.
-3. Replace every RunnerHub image tag in `ix_values.yaml` with the release tag
-   plus its immutable `@sha256:...` digest.
-4. Copy `ix-dev/community/runnerhub` into a fork of `truenas/apps`.
-5. Run the upstream app CI/copy-lib tooling so `templates/library`, generated
-   metadata, and the current library hash are refreshed.
-6. Run the upstream port validator again. Port assignments change often, so
-   recheck the full upstream catalog right before submission. The staged default
-   is 30694, last validated on December 22, 2026. It applies only to new catalog
-   installations; existing TrueNAS Custom Apps retain their configured port.
-7. Add the final icon/screenshots through the TrueNAS media workflow.
-8. Open the required TrueNAS Apps issue, then the app-addition pull request.
+### Before installing
+
+Decide on the public URL you will use to open RunnerHub. Use an HTTPS address
+behind a TLS reverse proxy: setup and sign-in send the admin key and session
+cookies to it. Use plain HTTP only over an encrypted network such as a VPN.
+
+RunnerHub can create
+its GitHub App for you after installation (Create From Dashboard, the default).
+
+To use a GitHub App you already created, choose Use Existing App and have its
+numeric App ID, client ID, slug, client secret and private key ready. The client
+secret and private key are private install-form fields. RunnerHub's one-shot
+bootstrap service writes them into the app's private persistent secret storage;
+the long-running services consume the materialized secret files. Anyone who can
+inspect containers on the host can still read the values from the stopped
+bootstrap container's environment.
+
+Switching from Use Existing App to Create From Dashboard leaves the old
+github-app.pem and github-client-secret files in Secrets Storage, unused. Delete
+them there and revoke them on GitHub if you no longer need that App.
+
+### Docker access and security boundary
+
+RunnerHub's trusted agent mounts /var/run/docker.sock so it can create,
+inspect, and remove ephemeral GitHub Actions worker containers.
+
+**Access to the Docker socket is root-equivalent access to the TrueNAS host.**
+Install RunnerHub only if you intend to grant the application that authority.
+
+The host Docker socket is not mounted into GitHub Actions workflow containers.
+The catalog package also forces privileged-worker support off, so the optional
+Docker-in-Docker publisher mode available in advanced/custom RunnerHub
+deployments is not part of the Community catalog edition.
+
+### TrueNAS-specific restrictions
+
+The Community catalog package is deliberately narrower than RunnerHub's custom
+TrueNAS deployment:
+
+The provider is fixed to Docker, without TrueNAS middleware or midclt
+access, self-redeployment integration, or privileged/DinD workers. Storage,
+port, and resource configuration use standard TrueNAS app template helpers.
+
+These restrictions keep the catalog package independent of the TrueNAS
+management API while preserving normal trusted-container GitHub Actions jobs.
+
+### After installing
+
+With Create From Dashboard, open a shell in the runnerhub-control container and
+run `runnerhub-setup-link`. Open the printed link and follow the steps on GitHub.
+The link works for an hour; whoever opens it first can take over this RunnerHub.
+
+Always open RunnerHub at the public URL you configured: GitHub sends you back to
+that address. Sign in with GitHub. Install or select the
+RunnerHub GitHub App installation, choose repositories to manage, and connect
+a repository. To run a workflow, set its runs-on label to runnerhub.
+
+No repository connection is required for the app itself to remain healthy.
+
+### Prometheus metrics
+
+To monitor RunnerHub with Prometheus, set Prometheus Metrics Key to a new random
+key and scrape /api/v1/metrics/prometheus on the web port with that key as the
+bearer token. The key can read RunnerHub but change nothing. Anyone who can
+inspect containers on the host can read it from the control container's
+environment. Leave the field blank to add no key.
+
+## Before upstream submission
+
+1. Publish the `vX.Y.Z` release as `docs/RELEASE.md` describes
+   and check that all four catalog images pull without credentials. The staged
+   package names `v0.1.0`.
+2. Add each release image's `@sha256:...` digest to its tag in `ix_values.yaml`,
+   and set `app_version` in `app.yaml` to the same tag.
+3. Set `date_added` to the day of the pull request, and `lib_version` to the
+   newest library upstream, with its hash from `library/hashes.yaml`.
+4. Run the upstream port validator. The staged default is 30694, last validated
+   on December 26, 2026.
+5. Test a fresh install, restart and upgrade on TrueNAS, with a real GitHub App
+   and a real job.
+6. Open the app request issue, then the app addition pull request. Copy only
+   `ix-dev/community/runnerhub` into the fork. The upstream scripts generate
+   `templates/library`; it is not committed.
 
 Do not submit the catalog overlay while it references unpublished or private
 artifacts.

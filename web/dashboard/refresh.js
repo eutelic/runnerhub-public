@@ -3,23 +3,26 @@
 // the GitHub sign-in button otherwise lives only on the Repositories page.
 function signInPrompt(text,prominent=false){
   const setup=!auth.enabled&&typeof auth.setupUrl==='string'&&auth.setupUrl.startsWith('/setup/');
-  const action=auth.enabled
+  const action=auth.expired
+    ? '<a class="button'+(prominent?'':' secondary compact')+'" href="/">Reload</a>'
+    : auth.enabled
     ? '<a class="button'+(prominent?'':' secondary compact')+'" href="/auth/github/login">Sign in with GitHub</a>'
     : setup
     ? '<a class="button'+(prominent?'':' secondary compact')+'" href="'+esc(auth.setupUrl)+'">Connect GitHub</a>'
-    : '<a class="button secondary'+(prominent?'':' compact')+'" href="#repositories-section">Use an API token</a>';
+    : '<a class="button secondary'+(prominent?'':' compact')+'" data-use-token href="#repositories-section">Use an API token</a>';
   return '<div class="sign-in-prompt"><span class="muted">'+esc(text)+'</span>'+action+'</div>';
 }
 
 // j() sends the bearer token whenever one is entered, even alongside a GitHub
 // session, so the effective credential is both. Keying on both keeps cached
 // sections from one credential out of another credential's dashboard.
+// The person comes first and what they may see second: see dashboardPerson.
 function currentDashboardIdentity(){
-  const parts=[];
-  if(auth.authenticated)parts.push('github:'+String(auth.user||''));
-  if(els.token.value)parts.push('token:'+els.token.value);
-  return parts.length?parts.join('|'):'signed-out';
+  if(!canUseAPI())return JSON.stringify(['signed-out']);
+  const {via,user,role,owner}=auth.access||{};
+  return JSON.stringify([['github',auth.authenticated&&auth.user,'token',apiKey(),'as',via,user].join(':'),role,owner]);
 }
+function dashboardPerson(identity){return identity&&JSON.parse(identity)[0]}
 
 // The public source of the running version. Published images report the full
 // commit ID, which the public export tags as source-<commit>. Any other version
@@ -36,11 +39,41 @@ function renderSourceLink(versions){
   if(els.sourceLink)els.sourceLink.href=sourceURL(versions?.agents?.controlPlaneRevision);
 }
 
+// Nothing is known about the sign-in yet, which is not the same as signed out.
+function renderUnknownDashboard(){
+  // Start from the signed-out page, which holds no fetched data.
+  renderSignedOutDashboard();
+  els.deployerStatus.innerHTML=unavailable('Deployer status');
+  if(els.deployerAppsList)els.deployerAppsList.textContent='';
+  els.fleetOverview.innerHTML=unavailable('Fleet health');
+  els.hosts.innerHTML=unavailable('Hosts');
+  els.pools.innerHTML=unavailable('Pools');
+  els.activeRunners.innerHTML=els.workers.innerHTML=unavailable('Runners');
+  els.audit.innerHTML=unavailable('Audit events');
+  els.ciEfficiency.innerHTML=unavailable('CI efficiency');
+  if(els.queueLatency)els.queueLatency.innerHTML=unavailable('Queue latency');
+  els.authstatus.textContent='Sign-in status could not be checked.';
+  els.dataFreshness.textContent='Refresh failed';
+}
+
+function fmtClock(at){
+  return new Date(at).toLocaleTimeString([],{hour:'numeric',minute:'2-digit',second:'2-digit'});
+}
+
+// The header's claim about age must hold for the oldest list still on screen.
+function freshnessText(failedReads,partial,now=Date.now()){
+  const core=['hosts','pools','workers'];
+  const stale=core.filter(key=>failedReads.has(key)&&loaded(key)).map(key=>snapshotAt[key]);
+  const from=stale.length?'data from '+fmtClock(Math.min(...stale)):'';
+  if(core.every(key=>failedReads.has(key)))return 'Refresh failed'+(from?' · '+from:'');
+  return (partial?'Partial update · ':'Updated · ')+(from||fmtClock(now));
+}
+
 function renderSignedOutDashboard(){
   renderSourceLink(null);
   els.hosts.innerHTML=els.pools.innerHTML=els.activeRunners.innerHTML=els.workers.innerHTML=els.audit.innerHTML=els.ciEfficiency.innerHTML=signInPrompt('Sign in to view.');
   if(els.queueLatency)els.queueLatency.innerHTML=signInPrompt('Sign in to view.');
-  els.fleetOverview.innerHTML='<div class="empty sign-in-empty">'+signInPrompt('Sign in to view your runner fleet.',true)+'</div>';
+  els.fleetOverview.innerHTML='<div class="empty sign-in-empty">'+signInPrompt(auth.expired||'Sign in to view your runner fleet.',true)+'</div>';
   const alerts=document.getElementById('fleet-alerts');
   if(alerts)alerts.innerHTML='';
   resetFleetAlertState();
@@ -55,7 +88,27 @@ function renderSignedOutDashboard(){
   renderGitHubQueue();
   els.repos.innerHTML='';
   renderAccessGrants(null);
+  renderMachineBootstrap();
   els.dataFreshness.textContent='Sign in required';
+}
+
+// A list that never loaded is unknown, not empty.
+function loaded(...keys){return keys.every(key=>Object.hasOwn(snapshot,key))}
+function unavailable(what){
+  return '<div class="empty">'+esc(what)+' could not be loaded. RunnerHub retries while Auto-refresh is on.</div>';
+}
+
+// "hosts, pools: Failed to fetch" rather than the same message once per list.
+function refreshErrorText(errors){
+  const groups=new Map();
+  for(const error of errors){
+    const [,key='',reason=error]=/^([A-Za-z]+): ([\s\S]*)$/.exec(error)||[];
+    groups.set(reason,[...(groups.get(reason)||[]),key]);
+  }
+  return [...groups].map(([reason,keys])=>{
+    const names=keys.filter(Boolean).join(', ');
+    return (names?names+': ':'')+reason.slice(0,200);
+  }).join(' · ');
 }
 
 async function refresh(force=false){
@@ -69,6 +122,7 @@ async function refresh(force=false){
   }
   refreshInFlight=true;
   const generation=++refreshGeneration;
+  const hides=pageHides;
   const cycleController=typeof AbortController==='function'?new AbortController():null;
   activeRefreshController=cycleController;
   if(els.refreshNow)els.refreshNow.disabled=true;
@@ -77,29 +131,71 @@ async function refresh(force=false){
     const requestOpts=cycleController?{signal:cycleController.signal}:{};
     if(!authLoadedAt||force||Date.now()-authLoadedAt>60000)await loadAuth(requestOpts);
     if(generation!==refreshGeneration)return;
-    const canAPI=auth.authenticated||Boolean(els.token.value);
-    const identity=currentDashboardIdentity();
-    if(identity!==dashboardIdentity){
-      dashboardIdentity=identity;
-      clearDashboardSnapshot();
+    const known=Boolean(authLoadedAt||auth.expired);
+    if(pageHidden&&(hides!==pageHides||!known)){
+      if(authErrorText)explainHiddenPage('This page stays hidden until your sign-in can be checked. '+authErrorText+' Trying again every 10 seconds.');
+      if(els.dataFreshness)els.dataFreshness.textContent='Refresh failed';
+      return;
     }
+    renderAccess();
+    const canAPI=canUseAPI();
+    const identity=currentDashboardIdentity();
+    signedOut=!canAPI;
+    if(identity!==dashboardIdentity){
+      const first=!dashboardIdentity;
+      const samePerson=dashboardPerson(identity)===dashboardPerson(dashboardIdentity);
+      dashboardIdentity=identity;
+      if(samePerson){
+        // Another role. Everything is read again, and refused if it has to be.
+        clearDashboardData();
+        document.getElementById('history-results').innerHTML='';
+        document.getElementById('history-count').textContent='';
+        updateHistoryFilterSuggestions();
+      // Data that arrived before the first status is this visitor's own.
+      }else if(pageHasData&&(signedOut||!first))forgetPage();
+      else clearDashboardSnapshot();
+      if(known){
+        const {via,user}=auth.access||{};
+        updateVisit(!canAPI?'':via?via+':'+user:auth.authenticated?'github:'+auth.user:'');
+      }
+      if(signedOut)tidySignedOutPage();
+      else{
+        renderMachineBootstrap();
+        void refreshMachineOperation();
+        void refreshRecentOperations();
+      }
+    }
+    if(pageHidden)showPage();
     activeRefreshIdentity=identity;
     const cycleEpoch=snapshotGeneration;
     const isCurrent=()=>generation===refreshGeneration&&cycleEpoch===snapshotGeneration&&
       currentDashboardIdentity()===identity;
     if(!canAPI){
-      renderSignedOutDashboard();
+      if(authKnown)renderSignedOutDashboard();
+      else renderUnknownDashboard();
       clearDashboardSnapshot();
       return;
     }
     const coreErrors=[];
+    let tokenRejected=false;
+    const failedReads=new Set();
     const collect=async(key,url,fallback)=>{
       try{
-        const data=await j(url,requestOpts);
-        if(isCurrent())snapshot[key]=data;
+        let data=await j(url,requestOpts);
+        // The server can answer null for an empty list; null otherwise means never loaded.
+        if(data===null&&Array.isArray(fallback))data=[];
+        if(isCurrent()){snapshot[key]=data;snapshotAt[key]=Date.now()}
         return data;
       }catch(e){
+        // Viewers and operators are refused this one by design.
+        if(key==='deployer'&&e?.status===403&&/requires admin access/.test(e.message)){
+          if(isCurrent())delete snapshot[key];
+          return {available:false,adminOnly:true,detail:'Deployer configuration requires admin access.'};
+        }
         if(e?.status===401)authLoadedAt=0;
+        // These two are answered for the GitHub session, not for the token.
+        if(e?.status===401&&apiKey()&&key!=='repos'&&key!=='installations')tokenRejected=true;
+        failedReads.add(key);
         if(isCurrent())coreErrors.push(key+': '+String(e.message||e));
         // A denied read must not keep showing data fetched with other access.
         if(e?.status===401||e?.status===403){
@@ -118,7 +214,7 @@ async function refresh(force=false){
     const runtimeP=collect('runtime','/api/v1/runtime-health',[]);
     const fleetAlertsP=collect('fleetAlerts','/api/v1/fleet-alerts',[]);
     const alertDeliveryP=collect('alertDelivery','/api/v1/fleet-alert-delivery',null);
-    const deployerP=collect('deployer','/api/v1/deployer/status',{available:false,detail:'Not available'});
+    const deployerP=collect('deployer','/api/v1/deployer/status',{available:false,detail:'Deployer status could not be loaded.'});
     const maintenanceP=collect('maintenance','/api/v1/maintenance',{paused:false,activeWorkers:0,phase:'unknown'});
     const versionsP=collect('versions','/api/v1/fleet/versions',null);
 
@@ -141,31 +237,47 @@ async function refresh(force=false){
       .then(([h,p,w,progress,statuses,runtimeHealth,versions])=>{
         if(!isCurrent())return;
         renderSourceLink(versions);
+        if(!loaded('scalesets'))statuses=null;
+        if(!loaded('runtime'))runtimeHealth=null;
         fleetCoreData={h,p,w,progress,statuses,runtimeHealth};
         const poolByID=new Map((p||[]).map(x=>[x.id,x]));
         const hostByID=new Map((h||[]).map(x=>[x.id,x]));
         const progressByWorker=new Map((progress||[]).map(x=>[x.workerId,x]));
-        renderFleetOverview(h,p,w,statuses,runtimeHealth,progress,recommendationCache.value);
+        if(loaded('hosts','pools','workers'))renderFleetOverview(h,p,w,statuses,runtimeHealth,progress,recommendationCache.value);
+        else els.fleetOverview.innerHTML=unavailable('Fleet health');
         renderDeployerPortHosts(h);
-        renderHosts(h,w,poolByID);
-        renderPools(p,statuses,runtimeHealth,recommendationCache.value,h,w,progress);
-        renderActiveRunners(w,poolByID,hostByID,progressByWorker);
+        if(loaded('hosts'))renderHosts(h,w,poolByID);
+        else els.hosts.innerHTML=unavailable('Hosts');
+        if(loaded('pools'))renderPools(p,statuses,runtimeHealth,recommendationCache.value,h,w,progress);
+        else els.pools.innerHTML=unavailable('Pools');
         renderGitHubQueue();
-        renderWorkers(w,poolByID);
-        if(efficiencyCache.at)renderCIEfficiency(efficiencyCache.value);
+        if(loaded('workers')){
+          renderActiveRunners(w,poolByID,hostByID,progressByWorker);
+          renderWorkers(w,poolByID);
+        }else{
+          els.activeRunners.innerHTML=els.workers.innerHTML=unavailable('Runners');
+          els.activeRunnerSummary.textContent=els.workerSummary.textContent='';
+        }
+        if(efficiencyCache.at&&loaded('pools'))renderCIEfficiency(efficiencyCache.value);
         if(latencyCache.at)renderQueueLatency(latencyCache.value,latencyCache.error);
         return fleetCoreData;
       });
 
     const fleetAlertsDone=fleetAlertsP.then(fleetAlerts=>{
       if(!isCurrent())return;
-      renderPersistentFleetAlerts(fleetAlerts);
+      // Without a first successful read, "no alerts" would be a guess.
+      if(loaded('fleetAlerts')){renderPersistentFleetAlerts(fleetAlerts);return}
+      // Never loaded, or access was refused: old alerts and their buttons must go.
+      const alerts=document.getElementById('fleet-alerts');
+      if(alerts)alerts.innerHTML='';
+      resetFleetAlertState();
     });
 
     const alertDeliveryDone=alertDeliveryP.then(status=>{if(isCurrent())renderAlertDelivery(status)});
 
     const auditDone=auditP.then(a=>{
       if(!isCurrent())return;
+      if(!loaded('audit')){els.audit.innerHTML=unavailable('Audit events');return}
       renderPreservingTableScroll(els.audit,tab(a,[
         ['When',x=>fmtTime(x.createdAt)],
         ['Who',x=>x.actor||''],
@@ -183,15 +295,27 @@ async function refresh(force=false){
     const reposDone=Promise.all([hostsP,poolsP,scalesetsP,runtimeP,inventoryDone])
       .then(([h,p,statuses,runtimeHealth,[repos,installations]])=>{
         if(!isCurrent())return;
-        renderOnboardingChecklist(h,p,statuses,installations,repos);
+        // null marks a list that never loaded, so it is not counted as zero.
+        const known=(key,value)=>loaded(key)?value:null;
+        const inventory=(key,value)=>auth.authenticated?known(key,value):value;
+        h=known('hosts',h);
+        statuses=known('scalesets',statuses);
+        renderOnboardingChecklist(h,known('pools',p),statuses,
+          inventory('installations',installations),inventory('repos',repos));
         // App discovery may have rendered before the repository inventory
         // arrived; refill its publishing-repository choices now.
         if(deployerAppsRenderedWithoutRepos&&deployerAppsLast&&snapshot.repos)
           renderManagedDeployerApps(deployerAppsLast);
         renderGitHubQueue();
         renderConnectAll();
-        if(auth.authenticated&&!els.repos.querySelector('.repo-config[open]'))
-          renderRepos(repos||[],p||[],statuses||[],runtimeHealth||[],h||[],installations||[]);
+        // An open form stays, unless a list it was made from was refused.
+        if(auth.authenticated&&(!loaded('repos','pools')||!els.repos.querySelector('.repo-config[open]'))){
+          // Without the pool list every repository would offer Connect.
+          if(!loaded('repos','pools')){
+            lastRepoRenderArgs=null;
+            els.repos.innerHTML=unavailable(loaded('repos')?'Runner pools':'Connected repositories');
+          }else renderRepos(repos||[],p||[],statuses,runtimeHealth||[],h,inventory('installations',installations));
+        }
       });
 
     const recommendationDone=poolsP.then(async p=>{
@@ -212,9 +336,11 @@ async function refresh(force=false){
         }
         if(!isCurrent())return;
         recommendationCache={key:poolKey,at:Date.now(),value:new Map(pairs),errors:failures};
-        if(fleetCoreData){
+        if(fleetCoreData&&loaded('hosts','pools','workers')){
           renderFleetOverview(fleetCoreData.h,fleetCoreData.p,fleetCoreData.w,
             fleetCoreData.statuses,fleetCoreData.runtimeHealth,fleetCoreData.progress,recommendationCache.value);
+        }
+        if(fleetCoreData&&loaded('pools')){
           renderPools(fleetCoreData.p,fleetCoreData.statuses,fleetCoreData.runtimeHealth,
             recommendationCache.value,fleetCoreData.h,fleetCoreData.w,fleetCoreData.progress);
         }
@@ -223,6 +349,7 @@ async function refresh(force=false){
 
     const efficiencyDone=poolsP.then(async p=>{
       if(!isCurrent())return;
+      if(!loaded('pools')){els.ciEfficiency.innerHTML=unavailable('CI efficiency');return}
       const now=Date.now();
       const connectedRepoNames=[...new Set((p||[])
         .filter(pool=>pool.scope?.kind==='repository'&&pool.scope.owner&&pool.scope.repository)
@@ -256,7 +383,7 @@ async function refresh(force=false){
         }catch(e){
           if(e?.status===401)authLoadedAt=0;
           if(!isCurrent())return;
-          latencyCache={at:Date.now(),value:latencyCache.value,error:String(e.message||e)};
+          latencyCache={at:Date.now(),value:e?.status===401||e?.status===403?null:latencyCache.value,error:String(e.message||e)};
         }
       }
       if(isCurrent())renderQueueLatency(latencyCache.value,latencyCache.error);
@@ -273,14 +400,16 @@ async function refresh(force=false){
       ...efficiencyCache.errors,
       ...(latencyCache.error?['queue latency unavailable']:[])
     ];
+    apiTokenRejected=tokenRejected;
+    if(tokenRejected)show(els.legacy,true);
     if(errors.length){
-      els.fleetWarning.textContent='Some data could not be refreshed ('+errors.join(' · ')+'). Last successful values are shown where available; check Diagnostics if this continues.';
+      els.fleetWarning.textContent=(tokenRejected?'The API token was not accepted. Check it under Repositories, Advanced: API token. ':'')+
+        'Some data could not be refreshed ('+refreshErrorText(errors)+'). Last successful values are shown where available; check Diagnostics if this continues.';
       show(els.fleetWarning,true);
     }else show(els.fleetWarning,false);
     if(activityPageVisible()&&
       (force||Date.now()-historyLastUpdated>30000))void loadHistory();
-    els.dataFreshness.textContent=(errors.length?'Partial update · ':'Updated · ')+
-      new Date().toLocaleTimeString([],{hour:'numeric',minute:'2-digit',second:'2-digit'});
+    els.dataFreshness.textContent=freshnessText(failedReads,errors.length>0);
   }catch(e){
     if(generation===refreshGeneration){
       if(els.fleetWarning){

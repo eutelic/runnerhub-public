@@ -40,6 +40,7 @@ func main() {
 	var hostPortProber agent.HostPortProber
 	var egressChecker agent.EgressChecker
 	var jobDiagnostics agent.JobDiagnosticsCollector
+	var localWorkers agent.LocalWorkerCounter
 
 	switch kind {
 	case "docker":
@@ -56,10 +57,12 @@ func main() {
 			AllowPrivilegedWorkers: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false),
 			BudgetContainers:       boolEnv("RUNNERHUB_DOCKER_BUDGET_CONTAINER", false),
 			EgressDNS:              strings.Fields(strings.ReplaceAll(env("RUNNERHUB_EGRESS_DNS", ""), ",", " ")),
+			IsolateWorkers:         boolEnv("RUNNERHUB_DOCKER_ISOLATE_WORKERS", false),
 			RegistryMirror:         mirror,
 		})
 		must(err)
 		hostPortProber = p
+		localWorkers = p
 		egressChecker = p
 		var selected provider.Provider = p
 		if boolEnv("RUNNERHUB_DIAGNOSTICS_ENABLED", false) {
@@ -81,6 +84,7 @@ func main() {
 		})
 		must(err)
 		providers[kind] = p
+		localWorkers = p
 
 	case "firecracker":
 		p, err := firecrackerprovider.New(firecrackerprovider.Config{
@@ -92,6 +96,7 @@ func main() {
 		})
 		must(err)
 		providers[kind] = p
+		localWorkers = p
 
 	case "proxmox":
 		p, err := proxmoxprovider.New(proxmoxprovider.Config{
@@ -161,8 +166,10 @@ func main() {
 		HostPortProber:      hostPortProber,
 		EgressChecker:       egressChecker,
 		JobDiagnostics:      jobDiagnostics,
+		Sleep:               idleSleep(ctx, localWorkers),
 		PlacementDomainID:   env("RUNNERHUB_PLACEMENT_DOMAIN_ID", ""),
 		MachineFingerprints: machineFingerprints(),
+		MachineClock:        machineClock(),
 		AllowInsecureHTTP:   boolEnv("RUNNERHUB_ALLOW_INSECURE_HTTP", false),
 	}, providers)
 	must(err)
@@ -170,6 +177,17 @@ func main() {
 	if err := client.Run(ctx); err != nil && ctx.Err() == nil {
 		log.Fatal(err)
 	}
+}
+
+// idleSleep is this machine's own permission to be suspended. The control plane
+// cannot suspend a machine whose operator did not start the agent with it.
+func idleSleep(ctx context.Context, workers agent.LocalWorkerCounter) *agent.SleepConfig {
+	if !boolEnv("RUNNERHUB_ALLOW_IDLE_SLEEP", false) {
+		return nil
+	}
+	sleep := agent.NewSleepConfig(ctx, agent.NewSystemdSuspender(mustEnv("RUNNERHUB_CONTROL_PLANE_URL")), workers)
+	log.Printf("RUNNERHUB_ALLOW_IDLE_SLEEP is set (experimental); suspending this machine: %s", sleep.Status)
+	return sleep
 }
 
 // machineFingerprints reports namespaced digests of trustworthy machine
@@ -187,6 +205,15 @@ func machineFingerprints() []core.MachineFingerprint {
 	}
 	log.Printf("machine fingerprint sources: [%s] containerized=%t notes=%q", strings.Join(sources, ","), report.Containerized, report.Notes)
 	return report.Fingerprints
+}
+
+// machineClock lets the control plane tell a machine that slept from one that
+// was only out of reach.
+func machineClock() func() *core.MachineClock {
+	if boolEnv("RUNNERHUB_MACHINE_FINGERPRINT_DISABLED", false) {
+		return nil
+	}
+	return func() *core.MachineClock { return agent.ReadMachineClock(os.DirFS("/")) }
 }
 
 func env(key, fallback string) string {

@@ -1,6 +1,6 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
-const {describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
+const {summarizePlacementDomains, describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence} = require('./queue-diagnostics.js');
 
 function pool(overrides = {}) {
   return {id: 'p1', name: 'default', scope: {kind:'repository',owner:'eutelic',repository:'runnerhub'},
@@ -157,9 +157,18 @@ test('bulk plan only connects explicitly selected installed private repositories
   const plan=planOnboarding(['eutelic/a','eutelic/public','eutelic/a'],repos,[],[],{publisher:false,fast:false});
   assert.equal(plan.operations.length,1);
   assert.equal(plan.operations[0].kind,'standard');
+  assert.equal(plan.operations[0].payload.createOnly,true);
   assert.equal(plan.operations[0].payload.repository,'eutelic/a');
   assert.equal(plan.operations[0].payload.installationId,42);
   assert.equal(plan.skipped.length,1);
+});
+
+test('an unloaded host list is reported as unknown, not as no eligible host',()=>{
+  const repos=[{fullName:'eutelic/a',private:true,installationId:42}];
+  const plan=planOnboarding(['eutelic/a'],repos,[],null,{publisher:true,fast:true});
+  assert.deepEqual(plan.operations.map(x=>x.kind),['standard']);
+  assert.equal(plan.skipped.length,2);
+  for(const item of plan.skipped)assert.match(item.reason,/could not be loaded.*unknown/);
 });
 
 test('bulk plan requires eligible hosts for optional isolated publisher and fast labels',()=>{
@@ -448,4 +457,42 @@ test('infrastructure retry history names the mode and lists recent events',()=>{
   const shown=describeInfraRetries({mode:'retry',events:[event]});
   assert.match(shown.summary,/re-run once/);
   assert.deepEqual(shown.rows,['2026-12-22T00:00:00Z · infra_retry_rerun (rerun_requested) · o/r#1 · accepted']);
+});
+
+test('an estimated job start is labelled as such', () => {
+  const at='2026-11-06T15:26:23Z';
+  const worker={id:'w1',repository:'acme/app',workflowRunId:9,jobId:'11',startedAt:at};
+  const label=w=>lifecycleEvidence({id:11,runId:9},'acme/app',[w],Date.parse(at)+1000).stages[5].label;
+  assert.equal(label(worker),'Job execution started');
+  assert.equal(label({...worker,startedAtEstimated:true}),'Job execution started (estimated)');
+});
+
+test('the run investigation says it covers 7 days and points to worker history', () => {
+  const read = name => require('node:fs').readFileSync(require('node:path').join(__dirname, name), 'utf8');
+  const script = read('diagnostics.js');
+  assert.match(script, /\/api\/v1\/workers\?window=7d/);
+  assert.match(script, /No matching worker record from the last 7 days\. For an older run, search ',workerHistoryLink\(\)/);
+  assert.match(script, /records from the last 7 days\. For older runs, search ',workerHistoryLink\(\)/);
+  assert.match(read('diagnostics.html'), /workers from the last 7 days.*href="\/#activity">worker history/);
+});
+
+test('support bundle lists each placement domain once with its capacity source and no host names', () => {
+  const shared = {domain:'domain:box',domainSource:'configured',capacity:{cpuMillis:32000},effectiveCpuMillis:32000,
+    capacityHostIds:['h1','h2'],reserved:{cpuMillis:5000},activeWorkers:2};
+  const own = {domain:'host:h3',domainSource:'host',capacity:{cpuMillis:6000},effectiveCpuMillis:6000,capacityHostIds:['h3'],reserved:{},activeWorkers:0};
+  const rows = summarizePlacementDomains([
+    {id:'h3',name:'secret-name',provider:'docker',state:'online',accounting:own,
+      sharedMachine:{mismatched:true,hostNames:['secret-name'],placementDomainKeys:['domain:box','host:h3']}},
+    {id:'h1',name:'secret-name',provider:'docker',state:'online',accounting:shared},
+    {id:'h2',name:'secret-name',provider:'process',state:'draining',accounting:shared},
+    {id:'h0',name:'secret-name',state:'archived',accounting:own},
+    {id:'h9',name:'secret-name'}
+  ]);
+  assert.deepEqual(rows.map(r => [r.domain, r.domainSource, r.hosts.map(h => h.id), r.capacityFrom.rule, r.likelySameMachineAs]), [
+    ['domain:box','configured',['h1','h2'],'lowest value of all agents',[]],
+    ['host:h3','host',['h3'],'single agent',['domain:box']]
+  ]);
+  assert.deepEqual([rows[0].capacity.cpuMillis, rows[0].reserved.cpuMillis], [32000, 5000]);
+  assert.doesNotMatch(JSON.stringify(rows), /secret-name/);
+  assert.deepEqual(summarizePlacementDomains(null), []);
 });

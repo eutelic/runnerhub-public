@@ -53,6 +53,7 @@ var latencyWindows = []struct {
 type latencyStat struct {
 	Samples         int      `json:"samples"`
 	CoveragePercent float64  `json:"coveragePercent"`
+	MeanSeconds     *float64 `json:"meanSeconds"`
 	P50Seconds      *float64 `json:"p50Seconds"`
 	P90Seconds      *float64 `json:"p90Seconds"`
 	P95Seconds      *float64 `json:"p95Seconds"`
@@ -110,11 +111,12 @@ type latencyResponse struct {
 // stage boundaries; a zero time is a missing boundary.
 type latencyJob struct {
 	started    time.Time
+	estimated  bool // started is an estimate, so it only selects the window
 	boundaries [5]time.Time
 }
 
 func latencyJobFromWorker(worker core.Worker) latencyJob {
-	job := latencyJob{started: queueStart(worker)}
+	job := latencyJob{started: queueStart(worker), estimated: hasEstimatedQueueStart(worker)}
 	registered := time.Time{}
 	if worker.RegistrationObserved {
 		registered = worker.RegisteredAt
@@ -148,7 +150,12 @@ func measureLatencyJob(job latencyJob) latencyJobOutcome {
 	for i := range b {
 		out.missing[i] = b[i].IsZero()
 	}
-	if !b[0].IsZero() {
+	if job.estimated {
+		// The start is unknown, and so are the stages up to it.
+		out.missing[4] = true
+		b[4] = time.Time{}
+	}
+	if !b[0].IsZero() && !job.estimated {
 		total := started.Sub(b[0]).Seconds()
 		out.total = &total
 	}
@@ -201,6 +208,12 @@ func latencyStatFor(samples []float64, denominator int) latencyStat {
 		v := percentileNearestRank(values, q)
 		return &v
 	}
+	sum := 0.0
+	for _, v := range values {
+		sum += v
+	}
+	mean := sum / float64(len(values))
+	stat.MeanSeconds = &mean
 	stat.P50Seconds = rank(0.50)
 	stat.P90Seconds = rank(0.90)
 	stat.P95Seconds = rank(0.95)
@@ -390,6 +403,7 @@ func summarizeLatency(workers []core.Worker, pools []core.RunnerPool, now time.T
 			"Only jobs with a recorded start are counted; jobs that never started are not in the denominator.",
 			"listener_acquired is recorded from GitHub's scaleSetAssignTime only by listeners that include it; older records report it as missing.",
 			"runner_registered counts only registrations RunnerHub observed before the job started; registration inferred at job start is reported as missing.",
+			"A start that RunnerHub estimated is counted in startedJobs and reported as missing. Queue-to-start and the last stage leave the job out.",
 			"GitHub timestamps and RunnerHub timestamps come from different clocks; a queued time after the start is counted in invalidJobs.",
 		},
 	}

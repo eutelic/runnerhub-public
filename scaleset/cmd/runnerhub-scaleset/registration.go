@@ -21,14 +21,17 @@ import (
 const registrationCleanupTimeout = 2 * time.Second
 
 // RemovalOnly marks the removal of an admitted, idle runner. AskedAt is when
-// GitHub was asked to remove it, and Removed that GitHub confirmed it. Older
-// listeners ignore the last two.
+// GitHub was asked to remove it, Gone that GitHub no longer has it, and Removed
+// that it was also idle until then. Older listeners ignore the last three.
 type registration struct {
 	RemovalOnly bool      `json:"removalOnly,omitempty"`
 	AskedAt     time.Time `json:"askedAt,omitzero"`
+	Gone        bool      `json:"gone,omitempty"`
 	Removed     bool      `json:"removed,omitempty"`
 	Name        string    `json:"name"`
 	ID          int64     `json:"id"`
+
+	request string // Path of the note made before GitHub was asked.
 }
 
 type registrationJournal string
@@ -79,6 +82,10 @@ func (j registrationJournal) save(r registration) error {
 	if j == "" {
 		return nil
 	}
+	return j.write(j.path(r.ID), r)
+}
+
+func (j registrationJournal) write(path string, r registration) error {
 	file, err := os.CreateTemp(string(j), ".pending-*")
 	if err != nil {
 		return err
@@ -91,7 +98,7 @@ func (j registrationJournal) save(r registration) error {
 	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if err = os.Rename(file.Name(), j.path(r.ID)); err != nil {
+	if err = os.Rename(file.Name(), path); err != nil {
 		return err
 	}
 	return j.sync()
@@ -131,14 +138,20 @@ func (a *registrationRemoval) confirms(err error) bool {
 }
 
 func (s *scaler) removeRegistration(ctx context.Context, id int64) error {
+	_, err := s.removeRunner(ctx, id)
+	return err
+}
+
+// removeRunner also reports whether GitHub no longer had the runner.
+func (s *scaler) removeRunner(ctx context.Context, id int64) (wasGone bool, err error) {
 	evidence := &registrationRemoval{id: id}
 	cleanup, cancel := context.WithTimeout(context.WithValue(ctx, registrationRemovalKey{}, evidence), registrationCleanupTimeout)
 	defer cancel()
-	err := s.github.RemoveRunner(cleanup, id)
+	err = s.github.RemoveRunner(cleanup, id)
 	if evidence.confirms(err) {
-		return nil
+		return true, nil
 	}
-	return err
+	return false, err
 }
 
 // registrationExists asks GitHub about a runner without changing anything.
@@ -199,6 +212,9 @@ func (s *scaler) recoverRegistrations(ctx context.Context, workers []workerRespo
 		}
 	}
 	s.settleRemovals(ctx, removals, workers, budget)
+	if err := s.recoverLostRequests(ctx, entries, workers, budget); err != nil {
+		return fmt.Errorf("recover interrupted GitHub runner request: %w", err)
+	}
 	return nil
 }
 
@@ -229,6 +245,10 @@ func (s *scaler) reconcileRegistration(ctx context.Context, r registration, work
 func (s *scaler) admitRegistration(ctx context.Context, r registration, jit string, requireDemand, warm bool) (workerResponse, error) {
 	if err := s.journal.save(r); err != nil {
 		return workerResponse{}, errors.Join(fmt.Errorf("journal generated registration: %w", err), s.removeRegistration(context.WithoutCancel(ctx), r.ID))
+	}
+	// A note left behind would make the runner look unused once it is admitted.
+	if err := s.journal.forgetRequest(r.request); err != nil {
+		return workerResponse{}, errors.Join(fmt.Errorf("clear runner request note: %w", err), s.finishRemoval(context.WithoutCancel(ctx), r.ID))
 	}
 	if strings.TrimSpace(jit) == "" {
 		return workerResponse{}, errors.Join(errors.New("github returned incomplete scale-set jit configuration"), s.finishRemoval(context.WithoutCancel(ctx), r.ID))

@@ -23,7 +23,7 @@ groups:
           summary: "Pool {{ $labels.pool }} has no ready listener and is not receiving GitHub jobs"
 
       - alert: RunnerHubHostOffline
-        expr: runnerhub_host_state{state="offline"} == 1
+        expr: runnerhub_host_state{state="offline"} == 1 unless on (host_id) runnerhub_host_sleeping == 1
         for: 10m
         labels:
           severity: warning

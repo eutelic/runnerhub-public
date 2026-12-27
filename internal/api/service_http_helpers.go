@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/eutelic/runnerhub/internal/auth"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"io"
 	"net/http"
 	"strings"
@@ -35,8 +37,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
+// problem answers with err. Viewers can call most endpoints, so an internal
+// error is replaced by a fixed reason and goes to the server log. The text of a
+// refusal (4xx) can quote the request's own addresses and paths, so there only
+// the kind of error counts. Known secrets are redacted from every answer.
 func problem(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, map[string]any{"error": http.StatusText(status), "detail": truncate(err.Error())})
+	detail := publicerr.Redact(err.Error())
+	if status >= http.StatusInternalServerError || publicerr.Internal(err) {
+		detail = publicerr.Reason(fmt.Sprintf("api: HTTP %d", status), err)
+	}
+	writeJSON(w, status, map[string]any{"error": http.StatusText(status), "detail": truncate(detail)})
+}
+
+// problemForRequester answers an admin with the error of a setup step that they
+// started with their own address or key, redacting only secrets. It does not log
+// the error, which can echo the request.
+func problemForRequester(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]any{"error": http.StatusText(status), "detail": truncate(publicerr.Redact(err.Error()))})
 }
 func bearer(r *http.Request) string {
 	v := r.Header.Get("Authorization")

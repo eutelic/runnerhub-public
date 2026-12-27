@@ -12,8 +12,8 @@ import (
 )
 
 // Reasons why a provably avoidable finding has no pipeline latency figure.
-// Its compute savings stay valid; only the wall-clock effect is unknown or
-// not claimed.
+// Its compute savings stay valid; only the critical path effect is unknown
+// or not claimed.
 const (
 	ciLatencyPartialJob       = "finding-covers-part-of-job"
 	ciLatencyObsoleteRun      = "obsolete-run"
@@ -22,7 +22,7 @@ const (
 	ciLatencyTimingIncomplete = "incomplete-job-timing"
 )
 
-// ciEfficiencyCriticalPath is the wall-clock effect of the provably avoidable
+// ciEfficiencyCriticalPath is the critical path effect of the provably avoidable
 // findings, reported apart from their compute savings. SavingsSeconds sums,
 // over measured run attempts, how much shorter each attempt's execution
 // critical path would be with all of its avoidable executions removed

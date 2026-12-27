@@ -63,7 +63,8 @@ type fakeMessage struct {
 // (github.com/actions/scaleset): one session per scale set, one message at a
 // time, redelivery until a message is deleted, and ephemeral registrations that
 // disappear once their job ends. Session expiry and the runner-lost timeout are
-// triggered by the test instead of by waiting for GitHub's real delays.
+// triggered by the test instead of by waiting for GitHub's real delays; only the
+// soak also lets an unused session expire.
 type fakeGitHub struct {
 	t      *testing.T
 	server *httptest.Server
@@ -76,10 +77,15 @@ type fakeGitHub struct {
 	registered int // registrations ever created
 	queue      []*fakeMessage
 	session    string
+	used       time.Time     // the session's last request
+	expiry     time.Duration // how long an unused session blocks a new one; 0 is until expireSession
 	capacity   int
 	redelivers int // messages delivered more than once
 	duplicate  bool
 
+	// drop decides, unlocked, whether the reply to a listener's request is lost
+	// although GitHub acted on it.
+	drop func(path string) bool
 	// beforeAcquire runs, unlocked, before an acquisition is evaluated.
 	beforeAcquire func()
 	// beforeRemoval and afterRemoval run once, unlocked, around the evaluation
@@ -110,12 +116,23 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("POST "+sets+"/1/generatejitconfig", g.generateJIT)
 	mux.HandleFunc("DELETE /svc/_apis/distributedtask/pools/0/agents/{id}", g.removeRunner)
 	mux.HandleFunc("GET /svc/_apis/distributedtask/pools/0/agents/{id}", g.lookUpRunner)
+	mux.HandleFunc("GET /svc/_apis/distributedtask/pools/0/agents", g.findRunner)
 	mux.HandleFunc("GET /svc/queue", g.poll)
 	mux.HandleFunc("DELETE /svc/queue/{id}", g.ack)
 	mux.HandleFunc("GET /rest/repos/{owner}/{repo}/actions/runners/{id}", g.getRunner)
 	mux.HandleFunc("DELETE /rest/repos/{owner}/{repo}/actions/runners/{id}", g.deleteRunner)
 	mux.HandleFunc("GET /rest/repos/{owner}/{repo}/actions/runs/{run}/jobs", g.listJobs)
-	g.server = httptest.NewServer(mux)
+	g.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		drop := g.drop
+		g.mu.Unlock()
+		if drop == nil || !strings.HasPrefix(r.URL.Path, "/svc/") || !drop(r.URL.Path) {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		mux.ServeHTTP(httptest.NewRecorder(), r)
+		panic(http.ErrAbortHandler)
+	}))
 	t.Cleanup(g.server.Close)
 	return g
 }
@@ -258,11 +275,12 @@ func (g *fakeGitHub) sessionLocked() map[string]any {
 func (g *fakeGitHub) openSession(w http.ResponseWriter, _ *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.session != "" {
+	if g.session != "" && (g.expiry == 0 || time.Since(g.used) < g.expiry) {
 		reply(w, http.StatusConflict, map[string]string{"typeName": "TaskAgentSessionConflictException", "message": "session already exists"})
 		return
 	}
 	g.nextID++
+	g.used = time.Now()
 	g.session = fmt.Sprintf("10000000-0000-4000-8000-%012d", g.nextID)
 	reply(w, http.StatusOK, g.sessionLocked())
 }
@@ -274,6 +292,7 @@ func (g *fakeGitHub) refreshSession(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusNotFound, nil)
 		return
 	}
+	g.used = time.Now()
 	reply(w, http.StatusOK, g.sessionLocked())
 }
 
@@ -287,7 +306,11 @@ func (g *fakeGitHub) closeSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *fakeGitHub) authorizedLocked(r *http.Request) bool {
-	return g.session != "" && r.Header.Get("Authorization") == "Bearer "+g.session
+	if g.session == "" || r.Header.Get("Authorization") != "Bearer "+g.session {
+		return false
+	}
+	g.used = time.Now()
+	return true
 }
 
 // poll offers work up to the capacity the listener advertises, then returns the
@@ -481,6 +504,18 @@ func (g *fakeGitHub) lookUpRunner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusOK, map[string]any{"id": id, "name": runner.name, "runnerScaleSetId": 1})
+}
+
+func (g *fakeGitHub) findRunner(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	found := []any{}
+	for id, runner := range g.runners {
+		if runner.name == r.URL.Query().Get("agentName") {
+			found = append(found, map[string]any{"id": id, "name": runner.name, "runnerScaleSetId": 1})
+		}
+	}
+	reply(w, http.StatusOK, map[string]any{"count": len(found), "value": found})
 }
 
 func (g *fakeGitHub) deleteRunner(w http.ResponseWriter, r *http.Request) {

@@ -97,6 +97,23 @@ func (p *Provider) Validate(_ context.Context, s provider.WorkerSpec) error {
 	}
 	return nil
 }
+
+// CountLocalWorkers counts the workers whose state is still on this machine,
+// including ones that have ended but are not deleted yet.
+func (p *Provider) CountLocalWorkers(context.Context) (int, error) {
+	entries, err := os.ReadDir(p.cfg.StateDir)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	n := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (p *Provider) Create(ctx context.Context, s provider.WorkerSpec) (provider.WorkerHandle, error) {
 	if err := p.Validate(ctx, s); err != nil {
 		return provider.WorkerHandle{}, err
@@ -257,10 +274,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 			if run.persistErr != nil {
 				return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "microvm exit code could not be persisted"}, nil
 			}
-			if code == 0 {
-				return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "microvm process exited successfully"}, nil
-			}
-			return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "microvm process exited unsuccessfully"}, nil
+			return exitedState(dir, code), nil
 		default:
 			return provider.WorkerState{State: core.WorkerReady, SafeDetail: "microvm process running"}, nil
 		}
@@ -271,10 +285,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 		if parseErr != nil {
 			return provider.WorkerState{}, parseErr
 		}
-		if code == 0 {
-			return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "microvm process exited successfully"}, nil
-		}
-		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "microvm process exited unsuccessfully"}, nil
+		return exitedState(dir, code), nil
 	} else if !os.IsNotExist(err) {
 		return provider.WorkerState{}, err
 	}
@@ -289,6 +300,18 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 		return provider.WorkerState{State: core.WorkerReady, SafeDetail: "microvm process running"}, nil
 	}
 	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: core.MicroVMUnverifiedReason}, nil
+}
+
+// exitedState classifies a confirmed exit. The guest's console shows the
+// runner's output if the root filesystem's init script writes it there.
+func exitedState(dir string, code int) provider.WorkerState {
+	if version, refused := core.DetectDeprecatedRunner(provider.ReadRunnerOutput(filepath.Join(dir, "console.log"))); refused {
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: core.DeprecatedRunnerDetail(version)}
+	}
+	if code == 0 {
+		return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "microvm process exited successfully"}
+	}
+	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "microvm process exited unsuccessfully"}
 }
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)

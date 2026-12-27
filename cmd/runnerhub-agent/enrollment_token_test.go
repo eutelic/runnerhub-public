@@ -47,7 +47,10 @@ func TestEnrollmentTokenFileRejectsUnsafePathsAndModes(t *testing.T) {
 		t.Fatal("relative token path was accepted")
 	}
 	path := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(path, []byte("secret"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil { // Test the unsafe mode even with a restrictive umask.
 		t.Fatal(err)
 	}
 	t.Setenv("RUNNERHUB_ENROLLMENT_TOKEN_FILE", path)

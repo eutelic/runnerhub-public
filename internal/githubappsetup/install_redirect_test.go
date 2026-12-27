@@ -41,7 +41,7 @@ func TestFinishedSetupSendsBrowserToGitHubToChooseRepositories(t *testing.T) {
 
 func TestManifestKeepsSetupURL(t *testing.T) {
 	m, _ := newTestManager(t, newFakeGitHub(t), nil)
-	manifest := m.Manifest("RunnerHub test")
+	manifest := m.Manifest("RunnerHub test", false)
 	if manifest["setup_url"] != "https://runnerhub.example.test/auth/github/setup" || manifest["setup_on_update"] != true {
 		t.Fatalf("setup URL lost: %v", manifest)
 	}

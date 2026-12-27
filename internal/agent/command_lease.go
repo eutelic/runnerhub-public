@@ -19,6 +19,9 @@ const (
 )
 
 func (c *Client) runCommand(ctx context.Context, p provider.Provider, cmd Command, cap provider.Capabilities) error {
+	if cmd.Type == CommandSleepHost {
+		return c.runSleepHost(ctx, cmd)
+	}
 	// Single-host restarts can overlap even when an old provider invocation
 	// takes time to honor cancellation. Hold the lock through result delivery.
 	release, err := c.lockWorkerMutation(ctx, cmd)

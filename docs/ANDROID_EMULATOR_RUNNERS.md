@@ -20,9 +20,29 @@ system SSH configuration are therefore unavailable during bootstrap.
 
 1. Keep the existing `builder` **Docker agent online**. Enter the host's SSH/Tailscale address (for example `192.0.2.20`), existing SSH user (`builder`), and a **distinct RunnerHub name** (`builder-android`). Select **Native Android emulator / KVM agent**, not Standard Docker CI. The wizard adds `android-emulator` to the host placement tags.
 2. Click **Scan host key**, compare it with the host's independently verified `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256`, and supply the required SSH/sudo authentication. Docker must be installed on the machine; the installer uses it only to obtain a trusted RunnerHub native agent binary, **not** to run Android jobs or give the native account Docker access. The installer does not remove, restart, or reconfigure the existing `runnerhub-agent` Docker container. It keeps the reusable GitHub runner distribution root-owned under `/usr/local/share/runnerhub-android/actions-runner`; only the per-job copy under the native agent's state is writable by the unprivileged runner.
-3. Click **Set up Android KVM agent**. The server validates Linux/amd64, KVM ioctl 12 under the dedicated `runnerhub-android` system account, 4 CPU cores, 8 GiB available RAM, and 20 GiB free disk. It downloads official GitHub Actions runner **2.338.2**, verifies its published SHA-256, extracts the agent binary from the configured RunnerHub image, and enables an independent `runnerhub-android-agent` systemd service. A short-lived enrollment token is deleted after the control plane confirms a heartbeat.
+3. Click **Set up Android KVM agent**. The server validates Linux/amd64, KVM ioctl 12 under the dedicated `runnerhub-android` system account, 4 CPU cores, 8 GiB available RAM, and 20 GiB free disk. It downloads official GitHub Actions runner **2.339.1**, verifies its published SHA-256, extracts the agent binary from the configured RunnerHub image, and enables an independent `runnerhub-android-agent` systemd service. A short-lived enrollment token is deleted after the control plane confirms a heartbeat.
 4. Confirm that RunnerHub shows both `builder` (Docker) and `builder-android` (native process) online. On the native record, `hardware.kvm=true` must be a **system-verified capability**. If setup fails, consult the inline error and the native agent's own `journalctl -u runnerhub-android-agent` logs; the standard Docker host should remain intact.
 5. In your repository's custom profiles, click **Fill Android emulator profile** and save `android-emulator`. Confirm that its listener is ready, then trigger the real emulator smoke test twice.
+
+### Run setup again on the same host
+
+Run setup again to update the runner and the agent. The host keeps its identity, tags, priority, scheduling setting and history.
+
+1. **Drain the host.** Under **Hosts**, click **Disable host** and wait until it shows 0 busy workers. Stopping the service also stops a running job. Don't use the API's `drain` action here: a host in that state stays **draining** after its agent stops and never shows as offline.
+2. On the machine, run `sudo systemctl stop runnerhub-android-agent`. Wait until RunnerHub shows the host as **offline**, which takes about a minute. Setup refuses to continue while the agent runs.
+3. Click **Repair / re-enroll** on the host, enter the SSH details and run setup with the **same name**. It succeeds once the same host has checked in again with the agent that this setup started. An earlier heartbeat, or another host with the same name, doesn't count.
+4. Click **Enable host**.
+
+Setup unpacks the new runner beside the old one and swaps it in when it is complete. If setup fails or the machine restarts before that, the old runner stays as it was, and the next run removes the unfinished copy. On a filesystem that can't exchange two directories in one step, a restart at the moment of the swap can leave no runner; run setup again.
+
+If the host was offline for more than 24 hours, its stored credential has expired. Setup then gives the same host a new one. Setup fails, without creating a second host, in these cases:
+
+- **The credential was revoked or replaced.** Stop the agent, archive the old host in RunnerHub and run setup again. The machine then joins as a new host.
+- **RunnerHub did not issue the credential.** The message says which file to delete on the machine.
+- **Another setup is still running on the machine.** Wait until it has ended.
+- **The machine is enrolled under another name or runner type.** Use the name in the message, or archive that host first as above.
+
+This was tested with the setup script in a container and with simulated agents, not on a real Android KVM host.
 
 Use an agent image from the same RunnerHub release as the control plane. An older native agent does not support this option.
 

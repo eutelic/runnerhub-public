@@ -19,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 const (
@@ -39,7 +41,9 @@ const (
 // ErrClaimMissing means ownership of this App requires a claim but none is
 // open (it was lost, consumed or never written). Ownership fails closed until
 // an administrator reissues a claim with the RunnerHub admin key.
-var ErrClaimMissing = errors.New("runnerhub ownership requires a claim and none is open; reissue one with the RunnerHub admin key at /auth/github/claim")
+//
+// It is a fixed reason because its text names a route, which looks like a path.
+var ErrClaimMissing error = publicerr.New("runnerhub ownership requires a claim and none is open; reissue one with the RunnerHub admin key at /auth/github/claim", nil)
 
 // ErrOwnerMismatch means the App is bound to a specific GitHub account.
 var ErrOwnerMismatch = errors.New("this RunnerHub is bound to a different github account")

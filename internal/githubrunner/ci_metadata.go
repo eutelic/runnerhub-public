@@ -53,6 +53,12 @@ type CIMetadataBackend interface {
 	GetRepositoryFile(context.Context, core.GitHubScope, string, string) (RepositoryFile, error)
 }
 
+// SharedFileBackend reads a file of another repository, such as a pinned
+// action, with the credentials of the repository that uses it.
+type SharedFileBackend interface {
+	GetSharedRepositoryFile(ctx context.Context, caller, target core.GitHubScope, path, ref string) (RepositoryFile, error)
+}
+
 type workflowRunPayload struct {
 	ID         int64  `json:"id"`
 	RunAttempt int    `json:"run_attempt"`
@@ -213,6 +219,25 @@ func (b *HTTPBackend) GetPullRequest(ctx context.Context, scope core.GitHubScope
 }
 
 func (b *HTTPBackend) GetRepositoryFile(ctx context.Context, scope core.GitHubScope, path, ref string) (RepositoryFile, error) {
+	return b.repositoryFile(ctx, scope, scope, path, ref)
+}
+
+// GetSharedRepositoryFile uses the caller's token, so it sees the caller's own
+// repository and public ones. A target that this token may not read is reported
+// as ErrNotFound: unlike the caller's own files, access to it is not expected.
+func (b *HTTPBackend) GetSharedRepositoryFile(ctx context.Context, caller, target core.GitHubScope, path, ref string) (RepositoryFile, error) {
+	if err := validateRepositoryScope(caller); err != nil {
+		return RepositoryFile{}, err
+	}
+	file, err := b.repositoryFile(ctx, caller, target, path, ref)
+	var status *appHTTPError
+	if !TokenUnavailable(err) && errors.As(err, &status) && status.status == http.StatusForbidden && RateLimitRetryAt(err).IsZero() {
+		return RepositoryFile{}, fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+	return file, err
+}
+
+func (b *HTTPBackend) repositoryFile(ctx context.Context, credentials, scope core.GitHubScope, path, ref string) (RepositoryFile, error) {
 	if err := validateRepositoryScope(scope); err != nil {
 		return RepositoryFile{}, err
 	}
@@ -232,8 +257,8 @@ func (b *HTTPBackend) GetRepositoryFile(ctx context.Context, scope core.GitHubSc
 		Content  string `json:"content"`
 	}
 	endpoint := b.scopeBasePath(scope) + "/contents/" + strings.Join(parts, "/") + "?ref=" + url.QueryEscape(ref)
-	if err := b.doJSON(ctx, scope, http.MethodGet, endpoint, nil, http.StatusOK, &payload); err != nil {
-		return RepositoryFile{}, err
+	if err := b.doJSON(ctx, credentials, http.MethodGet, endpoint, nil, http.StatusOK, &payload); err != nil {
+		return RepositoryFile{}, withOperation(err, operationContents)
 	}
 	if payload.Type != "file" || strings.TrimSpace(payload.SHA) == "" {
 		return RepositoryFile{}, errors.New("github returned incomplete repository file metadata")

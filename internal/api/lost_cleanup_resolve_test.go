@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 )
 
@@ -97,5 +98,17 @@ func TestFullLostCleanupRaisesFleetAlertUntilRetired(t *testing.T) {
 	h.State = core.HostArchived
 	if alerts := detectServerFleetAlerts([]core.Host{h}, nil, nil, nil, false, time.Now()); len(alerts) != 0 {
 		t.Fatalf("archive alerted: %+v", alerts)
+	}
+}
+
+// The scaler role ranks above admin as a number but is not an admin.
+func TestResolveLostCleanupRefusesOtherRoles(t *testing.T) {
+	_, svc, _ := setupHostArchiveTest(t)
+	for _, p := range []auth.Principal{{Role: auth.RoleScaler}, {Role: auth.RoleAdmin, MCP: true}, {Role: auth.RoleOperator}, {}} {
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
+		rec := httptest.NewRecorder()
+		if svc.resolveLostCleanup(rec, r.WithContext(auth.WithPrincipal(r.Context(), p))); rec.Code != http.StatusForbidden {
+			t.Errorf("%+v = %d, want 403", p, rec.Code)
+		}
 	}
 }

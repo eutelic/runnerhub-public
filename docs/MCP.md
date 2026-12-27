@@ -60,7 +60,7 @@ client calls the API.
 | `runnerhub_get_host_diagnostics` | Inspect provider capabilities, fixed GitHub/GHCR TCP checks, capacity accounting, recent startup failures, and pool fit for a host. |
 | `runnerhub_host_resource_audit` | Read the latest Docker inventory and cleanup verdict per host. Pass `host` to select a host ID or exact name. |
 | `runnerhub_validate_pool` | Check pool configuration and host eligibility, optionally requiring capabilities such as GPU, KVM, or microVM. |
-| `runnerhub_ci_efficiency` | CI runtime, resource usage and waste findings, queue delay, and coverage for a repository over 7, 30, or 90 days. `coverage.gaps` lists each blind spot (blocking first) with its fix, `criticalPath` reports the [wall-clock effect](DIAGNOSTICS.md#ci-efficiency-compute-and-pipeline-savings) of provably avoidable work apart from its compute savings, `hotspots` ranks workflow jobs by runner time, and `rightsizing` compares reserved CPU/RAM with measured use. |
+| `runnerhub_ci_efficiency` | CI runtime, resource usage and waste findings, queue delay, and coverage for a repository over 7, 30, or 90 days. `coverage.gaps` lists each blind spot (blocking first) with its fix, `criticalPath` reports the [execution critical path effect](DIAGNOSTICS.md#ci-efficiency-compute-and-pipeline-savings) of provably avoidable work apart from its compute savings, `hotspots` ranks workflow jobs by runner time, `advisories` can carry a [patch to review](DIAGNOSTICS.md#suggested-workflow-patches), `realizedSavings` compares runs before and after a fix, and `rightsizing` compares reserved CPU/RAM with measured use. |
 | `runnerhub_latency` | Queue-to-start latency p50/p90/p95/p99 per pool and repository over 7, 30 and 90 days, split into lifecycle stages, with evidence coverage and the top bottleneck stage. Pass `poolId`, `repository`, or `window` to narrow it. |
 | `runnerhub_deployer_status` | Read the standalone TrueNAS deployer URL, bootstrap status, outdated reasons, locally inferred capabilities, and recent deployment results when available. |
 | `runnerhub_live_queue` | Sample live GitHub Actions jobs, requested labels, matching pool candidates, and observed listener or capacity blockers. |
@@ -114,6 +114,10 @@ applied in order, so a worker created or registered before its job was acquired
 GitHub queued time is after the start, which indicates clock skew. `bottleneck`
 names the stage with the largest share of summed queue-to-start time across
 complete jobs, or is `null` when no job is complete.
+
+If RunnerHub only [estimated a job's start](ARCHITECTURE.md), the job counts in
+`startedJobs` and its `job_started` boundary is reported as missing. It has no
+`queueToStart` or `registered_to_started` sample.
 
 The acquisition time and the registration-observed flag are recorded from this
 release onward. Older worker records report those boundaries as missing rather

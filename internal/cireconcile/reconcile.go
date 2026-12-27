@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/ciaudit/workflowparser"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -31,6 +33,13 @@ type Reconciler struct {
 	// is unsynchronized: Once must not run concurrently with itself, which
 	// Run guarantees.
 	lastPermissionRelease map[string]time.Time
+	// missingFiles remembers 404 file reads between passes, with their
+	// expiry. It is unsynchronized for the same reason.
+	missingFiles map[string]time.Time
+	// unparsedWorkflows remembers, per file and commit, workflows that do not
+	// parse, so they are not read again on every pass. Entries of runs that
+	// left the lookback are dropped. Also unsynchronized.
+	unparsedWorkflows map[string]error
 }
 
 func (r *Reconciler) Run(ctx context.Context) error {
@@ -52,7 +61,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			if r.Store != nil {
 				_ = r.Store.AppendAudit(ctx, core.AuditEvent{
 					Actor: "ci-reconciler", Action: "reconcile", ResourceType: "ci",
-					Result: "error", SafeDetail: truncate(err.Error()),
+					Result: "error", SafeDetail: truncate(publicerr.Reason("CI metadata reconciliation", err)),
 				})
 			}
 			if retryGitHubAPIError(err) {
@@ -112,6 +121,17 @@ func githubMetadataRetryDelay(err error, failures int, interval time.Duration) t
 	return wait
 }
 
+// newPassGate returns the gate for one pass. It shares the missing files that
+// earlier passes remembered.
+func (r *Reconciler) newPassGate(now time.Time) *rateLimitGate {
+	if r.missingFiles == nil {
+		r.missingFiles = map[string]time.Time{}
+	}
+	gate := newRateLimitGate(r.GitHub)
+	gate.missing, gate.now = r.missingFiles, now
+	return gate
+}
+
 func (r *Reconciler) Once(ctx context.Context) (resultErr error) {
 	now := time.Now().UTC()
 	if r.Now != nil {
@@ -142,7 +162,7 @@ func (r *Reconciler) Once(ctx context.Context) (resultErr error) {
 	cutoff := now.Add(-lookback)
 	// Every GitHub read in this pass, including workflow-source reads during
 	// findings reconciliation, goes through the rate-limit gate.
-	gate := newRateLimitGate(r.GitHub)
+	gate := r.newPassGate(now)
 	backend := r.GitHub
 	r.GitHub = gate
 	defer func() { r.GitHub = backend }()
@@ -361,7 +381,7 @@ func (r *Reconciler) Once(ctx context.Context) (resultErr error) {
 		result = errors.Join(result, denial)
 	}
 	if deferred > 0 {
-		result = errors.Join(result, fmt.Errorf("%d GitHub metadata read(s) deferred after a rate limit", deferred))
+		result = errors.Join(result, fmt.Errorf("%d GitHub metadata read(s) deferred to a later pass", deferred))
 	}
 	return result
 }
@@ -563,6 +583,13 @@ func (r *Reconciler) classifyWorkflowRuns(
 		}
 		classifications[key] = classification
 	}
+	if len(r.unparsedWorkflows) > 0 {
+		current := make(map[string]bool, len(uniqueRuns))
+		for _, run := range uniqueRuns {
+			current[workflowFileKey(run)] = true
+		}
+		maps.DeleteFunc(r.unparsedWorkflows, func(key string, _ error) bool { return !current[key] })
+	}
 	return classifications, classificationErrors
 }
 
@@ -584,14 +611,45 @@ func (r *Reconciler) classifyWorkflowRun(ctx context.Context, run store.CIWorkfl
 		}
 		return *cached, nil
 	}
+	if err := r.unparsedWorkflows[workflowFileKey(run)]; err != nil {
+		return workflowparser.WorkflowClassification{}, err
+	}
 	file, err := r.workflowRepositoryFile(ctx, run.Repository, run, files)
 	if err != nil {
 		return workflowparser.WorkflowClassification{}, err
 	}
+	var local workflowparser.LocalActionReader
 	if snapshotMatches(snapshot, run, file.Content) {
-		return workflowparser.ClassifyWorkflowWithLocalActions(file.Content, snapshotActionReader(snapshot))
+		local = snapshotActionReader(snapshot)
 	}
-	return r.classifyWithRepository(ctx, run, file.Content, files)
+	classification, err := r.classifyWithRepository(ctx, run, file.Content, files, local)
+	if errors.Is(err, workflowparser.ErrUnclassifiable) {
+		err = shortParseError(err)
+		if r.unparsedWorkflows == nil {
+			r.unparsedWorkflows = map[string]error{}
+		}
+		r.unparsedWorkflows[workflowFileKey(run)] = err
+	}
+	return classification, err
+}
+
+// maxParseErrorBytes bounds a remembered error, which can quote the workflow.
+const maxParseErrorBytes = 512
+
+// shortParseError keeps the start of the message, which exclusions go by, and
+// the ErrUnclassifiable that it wraps.
+func shortParseError(err error) error {
+	text := err.Error()
+	if len(text) <= maxParseErrorBytes {
+		return err
+	}
+	const cut = "...: "
+	kept := text[:maxParseErrorBytes-len(cut)-len(workflowparser.ErrUnclassifiable.Error())]
+	return fmt.Errorf("%s"+cut+"%w", strings.ToValidUTF8(kept, ""), workflowparser.ErrUnclassifiable)
+}
+
+func workflowFileKey(run store.CIWorkflowRun) string {
+	return normalizeRepository(run.Repository) + ":" + run.HeadSHA + ":" + run.Path
 }
 
 // workflowClassificationExclusionErrors retains the existing distinction
@@ -797,6 +855,10 @@ func applyWorkerAttempt(worker *core.Worker, attempt int, matchedJob *githubrunn
 		if worker.CompletedAt.IsZero() && !matchedJob.CompletedAt.IsZero() {
 			worker.CompletedAt = matchedJob.CompletedAt
 			changed = true
+		}
+		if worker.StartedAtEstimated {
+			worker.SettleJobStart(matchedJob.StartedAt)
+			changed = changed || !worker.StartedAtEstimated
 		}
 	}
 	return changed

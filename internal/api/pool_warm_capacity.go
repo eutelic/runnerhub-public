@@ -8,6 +8,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/scheduler"
+	"github.com/eutelic/runnerhub/internal/warm"
 )
 
 type poolWarmStatus struct {
@@ -15,6 +16,10 @@ type poolWarmStatus struct {
 	WarmAllowed       bool   `json:"warmAllowed"`
 	WarmBlockedReason string `json:"warmBlockedReason,omitempty"`
 	MaxIdleAgeSeconds int    `json:"maxIdleAgeSeconds,omitempty"`
+	// Both are present only on pools with the adaptive policy. The listener
+	// keeps WarmTarget runners instead of its configured minimum.
+	WarmTarget *int           `json:"warmTarget,omitempty"`
+	Adaptive   *warm.Decision `json:"adaptive,omitempty"`
 }
 
 // retireRunner names one worker and its GitHub registration. The listener acts
@@ -48,7 +53,7 @@ func warmStatus(pool core.RunnerPool, pools []core.RunnerPool, hosts []core.Host
 	switch {
 	case paused:
 		reason = "RunnerHub maintenance has paused new admissions"
-	case pool.WarmLimit() == 0:
+	case pool.WarmCeiling() == 0:
 		reason = "Warm reserve is disabled"
 	case pool.ScaleSetDisabled:
 		reason = "Scale set is disabled"
@@ -56,18 +61,24 @@ func warmStatus(pool core.RunnerPool, pools []core.RunnerPool, hosts []core.Host
 		reason = scheduler.WarmBlockedReason(pool, pools, hosts, workers, demand, now)
 	}
 	allowed := reason == ""
-	if pool.MinIdle == 0 {
+	if pool.MinIdle == 0 && pool.AdaptiveWarmMax == 0 {
 		reason = ""
 	}
 	// A full reserve must stop new creates without lowering the desired
 	// count. Replenish a warm slot only after the worker becomes busy.
-	slots := pool.WarmLimit()
+	slots := pool.WarmLimit() - unusedWarmWorkers(pool.ID, workers)
+	return poolWarmStatus{WarmAllowed: allowed, WarmBlockedReason: reason, WarmSlots: max(0, slots), MaxIdleAgeSeconds: pool.IdleLifetimeSeconds()}
+}
+
+// unusedWarmWorkers counts the durable reserve, including runners still starting.
+func unusedWarmWorkers(poolID string, workers []core.Worker) int {
+	count := 0
 	for _, worker := range workers {
-		if worker.Warm && worker.PoolID == pool.ID && worker.State != core.WorkerBusy && scheduler.CountsTowardPoolConcurrency(worker.State) {
-			slots--
+		if worker.Warm && worker.PoolID == poolID && worker.State != core.WorkerBusy && scheduler.CountsTowardPoolConcurrency(worker.State) {
+			count++
 		}
 	}
-	return poolWarmStatus{WarmAllowed: allowed, WarmBlockedReason: reason, WarmSlots: max(0, slots), MaxIdleAgeSeconds: pool.IdleLifetimeSeconds()}
+	return count
 }
 
 func (s *Service) warmDemandSnapshot(now time.Time) map[string]scheduler.AdmissionDemand {
@@ -87,6 +98,7 @@ func warmAdmissionPoolUnchanged(a, b core.RunnerPool) bool {
 		a.MinIdle == b.MinIdle &&
 		a.MaxConcurrency == b.MaxConcurrency &&
 		a.MaxIdleAgeSeconds == b.MaxIdleAgeSeconds &&
+		a.AdaptiveWarmMax == b.AdaptiveWarmMax &&
 		a.RunnerGroupID == b.RunnerGroupID &&
 		a.ScaleSetDisabled == b.ScaleSetDisabled &&
 		sameStringMap(a.HostSelector, b.HostSelector)
@@ -107,7 +119,7 @@ func (s *Service) selectWarmHost(ctx context.Context, pool core.RunnerPool, now 
 		return scheduler.Decision{}, errors.New("pool changed before warm admission")
 	}
 	demand := s.liveAdmissionDemand(now)
-	status := warmStatus(pool, pools, hosts, workers, demand, false, now)
+	status := s.poolWarmStatusFromMemory(pool, pools, hosts, workers, demand, false, now)
 	if !status.WarmAllowed {
 		reason := status.WarmBlockedReason
 		if reason == "" {

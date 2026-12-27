@@ -73,6 +73,15 @@ let activeRefreshIdentity='';
 let historyOffset=0;
 let historyRequestSequence=0;
 let historyLastUpdated=0;
+// When each list in snapshot last arrived; a retained list keeps its old time.
+const snapshotAt={};
+// Set by the last refresh, so the token field it points to stays visible.
+let apiTokenRejected=false;
+// Whether any sign-in status has arrived, and the failure message still shown.
+let authKnown=false;
+// The token that the last sign-in status was for, and the failure message still shown.
+let authToken=null;
+let authErrorText='';
 let repositoryInventoryAt=0;
 let dashboardIdentity='';
 let deployerAppsLastLoaded=0;
@@ -87,10 +96,9 @@ let deployerPortProbeResult=null;
 let deployerPortProbeTimer=null;
 // Generation whose resume POST is in flight; survives banner redraws.
 let maintenanceResumePending='';
-function clearDashboardSnapshot(){
+// What the server said, but not what the person typed or did.
+function clearDashboardData(){
   snapshotGeneration++;
-  resetSmokeVerification();
-  resetOnboardingPreflight();
   deployerBootstrapStatus=null;
   deployerAppsLastLoaded=0;
   deployerAppsReload=false;
@@ -99,7 +107,8 @@ function clearDashboardSnapshot(){
   deployerAppsRenderedWithoutRepos=false;
   if(els.deployerAppsList)els.deployerAppsList.textContent='Discovering TrueNAS apps…';
   for(const key of Object.keys(snapshot))delete snapshot[key];
-  resetConnectAll();
+  for(const key of Object.keys(snapshotAt))delete snapshotAt[key];
+  apiTokenRejected=false;
   repositoryInventoryAt=0;
   githubQueueGeneration++;
   githubQueueScan={loading:false,complete:false,at:0,rows:[],total:0};
@@ -107,13 +116,20 @@ function clearDashboardSnapshot(){
   recommendationCache={key:'',at:0,value:new Map(),errors:[]};
   efficiencyCache={key:'',at:0,value:[],errors:[]};
   latencyCache={at:0,value:null,error:''};
+  historyLastUpdated=0;
+  historyRequestSequence++;
+}
+function clearDashboardSnapshot(){
+  clearDashboardData();
+  resetSmokeVerification();
+  resetOnboardingPreflight();
+  clearOrganizationMigration();
+  resetConnectAll();
   hostDrafts.clear();
   hostCPUOvercommitDrafts.clear();
   hostAvailabilityDrafts.clear();
   hostUpdateChecks.clear();
   hostUpdateOperations.clear();
-  historyLastUpdated=0;
-  historyRequestSequence++;
 }
 // Kept byte-for-byte in sync with the dev CLI template by dashboard-ux.test.cjs.
 const smokeWorkflow=String.raw`name: RunnerHub smoke

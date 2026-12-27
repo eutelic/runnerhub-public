@@ -94,7 +94,8 @@ func (b *HTTPBackend) RerunWorkflowJob(ctx context.Context, scope core.GitHubSco
 }
 
 // postRunAction sends one request about a run or a job ("runs" or "jobs") and
-// never repeats it. A caller that stops
+// never repeats it, except in another API version after an Enterprise Server
+// refused the first (see apiVersionTransport). A caller that stops
 // before sending gets a refusal; a request already sent gets RunActionStopGrace
 // to finish, and after that its outcome is unknown.
 func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope, resource string, id int64, action string, want int) error {
@@ -106,7 +107,7 @@ func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope,
 	}
 	token, err := b.actionsWriteToken(ctx, scope)
 	if err != nil {
-		return &RunActionRejected{fmt.Errorf("get github token: %w", err)}
+		return &RunActionRejected{&tokenError{withOperation(err, operationActionToken)}}
 	}
 	path := b.scopeBasePath(scope) + "/actions/" + resource + "/" + strconv.FormatInt(id, 10) + "/" + action
 	endpoint, err := apiEndpoint(b.baseURL, path)
@@ -130,6 +131,10 @@ func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope,
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
+		var refused *APIVersionError
+		if errors.As(err, &refused) {
+			return &RunActionRejected{refused}
+		}
 		return fmt.Errorf("github %s request failed: %w", action, err)
 	}
 	defer resp.Body.Close()
@@ -138,7 +143,7 @@ func (b *HTTPBackend) postRunAction(ctx context.Context, scope core.GitHubScope,
 	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	failure := &appHTTPError{
-		status: resp.StatusCode, headers: resp.Header,
+		status: resp.StatusCode, headers: resp.Header, operation: action,
 		message: fmt.Sprintf("github api POST %s returned %d: %s", path, resp.StatusCode, sanitizeErrorBody(raw, token)),
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {

@@ -175,6 +175,9 @@
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   if(scope.document){
     scope.document.getElementById('operations-refresh')?.addEventListener('click',loadOperations);
+    // Back can show this page again after a sign-out, so it loads itself anew.
+    scope.addEventListener?.('pagehide',event=>{if(event.persisted)scope.document.body.classList.add('hidden')});
+    scope.addEventListener?.('pageshow',event=>{if(event.persisted)scope.location.reload()});
     loadOperations();
   }
 })(typeof window!=='undefined'?window:globalThis);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/fleet"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -72,7 +74,7 @@ func (w *Watchdog) Run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		if _, err := w.Once(ctx); err != nil && ctx.Err() == nil {
-			_ = w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "error", SafeDetail: truncate(err.Error())})
+			_ = w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "error", SafeDetail: truncate(publicerr.Reason("stuck-job scan", err))})
 		}
 		select {
 		case <-ctx.Done():
@@ -155,10 +157,17 @@ func (w *Watchdog) scanRepo(ctx context.Context, repo string, pools []core.Runne
 	if err != nil {
 		return nil, err
 	}
+	hosts, refused, err := w.withoutRefusedRunners(ctx, hosts, pools, w.now())
+	if err != nil {
+		return nil, err
+	}
 	var findings []Finding
 	var errs []error
 	for _, q := range queued {
 		job := Job{RunID: q.RunID, Attempt: q.RunAttempt, JobID: q.ID, Name: q.Name, Labels: q.Labels, QueuedAt: q.CreatedAt}
+		if servedByAny(job, refused) {
+			continue
+		}
 		f, stuck := evaluateJob(job, repo, pools, hosts, workers, w.now(), w.Policy)
 		if !stuck {
 			continue
@@ -167,6 +176,49 @@ func (w *Watchdog) scanRepo(ctx context.Context, repo string, pools []core.Runne
 		errs = append(errs, w.audit(ctx, f))
 	}
 	return findings, errors.Join(errs...)
+}
+
+// withoutRefusedRunners returns the pools that get no workers because GitHub
+// refuses the runner version in their image, and the hosts with every refused
+// runner of their own held, so that they do not count as room. Jobs there wait
+// for an update: a new listener session or a re-run would not start them.
+func (w *Watchdog) withoutRefusedRunners(ctx context.Context, hosts []core.Host, pools []core.RunnerPool, now time.Time) ([]core.Host, []core.RunnerPool, error) {
+	recent, ok := w.Store.(store.RecentWorkerReader)
+	if !ok {
+		return hosts, nil, nil
+	}
+	workers, err := recent.ListWorkersForWindow(ctx, now.Add(-core.RunnerRefusalWindow))
+	if err != nil {
+		return nil, nil, err
+	}
+	refusals := core.RunnerRefusals(workers, now)
+	hosts = slices.Clone(hosts)
+	var out []core.RunnerPool
+	for _, pool := range pools {
+		if _, refused := fleet.PoolRunnerRefusal(refusals, pool); refused {
+			out = append(out, pool)
+		}
+		if core.RunnerImage(pool.Isolation, pool.Image) != "" {
+			continue
+		}
+		for i, h := range hosts {
+			if r, refused := refusals[core.RunnerSource(core.Worker{HostID: h.ID, Isolation: pool.Isolation})]; refused {
+				held := maps.Clone(h.HeldRunners)
+				if held == nil {
+					held = map[core.IsolationMode]string{}
+				}
+				held[pool.Isolation] = "GitHub refuses runner version " + r.Version
+				hosts[i].HeldRunners = held
+			}
+		}
+	}
+	return hosts, out, nil
+}
+
+func servedByAny(job Job, pools []core.RunnerPool) bool {
+	return slices.ContainsFunc(pools, func(p core.RunnerPool) bool {
+		return labelsServable(job.Labels, append([]string{p.ScaleSetName}, p.Labels...))
+	})
 }
 
 // evaluateJob checks a job against every pool that can serve it. The job is

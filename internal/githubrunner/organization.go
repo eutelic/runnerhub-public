@@ -40,6 +40,9 @@ func (c *HTTPCatalog) ForOrganizationInstallation(ctx context.Context, scope cor
 func (s *GitHubAppTokenSource) checkOrganizationInstallation(ctx context.Context, scope core.GitHubScope, id int64) error {
 	jwt, err := s.appJWT(ctx)
 	if err != nil {
+		if failure := apiVersionFailure(err); failure != nil {
+			return failure
+		}
 		return errors.New("cannot authenticate the configured GitHub App to verify the organization installation")
 	}
 	var installation struct {
@@ -54,10 +57,13 @@ func (s *GitHubAppTokenSource) checkOrganizationInstallation(ctx context.Context
 	if err := s.appRequest(ctx, http.MethodGet, installationPath(scope), jwt, nil, http.StatusOK, &installation); err != nil {
 		var upstream *appHTTPError
 		if errors.As(err, &upstream) {
-			if !RateLimitRetryAt(err).IsZero() {
-				return &CatalogStatusError{Status: upstream.status, RateLimited: true}
+			if retryAt := RateLimitRetryAt(err); !retryAt.IsZero() {
+				return &CatalogStatusError{Status: upstream.status, RateLimited: true, RetryAt: retryAt}
 			}
 			return fmt.Errorf("cannot verify organization installation (GitHub returned %d); confirm the configured App is installed on this organization", upstream.status)
+		}
+		if failure := apiVersionFailure(err); failure != nil {
+			return failure
 		}
 		return errors.New("cannot verify organization installation with GitHub; retry before enabling the pool")
 	}
@@ -85,6 +91,9 @@ func (t organizationTokens) Token(ctx context.Context, scope core.GitHubScope) (
 	}
 	key := scopeCacheKey(scope) + ":installation:" + strconv.FormatInt(t.id, 10)
 	token, err := t.app.cachedToken(ctx, scope, key, t.id, "")
+	if retryAt := RateLimitRetryAt(err); !retryAt.IsZero() {
+		return "", &CatalogStatusError{Status: http.StatusTooManyRequests, RateLimited: true, RetryAt: retryAt}
+	}
 	if err != nil {
 		return "", errors.New("cannot obtain organization installation access; confirm the App installation is active")
 	}

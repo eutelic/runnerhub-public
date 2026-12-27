@@ -30,6 +30,9 @@ type FleetAlert struct {
 	// AcknowledgedSeverity is the severity the operator acknowledged. A later,
 	// higher severity notifies again. Empty (older rows) covers every severity.
 	AcknowledgedSeverity string `json:"acknowledgedSeverity,omitempty"`
+	// Sources are the public repositories this incident has named so far. One
+	// more ends the acknowledgment and notifies again.
+	Sources []string `json:"sources,omitempty"`
 	// Announced means a notification was queued for this incident at some point.
 	// What the receiver actually got is recorded by the delivery store.
 	Announced bool `json:"announced,omitempty"`
@@ -127,7 +130,8 @@ type FleetAlertDeliveryStore interface {
 	// per destination, the only open events waiting to be sent for it. None
 	// withdraws all. An event whose severity was already announced to its
 	// destination is not queued again; a critical one may repeat after
-	// FleetAlertCriticalRepeat if the severity rose again since.
+	// FleetAlertCriticalRepeat if the severity rose again since. An event with a
+	// source that was not announced yet is always queued.
 	SaveFleetAlertIncident(ctx context.Context, alert FleetAlert, incidentID string, events []FleetAlertDelivery) error
 	// ResolveFleetAlertIncident saves a closed alert, withdraws its waiting open
 	// events, and queues each of events only if its destination may have

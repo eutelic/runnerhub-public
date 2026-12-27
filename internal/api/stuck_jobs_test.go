@@ -54,6 +54,19 @@ func TestListenerConfigCarriesLatestSessionRefresh(t *testing.T) {
 	if got := refresh(); got != "refresh/p/2" {
 		t.Fatalf("refresh = %q, want the pool's latest", got)
 	}
+	// The clock was a year ahead when the first of these was written.
+	for _, a := range []store.StuckJobAction{
+		{ID: "refresh/p/9", CreatedAt: at.AddDate(1, 0, 0)},
+		{ID: "refresh/p/4", CreatedAt: at.Add(5 * time.Minute)},
+	} {
+		a.Kind, a.PoolID = store.StuckJobRefresh, "p"
+		if ok, err := db.ClaimStuckJobAction(t.Context(), a); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+	}
+	if got := refresh(); got != "refresh/p/4" {
+		t.Fatalf("refresh = %q, want the one written last", got)
+	}
 	// Dropping the value would restart every refreshed listener.
 	svc.Store = brokenStuckJobStore{db}
 	w := httptest.NewRecorder()

@@ -302,3 +302,34 @@ test('onboarding stages distinguish connection requested, listener ready, and sm
   assert.equal(element('smoke-job-success').classList.contains('hidden'), true);
   assert.equal(element('smoke-job-success').innerHTML, '');
 });
+
+test('connection choices follow the server and only fill in the matching form', () => {
+  const {ctx, element, calls} = createDashboard();
+  ctx.result = {repository: 'acme/app', connectionOptions: [
+    {kind: 'shared-standard', title: 'Shared', label: 'runnerhub-org', available: true, recommended: true, detail: 'ok'},
+    {kind: 'shared-publisher', title: 'Publisher', label: 'runnerhub-publisher', available: false, detail: '<i>off</i>'},
+    {kind: 'dedicated', title: 'Dedicated', label: 'runnerhub', available: true, connected: true, detail: 'ok'},
+    {kind: 'other" onclick="x', title: 'Unknown', available: true}
+  ]};
+  const html = vm.runInContext('renderConnectionOptions(result)', ctx);
+  assert.match(html, /recommended/);
+  assert.match(html, /data-connection-kind="shared-standard"/);
+  assert.doesNotMatch(html, /data-connection-kind="(shared-publisher|dedicated|other)/);
+  assert.doesNotMatch(html, /<i>|Unknown/);
+
+  const options = [{value: 'acme/app', selected: false}, {value: 'acme/web', selected: true}];
+  element('org-pool-repositories').options = options;
+  element('org-pool-account').value = 'acme';
+  vm.runInContext("lastOnboardingPreflight=result;organizationPoolInstallations=[{id:7,account:'acme'}]", ctx);
+  const before = calls.length;
+  vm.runInContext("chooseConnection('shared-publisher')", ctx);
+  assert.equal(options[0].selected, false);
+  vm.runInContext("chooseConnection('shared-standard')", ctx);
+  assert.deepEqual(options.map(o => o.selected), [true, false]);
+  assert.equal(element('org-pool-name').value, 'runnerhub-org');
+  assert.equal(element('org-pool-isolation').value, 'container-trusted');
+  // An existing pool keeps its own class, so none is chosen for it.
+  vm.runInContext("lastOnboardingPreflight.connectionOptions[0].poolId='org1';chooseConnection('shared-standard')", ctx);
+  assert.equal(element('org-pool-isolation').value, '');
+  assert.equal(calls.length, before);
+});

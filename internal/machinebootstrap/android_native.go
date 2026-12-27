@@ -1,5 +1,19 @@
 package machinebootstrap
 
+import "errors"
+
+// ErrAndroidAgentRunning means the setup stopped before replacing anything
+// because the machine's Android agent is running. Stopping it would also stop its jobs.
+var ErrAndroidAgentRunning = errors.New("the Android agent is still running on this machine")
+
+// androidAgentRunningExit is the script's exit status for that refusal.
+const androidAgentRunningExit = 62
+
+// ErrSetupRunning means that another setup on the same machine had not ended.
+var ErrSetupRunning = errors.New("another setup is still running on this machine")
+
+const setupRunningExit = 63
+
 // This native process-provider bootstrap is intentionally a separate systemd
 // service and Linux account. It never stops or replaces the existing
 // runnerhub-agent Docker container, preserving ordinary RunnerHub CI.
@@ -9,10 +23,11 @@ func startAndroidNativeScript(req Request, token, tokenPath string) string {
 NATIVE_USER=runnerhub-android
 NATIVE_HOME=/var/lib/runnerhub-android
 STATE_DIR="$NATIVE_HOME/state"
-RUNNER_DIR=/usr/local/share/runnerhub-android/actions-runner
+RUNNER_BASE=/usr/local/share/runnerhub-android
+RUNNER_DIR="$RUNNER_BASE/actions-runner"
 SERVICE=runnerhub-android-agent
-RUNNER_VERSION=2.338.2
-RUNNER_SHA=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+RUNNER_VERSION=2.339.1
+RUNNER_SHA=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
 if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
   echo "Android KVM native agent requires Linux x86_64" >&2
   exit 61
@@ -28,7 +43,7 @@ if [ "$need_runtime_tools" = true ] && command -v apt-get >/dev/null 2>&1; then
   sudo_cmd apt-get update -qq
   sudo_cmd apt-get install -y --no-install-recommends curl tar coreutils python3 unzip ca-certificates
 fi
-for bin in curl tar sha256sum python3 unzip bash systemctl; do
+for bin in curl tar sha256sum python3 unzip bash systemctl flock; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "Missing prerequisite $bin on native Android KVM host" >&2
     exit 61
@@ -37,10 +52,13 @@ done
 # The native account is never added to docker or sudo. The SSH bootstrap user
 # temporarily uses Docker only to extract our trusted agent build.
 ensure_docker
-if sudo_cmd systemctl is-active --quiet "$SERVICE"; then
-  echo "Dedicated Android KVM agent is already running; refusing to replace it" >&2
-  exit 62
-fi
+refuse_running_agent() {
+  if sudo_cmd systemctl is-active --quiet "$SERVICE"; then
+    echo "The Android KVM agent is still running, so setup did not replace it. Drain the host first: disable it in RunnerHub and wait for its jobs. Then run: sudo systemctl stop $SERVICE. Wait until RunnerHub shows the host as offline, and run setup again." >&2
+    exit 62
+  fi
+}
+refuse_running_agent
 if ! getent group kvm >/dev/null 2>&1; then
   echo "KVM group is missing from the host" >&2
   exit 61
@@ -55,10 +73,21 @@ done
 # The reusable GitHub runner distribution is a root-managed trust anchor.
 # Each JIT job runs in its own private copy; the native account must never
 # be able to rewrite the template for subsequent jobs.
-sudo_cmd install -d -m 0755 -o root -g root /usr/local/share/runnerhub-android
-sudo_cmd install -d -m 0755 -o root -g root "$RUNNER_DIR"
-sudo_cmd chown -R root:root "$RUNNER_DIR"
-sudo_cmd chmod -R a+rX "$RUNNER_DIR"
+sudo_cmd install -d -m 0755 -o root -g root "$RUNNER_BASE"
+# Keep other setups out until this shell ends. The lock file is never replaced,
+# and jobs of the native account cannot open it.
+sudo_cmd touch "$RUNNER_BASE/.setup.lock"
+sudo_cmd chown "$(id -u)" "$RUNNER_BASE/.setup.lock"
+sudo_cmd chmod 0600 "$RUNNER_BASE/.setup.lock"
+exec 9<"$RUNNER_BASE/.setup.lock"
+if ! flock -n 9; then
+  echo "Another Android setup is still running on this machine" >&2
+  exit 63
+fi
+if [ -d "$RUNNER_DIR" ] && [ ! -L "$RUNNER_DIR" ]; then
+  sudo_cmd chown -R root:root "$RUNNER_DIR"
+  sudo_cmd chmod -R a+rX "$RUNNER_DIR"
+fi
 sudo_as "$NATIVE_USER" python3 -c 'import os,fcntl,stat; s=os.stat("/dev/kvm"); assert stat.S_ISCHR(s.st_mode); fd=os.open("/dev/kvm",os.O_RDWR); assert fcntl.ioctl(fd,0xAE00,0)==12; os.close(fd)'
 if [ "$(getconf _NPROCESSORS_ONLN)" -lt 4 ]; then
   echo "Android emulator needs at least 4 available CPU cores" >&2
@@ -80,8 +109,10 @@ pull_agent_image
 tmp="$(mktemp -d /tmp/runnerhub-android-setup.XXXXXX)"
 stage_id=""
 installing_token=false
+runner_stage=""
 cleanup_stage() {
   rm -rf "$tmp"
+  if [ -n "$runner_stage" ]; then (sudo_cmd rm -rf "$runner_stage") || true; fi
   if [ "$installing_token" = true ]; then
     (sudo_cmd rm -f "$NATIVE_TOKEN") || true
   fi
@@ -90,6 +121,8 @@ cleanup_stage() {
 trap cleanup_stage 0
 trap 'exit 1' 1 2 15
 installed_runner_version="$(sudo_as "$NATIVE_USER" cat "$RUNNER_DIR/.runnerhub-runner-version" 2>/dev/null || true)"
+# Remove what an interrupted setup left behind. Only setup uses this name.
+sudo_cmd find "$RUNNER_BASE" -mindepth 1 -maxdepth 1 -type d -name '.actions-runner-setup.??????????' -exec rm -rf {} +
 if [ "$installed_runner_version" != "$RUNNER_VERSION" ]; then
   echo "Downloading verified GitHub Actions runner $RUNNER_VERSION..."
   curl -fL --retry 3 --connect-timeout 15 \
@@ -105,11 +138,55 @@ if [ "$installed_runner_version" != "$RUNNER_VERSION" ]; then
   if [ -z "$dep_path" ]; then echo "Pinned runner has no dependency installer" >&2; exit 61; fi
   tar -xzf "$tmp/actions-runner.tar.gz" -C "$tmp/runtime-deps" "$dep_path"
   sudo_cmd bash "$tmp/runtime-deps/$dep_path"
-  sudo_cmd tar -xzf "$tmp/actions-runner.tar.gz" -C "$RUNNER_DIR" --no-same-owner
-  sudo_cmd chown -R root:root "$RUNNER_DIR"
-  sudo_cmd chmod -R a+rX "$RUNNER_DIR"
+  # Unpack beside the installed runner, on the same filesystem, so that a
+  # failure or reboot before the swap leaves the installed one untouched.
+  runner_stage="$(sudo_cmd mktemp -d "$RUNNER_BASE/.actions-runner-setup.XXXXXXXXXX")"
+  staged_runner="$runner_stage/runner"
+  sudo_cmd mkdir "$staged_runner"
+  sudo_cmd tar -xzf "$tmp/actions-runner.tar.gz" -C "$staged_runner" --no-same-owner
+  sudo_cmd chown -R root:root "$staged_runner"
+  sudo_cmd chmod -R a+rX "$staged_runner"
+  sudo_cmd chmod 0755 "$runner_stage" "$staged_runner"
+  check_staged_runner() {
+    for file in run.sh bin/Runner.Listener bin/Runner.Worker; do
+      if ! sudo_as "$NATIVE_USER" test -x "$staged_runner/$file"; then
+        echo "The unpacked runner is incomplete: $file is missing" >&2
+        exit 61
+      fi
+    done
+  }
+  check_staged_runner
   printf '%s\n' "$RUNNER_VERSION" > "$tmp/runner-version"
-  sudo_cmd install -m 0644 -o root -g root "$tmp/runner-version" "$RUNNER_DIR/.runnerhub-runner-version"
+  sudo_cmd install -m 0644 -o root -g root "$tmp/runner-version" "$staged_runner/.runnerhub-runner-version"
+  sudo_cmd sync -f "$staged_runner"
+  # The agent may have been started, or the copy damaged, in the meantime.
+  refuse_running_agent
+  check_staged_runner
+  # Exchange both directories in one step (renameat2 with RENAME_EXCHANGE), so
+  # a runner is always in place. Filesystems without it need two renames.
+  sudo_cmd python3 -I -c '
+import ctypes, errno, os, sys
+new, current = sys.argv[1:]
+if not os.path.lexists(current):
+    os.rename(new, current)
+    sys.exit()
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.syscall(ctypes.c_long(316), -100, os.fsencode(new), -100, os.fsencode(current), ctypes.c_uint(2)) == 0:
+    sys.exit()
+code = ctypes.get_errno()
+if code not in (errno.ENOSYS, errno.EINVAL, errno.EXDEV):
+    raise OSError(code, os.strerror(code), current)
+old = os.path.join(os.path.dirname(new), "replaced")
+os.rename(current, old)
+try:
+    os.rename(new, current)
+except OSError:
+    os.rename(old, current)
+    raise
+' "$staged_runner" "$RUNNER_DIR"
+  # The staging directory now holds the replaced runner, if there was one.
+  sudo_cmd rm -rf "$runner_stage"
+  runner_stage=""
 fi
 sudo_as "$NATIVE_USER" test -x "$RUNNER_DIR/run.sh"
 echo "Extracting RunnerHub agent from published image..."

@@ -11,8 +11,10 @@ import (
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/policy"
 	"github.com/eutelic/runnerhub/internal/provider"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/telemetry"
 	"net/http"
 	"reflect"
 	"slices"
@@ -58,20 +60,70 @@ func (s *Service) listWorkersForWindow(ctx context.Context, cutoff time.Time) ([
 	return s.Store.ListWorkers(ctx)
 }
 
-func (s *Service) workers(w http.ResponseWriter, r *http.Request) {
-	var v []core.Worker
-	var err error
-	if r.URL.Query().Get("excludeDeleted") == "true" {
-		v, err = s.listNonDeletedWorkers(r.Context())
-	} else {
-		v, err = s.Store.ListWorkers(r.Context())
+// poolHistoryWorkers is how many of a pool's workers a summary reads at least.
+const poolHistoryWorkers = store.KeptPoolWorkers
+
+// listPoolHistory returns every non-deleted worker, those updated within window
+// and the poolHistoryWorkers most recently updated ones of each given pool.
+// Reading the whole ledger instead would block all other database access for
+// longer the more jobs have ever run.
+func (s *Service) listPoolHistory(ctx context.Context, pools []core.RunnerPool, window time.Duration) ([]core.Worker, error) {
+	history, ok := s.Store.(store.PoolHistoryReader)
+	if !ok {
+		// Compatibility for non-SQLite implementations of Store.
+		return s.Store.ListWorkers(ctx)
 	}
+	workers, err := s.listWorkersForWindow(ctx, time.Now().Add(-window-workerWindowSkewMargin))
 	if err != nil {
-		problem(w, 500, err)
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(workers))
+	for i := range workers {
+		seen[workers[i].ID] = struct{}{}
+	}
+	for _, pool := range pools {
+		recent, err := history.ListRecentPoolWorkers(ctx, pool.ID, poolHistoryWorkers)
+		if err != nil {
+			return nil, err
+		}
+		for _, worker := range recent {
+			if _, dup := seen[worker.ID]; !dup {
+				seen[worker.ID] = struct{}{}
+				workers = append(workers, worker)
+			}
+		}
+	}
+	return workers, nil
+}
+
+// listSizingHistory returns the workers that decide the recommended size of
+// pool. Many short jobs can lie in front of them, so it reads as far back as
+// sizing looks if it has to.
+func (s *Service) listSizingHistory(ctx context.Context, pool core.RunnerPool) ([]core.Worker, error) {
+	reader, ok := s.Store.(store.PoolHistoryReader)
+	if !ok {
+		return s.Store.ListWorkers(ctx)
+	}
+	history := telemetry.SizingHistory{Pool: pool, Skew: workerWindowSkewMargin}
+	cutoff := time.Now().Add(-telemetry.ResourceHistoryMaxAge - workerWindowSkewMargin)
+	err := reader.ScanPoolWorkers(ctx, pool.ID, cutoff, history.Add)
+	return history.Workers, err
+}
+
+func (s *Service) workers(w http.ResponseWriter, r *http.Request) {
+	page, err := parseWorkerPage(r.URL.Query())
+	if err != nil {
+		problem(w, http.StatusBadRequest, err)
 		return
 	}
-	if pool := r.URL.Query().Get("pool"); pool != "" {
-		v = slices.DeleteFunc(v, func(worker core.Worker) bool { return worker.PoolID != pool })
+	v, status, err := s.readWorkers(r, page)
+	if err != nil {
+		problem(w, status, err)
+		return
+	}
+	if page.limit > 0 && len(v) > page.limit {
+		v = v[:page.limit]
+		w.Header().Set("Link", nextWorkerPage(r.URL.Query(), v[len(v)-1].ID))
 	}
 	principal := auth.PrincipalFrom(r.Context())
 	if principal.MCP || r.URL.Query().Get("excludeDiagnostics") == "true" {
@@ -325,6 +377,12 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, errors.New("github backend is not configured"))
 		return
 	}
+	// Read the body first, so that a slow client neither stalls admission nor
+	// works with a pool that was read long ago.
+	var in createWorkerRequest
+	if !decode(w, r, &in) {
+		return
+	}
 	s.workerScheduleMu.Lock()
 	defer s.workerScheduleMu.Unlock()
 	if err := s.requireAdmissionOpen(r.Context()); err != nil {
@@ -336,15 +394,15 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 		problem(w, 404, err)
 		return
 	}
-	var in createWorkerRequest
-	if !decode(w, r, &in) {
-		return
-	}
 	if in.Repository == "" && pool.Scope.Kind == core.ScopeRepository {
 		in.Repository = pool.Scope.Owner + "/" + pool.Scope.Repository
 	}
 	if pool.Scope.Kind == core.ScopeOrganization && (strings.TrimSpace(in.Repository) == "" || in.Public) {
 		problem(w, http.StatusForbidden, errors.New("manual organization workers require an allowlisted private repository"))
+		return
+	}
+	if pool.ScaleSetDisabled {
+		problem(w, http.StatusForbidden, fmt.Errorf("pool %q is disabled; enable it before starting a worker", pool.Name))
 		return
 	}
 	if err := s.requireSafeSecurity(r.Context(), pool, in.Repository); err != nil {
@@ -353,6 +411,10 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.Policy.Evaluate(policy.Request{Pool: pool, Repository: in.Repository, Workflow: in.Workflow, Public: in.Public}); err != nil {
 		problem(w, 403, err)
+		return
+	}
+	if err := s.requireAcceptedRunner(r.Context(), pool, time.Now()); err != nil {
+		problem(w, 409, err)
 		return
 	}
 	decision, err := s.selectAdmissionHost(r.Context(), pool, false, time.Now())
@@ -370,34 +432,82 @@ func (s *Service) createWorker(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	aggregateResources := pool.Isolation == core.IsolationContainerDinD && scheduler.HostSupportsAggregateResourceGroups(decision.Host)
 	worker := core.Worker{ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: jit.RunnerName, GitHubRunnerID: jit.RunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, EgressPolicy: pool.EgressPolicy, EgressAllow: pool.EgressAllow, Repository: in.Repository, WorkflowRef: in.Workflow, CreatedAt: now, UpdatedAt: now}
-	if err := s.Store.UpsertWorker(r.Context(), worker); err != nil {
-		_ = s.GitHub.DeleteRunner(r.Context(), pool.Scope, jit.RunnerID)
-		problem(w, 500, err)
-		return
-	}
+	s.idleSleep.touch(worker.HostID)
 	spec := provider.NewWorkerSpec(pool, worker, jit.EncodedConfig)
 	spec.CPUWeight = scheduler.WorkerCPUWeight(decision, pool)
-	if err := s.Hub.Enqueue(worker.HostID, agent.Command{Type: agent.CommandCreate, WorkerID: id, Provider: worker.ProviderID, Spec: &spec}); err != nil {
-		worker.State = core.WorkerFailed
-		worker.FailureReason = truncate(err.Error())
-		worker.FailedAt = time.Now().UTC()
-		worker.UpdatedAt = worker.FailedAt
-		_ = s.Store.UpsertWorker(r.Context(), worker)
-		delErr := s.GitHub.DeleteRunner(r.Context(), pool.Scope, jit.RunnerID)
-		detail := worker.FailureReason
-		if delErr != nil {
-			detail += "; github cleanup: " + truncate(delErr.Error())
+	if err := s.queueManualWorker(r.Context(), pool, worker, spec); err != nil {
+		s.removeRefusedRunner(r.Context(), pool, jit)
+		status := http.StatusInternalServerError
+		if errors.Is(err, errPoolChanged) {
+			status, err = http.StatusConflict, fmt.Errorf("pool %q changed or was disabled while the worker was being prepared; try again", pool.Name)
 		}
-		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "request_worker", ResourceType: "worker", ResourceID: id, Result: "error", SafeDetail: truncate(detail)})
-		problem(w, 500, err)
+		problem(w, status, err)
 		return
 	}
-	s.advanceAdmissionTurn(pool.ID, time.Now())
+	s.advanceAdmissionTurn(pool, time.Now())
 	if s.Metrics != nil {
 		s.Metrics.RunnerRequested()
 	}
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "request_worker", ResourceType: "worker", ResourceID: id, Result: "ok", SafeDetail: decision.Reason})
 	writeJSON(w, 202, worker)
+}
+
+// errPoolChanged means that the pool was edited or disabled after the request
+// read it, so its worker would start with the old profile.
+var errPoolChanged = errors.New("pool changed or was disabled during the request")
+
+// queueManualWorker holds poolSaveMu from the last look at the pool until the
+// worker is queued, so that no save can come in between.
+func (s *Service) queueManualWorker(ctx context.Context, pool core.RunnerPool, worker core.Worker, spec provider.WorkerSpec) error {
+	s.poolSaveMu.Lock()
+	defer s.poolSaveMu.Unlock()
+	if !s.poolUnchanged(ctx, pool) {
+		return errPoolChanged
+	}
+	if err := s.Store.UpsertWorker(ctx, worker); err != nil {
+		return err
+	}
+	err := s.Hub.Enqueue(worker.HostID, agent.Command{Type: agent.CommandCreate, WorkerID: worker.ID, Provider: worker.ProviderID, Spec: &spec})
+	if err == nil {
+		return nil
+	}
+	// The worker is saved already, so record the failure even if the client left.
+	ctx = context.WithoutCancel(ctx)
+	worker.State = core.WorkerFailed
+	err = publicerr.Hide("request_worker "+worker.ID, fmt.Errorf("the worker could not be queued: %w", err))
+	worker.FailureReason = truncate(err.Error())
+	worker.FailedAt = time.Now().UTC()
+	worker.UpdatedAt = worker.FailedAt
+	_ = s.Store.UpsertWorker(ctx, worker)
+	_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor(ctx), Action: "request_worker", ResourceType: "worker", ResourceID: worker.ID, Result: "error", SafeDetail: worker.FailureReason})
+	return err
+}
+
+// refusedRunnerRemovalTimeout is short, because the caller holds
+// workerScheduleMu.
+const refusedRunnerRemovalTimeout = 10 * time.Second
+
+// removeRefusedRunner removes the GitHub runner of a manual worker that was not
+// started. The client may be gone by now, so its context does not count. Nobody
+// retries a failed removal, so the audit log names the runner that stays.
+func (s *Service) removeRefusedRunner(ctx context.Context, pool core.RunnerPool, jit githubrunner.JITConfig) {
+	ctx = context.WithoutCancel(ctx)
+	removal, cancel := context.WithTimeout(ctx, refusedRunnerRemovalTimeout)
+	defer cancel()
+	err := s.GitHub.DeleteRunner(removal, pool.Scope, jit.RunnerID)
+	if err == nil || errors.Is(err, githubrunner.ErrNotFound) {
+		return
+	}
+	publicerr.Log(fmt.Sprintf("remove_refused_runner %d", jit.RunnerID), err)
+	reason := githubrunner.PublicFailure(err)
+	switch {
+	case errors.Is(err, githubrunner.ErrRemovalRefused):
+		reason = "GitHub refused the removal"
+	case errors.Is(err, context.DeadlineExceeded):
+		reason = "GitHub did not answer in time"
+	}
+	_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor(ctx), Action: "remove_refused_runner", ResourceType: "pool", ResourceID: pool.ID, Result: "error",
+		SafeDetail: truncate(fmt.Sprintf("GitHub runner %d (%s) was registered but never started, and may still be listed on GitHub: %s", jit.RunnerID, jit.RunnerName, reason))})
 }
 
 type createScaleWorkerRequest struct {
@@ -440,7 +550,8 @@ func (s *Service) createScaleWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if pool.ScaleSetDisabled {
-		s.refuseScaleWorker(w, r, pool, http.StatusForbidden, errors.New("scale set is disabled"))
+		// The listener may have asked for admission before that; see errPoolChanged below.
+		s.refuseScaleWorker(w, r, pool, http.StatusConflict, errors.New("scale set is disabled"))
 		return
 	}
 	if strings.TrimSpace(in.RunnerName) == "" || strings.TrimSpace(in.JITConfig) == "" {
@@ -455,7 +566,7 @@ func (s *Service) createScaleWorker(w http.ResponseWriter, r *http.Request) {
 		in.Repository = pool.Scope.Owner + "/" + pool.Scope.Repository
 	}
 	if err := s.requireSafeSecurity(r.Context(), pool, in.Repository); err != nil {
-		s.refuseScaleWorker(w, r, pool, http.StatusForbidden, err)
+		s.refuseScaleWorker(w, r, pool, http.StatusForbidden, publicerr.Hide("scale_request_worker for pool "+pool.ID, err))
 		return
 	}
 	if err := s.Policy.Evaluate(policy.Request{Pool: pool, Repository: in.Repository, Workflow: in.Workflow}); err != nil {
@@ -467,11 +578,20 @@ func (s *Service) createScaleWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Warm {
+		// The admission below cannot read it: it holds the scheduling lock.
+		s.refreshWarmHistory(r.Context(), time.Now(), pool)
 		// Serialize opt-out and pool edits with the final warm reservation.
 		s.poolMutationMu.Lock()
 		defer s.poolMutationMu.Unlock()
 	}
 	worker, err := s.enqueueWorker(r.Context(), pool, in.RunnerName, in.GitHubRunnerID, in.JITConfig, in.Repository, in.Workflow, in.RequireDemand, in.Warm)
+	if errors.Is(err, errPoolChanged) {
+		// 409 makes the listener remove the runner, acknowledge GitHub's message
+		// and ask again while jobs are waiting. After any other refusal it stops
+		// without acknowledging, and GitHub sends the same message again.
+		s.refuseScaleWorker(w, r, pool, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		problem(w, 409, err)
 		return
@@ -596,7 +716,7 @@ func applyScaleEventState(wk *core.Worker, in scaleEventRequest, state string) e
 		}
 	case "failed":
 		wk.State = core.WorkerFailed
-		wk.FailureReason = truncate(in.Detail)
+		wk.FailureReason = truncate(loggedAgentReason("scale-set report for worker "+wk.ID, in.Detail))
 		wk.FailedAt = time.Now().UTC()
 		if wk.JobResult == "" {
 			wk.JobResult = "failed"
@@ -699,7 +819,7 @@ func isTerminalScaleEvent(state string) bool {
 }
 
 func (s *Service) respondForIdleRemovalReplay(w http.ResponseWriter, r *http.Request, state string, wk *core.Worker) (bool, error) {
-	if state != "idle-removed" || wk.JobResult != "idle-removed" {
+	if state != "idle-removed" || wk.JobResult != idleRemovedResult {
 		return false, nil
 	}
 	if wk.State == core.WorkerCompleted {
@@ -729,7 +849,7 @@ func validateIdleRemovalTarget(wk core.Worker, in scaleEventRequest) error {
 func isLateStartAfterIdleRemoval(state string, wk core.Worker) bool {
 	isStart := state == "started" || state == "busy"
 	isStopping := wk.State == core.WorkerCompleted || wk.State == core.WorkerCleanupPending || wk.State == core.WorkerDeleting
-	return isStart && wk.JobResult == "idle-removed" && isStopping
+	return isStart && wk.JobResult == idleRemovedResult && isStopping
 }
 
 // isFirstStartAfterExit matches a job so short that the host reported its
@@ -780,7 +900,7 @@ func copyScaleEventJob(wk *core.Worker, in scaleEventRequest) {
 	// A busy observation can supply an approximate start before the listener
 	// reports the actual start. Replays must not move that timestamp later.
 	if !in.StartedAt.IsZero() && (wk.StartedAt.IsZero() || in.StartedAt.Before(wk.StartedAt)) {
-		wk.StartedAt = in.StartedAt
+		wk.StartedAt, wk.StartedAtEstimated = in.StartedAt, false
 	}
 	if !in.CompletedAt.IsZero() {
 		wk.CompletedAt = in.CompletedAt
@@ -792,6 +912,7 @@ var errScaleEventWorkerChanged = errors.New("worker changed during scale event")
 
 func (s *Service) persistScaleEventWorker(r *http.Request, before core.Worker, wk *core.Worker) error {
 	now := time.Now().UTC()
+	wk.SettleJobStart(time.Time{})
 	wk.CompletedAt = normalizeCompletionTime(wk.StartedAt, wk.CompletedAt, now)
 	wk.UpdatedAt = now
 	store.NoteJobStarted(r.Context(), s.Store, before, *wk)
@@ -803,21 +924,35 @@ func (s *Service) persistScaleEventWorker(r *http.Request, before core.Worker, w
 }
 
 // Provider inspection can observe a clean exit, or a provider worker that is
-// already gone, before the listener reports the job's completion. Record the
+// already gone, before the listener reports the job's completion. The listener
+// can also take a runner whose job just ended for an idle one. Record the
 // verified job outcome without modifying the cleanup state or outcome.
 func (s *Service) recordScaleCompletionAfterProviderExit(r *http.Request, wk *core.Worker, in scaleEventRequest, state string) (bool, error) {
-	if (state != "completed" && state != "canceled") || wk.JobResult != "" {
+	wasIdleRemoved := wk.JobResult == idleRemovedResult
+	if (state != "completed" && state != "canceled") || (wk.JobResult != "" && !wasIdleRemoved) {
 		return false, nil
 	}
 	switch wk.State {
 	case core.WorkerFailed, core.WorkerCleanupPending, core.WorkerDeleting, core.WorkerDeleted:
+	case core.WorkerCompleted:
+		if !wasIdleRemoved {
+			return false, nil
+		}
 	default:
 		return false, nil
 	}
-	if !providerAbsenceOutcomeRecoverable(*wk, in) {
+	if !providerAbsenceOutcomeRecoverable(*wk, in) || (wasIdleRemoved && !idleRemovalContradicted(*wk, in)) {
 		return false, nil
 	}
 	before := *wk
+	if wasIdleRemoved {
+		wk.JobResult = ""
+		if wk.StartedAt.IsZero() {
+			// A runner's registration ends with its job, so even a cancelled
+			// job did start. persistScaleEventWorker estimates when.
+			wk.StartedAt = time.Now().UTC()
+		}
+	}
 	copyScaleEventJob(wk, in)
 	wk.JobResult = firstNonEmpty(wk.JobResult, state)
 	if wk.CompletedAt.IsZero() {
@@ -829,6 +964,7 @@ func (s *Service) recordScaleCompletionAfterProviderExit(r *http.Request, wk *co
 	if providerAbsenceFailure(wk.FailureReason) {
 		wk.FailureReason, wk.FailedAt = "", time.Time{}
 	}
+	wk.RefusedRunnerVersion = "" // It ran a job after all.
 	if err := s.persistScaleEventWorker(r, before, wk); err != nil {
 		return true, err
 	}
@@ -837,8 +973,56 @@ func (s *Service) recordScaleCompletionAfterProviderExit(r *http.Request, wk *co
 			return true, err
 		}
 	}
+	if wasIdleRemoved {
+		_ = s.maybeAutoTunePool(r.Context(), wk.PoolID)
+	}
 	s.auditScaleEvent(r, wk.ID, in, scaleEventOutcomeRecovered)
 	return true, nil
+}
+
+// idleRemovedResult is the result of a worker that was removed without a job.
+const idleRemovedResult = "idle-removed"
+
+// idleRemovalContradicted reports whether a completion that already matches the
+// worker is also about the very runner that was removed as idle.
+func idleRemovalContradicted(wk core.Worker, in scaleEventRequest) bool {
+	return !strings.EqualFold(strings.TrimSpace(in.Result), idleRemovedResult) &&
+		(in.GitHubRunnerID == 0 || in.GitHubRunnerID == wk.GitHubRunnerID)
+}
+
+// runnerIDMismatchAuditInterval limits the audit entries of each pool. If GitHub
+// ever changes these IDs, every job event has a mismatch.
+const runnerIDMismatchAuditInterval = time.Hour
+
+// auditRunnerIDMismatch records that a job event names another GitHub runner ID
+// than the worker's. The event still counts: GitHub does not promise that the
+// IDs match, and runner names are unique. The caller holds scaleEventMu.
+func (s *Service) auditRunnerIDMismatch(r *http.Request, wk core.Worker, in scaleEventRequest, state string) {
+	if state == "idle-removed" || in.GitHubRunnerID == 0 || wk.GitHubRunnerID == 0 || in.GitHubRunnerID == wk.GitHubRunnerID ||
+		time.Since(s.runnerIDMismatches[wk.PoolID]) < runnerIDMismatchAuditInterval {
+		return
+	}
+	if s.runnerIDMismatches == nil {
+		s.runnerIDMismatches = map[string]time.Time{}
+	}
+	s.runnerIDMismatches[wk.PoolID] = time.Now()
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "github_runner_id_mismatch", ResourceType: "worker", ResourceID: wk.ID, Result: "warning",
+		SafeDetail: fmt.Sprintf("%s event names GitHub runner %d, but the worker has %d; matched by pool and runner name; at most one entry an hour for each pool", state, in.GitHubRunnerID, wk.GitHubRunnerID)})
+}
+
+// clearRefusalOnStart handles a started event that arrives after the exit.
+// GitHub gave this runner a job, so it was not refused: what looked like a
+// refusal was the job's own output. The event itself is still ignored.
+func (s *Service) clearRefusalOnStart(r *http.Request, wk *core.Worker, in scaleEventRequest, state string) error {
+	if (state != "started" && state != "busy") || strings.TrimSpace(in.JobID) == "" || wk.RefusedRunnerVersion == "" {
+		return nil
+	}
+	before := *wk
+	wk.RefusedRunnerVersion = ""
+	if _, refused := core.DeprecatedRunnerVersion(wk.FailureReason); refused {
+		wk.FailureReason = providerExitedBeforeRunnable
+	}
+	return s.persistScaleEventWorker(r, before, wk)
 }
 
 func (s *Service) applyScaleEvent(r *http.Request, wk *core.Worker, in scaleEventRequest, state string) (int, error) {
@@ -975,10 +1159,12 @@ func createNeverDispatched(wk core.Worker) bool {
 }
 
 // providerAbsenceFailure reports whether a failure reason only records that
-// the provider worker ended before the job outcome was known. A recovered job
+// the runner or its provider worker ended before the job outcome was known. A recovered job
 // outcome supersedes it; any other reason (for example a cleanup error) stays.
 func providerAbsenceFailure(reason string) bool {
-	return reason == providerExitedBeforeRunnable || reason == providerDisappearedBeforeCleanup || reason == core.HostLostReason
+	_, refused := core.DeprecatedRunnerVersion(reason)
+	return refused || reason == providerExitedBeforeRunnable || reason == providerDisappearedBeforeCleanup ||
+		reason == core.HostLostReason || reason == core.RunnerGoneReason
 }
 
 func (s *Service) scaleEvent(w http.ResponseWriter, r *http.Request) {
@@ -1021,6 +1207,7 @@ func (s *Service) handleScaleEvent(w http.ResponseWriter, r *http.Request, in sc
 	}
 	wk, cleaned := scaleEventWorkerIdentity(workers, in.PoolID, in.RunnerName)
 	if candidate := cmp.Or(wk, cleaned); candidate != nil {
+		s.auditRunnerIDMismatch(r, *candidate, in, state)
 		if err := s.checkOrganizationEvent(r.Context(), *candidate, in, state); err != nil {
 			if strings.TrimSpace(in.Repository) == "" {
 				return http.StatusForbidden, err
@@ -1042,6 +1229,9 @@ func (s *Service) handleScaleEvent(w http.ResponseWriter, r *http.Request, in sc
 			}
 			writeJSON(w, 200, candidate)
 			return 0, nil
+		}
+		if err := s.clearRefusalOnStart(r, candidate, in, state); err != nil {
+			return 500, err
 		}
 	}
 	if wk == nil {
@@ -1118,11 +1308,11 @@ func (s *Service) enqueueWorker(ctx context.Context, pool core.RunnerPool, runne
 		s.workerScheduleMu.Unlock()
 		return core.Worker{}, err
 	}
-	if err := s.confirmOrganizationPool(ctx, pool); err != nil {
+	admissionAt := time.Now()
+	if err := s.requireAcceptedRunner(ctx, pool, admissionAt); err != nil {
 		s.workerScheduleMu.Unlock()
 		return core.Worker{}, err
 	}
-	admissionAt := time.Now()
 	var decision scheduler.Decision
 	var err error
 	if warm {
@@ -1140,17 +1330,43 @@ func (s *Service) enqueueWorker(ctx context.Context, pool core.RunnerPool, runne
 	worker := core.Worker{Warm: warm, ID: id, HostID: decision.Host.ID, PoolID: pool.ID, RunnerName: runnerName, GitHubRunnerID: githubRunnerID, State: core.WorkerProvisioning, ProviderID: decision.Host.Provider, Isolation: pool.Isolation, Scope: pool.Scope, Labels: pool.Labels, Resources: pool.Resources, AggregateResources: aggregateResources, Image: pool.Image, EgressPolicy: pool.EgressPolicy, EgressAllow: pool.EgressAllow, Repository: repository, WorkflowRef: workflow, CreatedAt: now, UpdatedAt: now}
 	spec := provider.NewWorkerSpec(pool, worker, jitConfig)
 	spec.CPUWeight = scheduler.WorkerCPUWeight(decision, pool)
-	if err := s.Hub.EnqueueWorkerCreate(ctx, worker, spec); err != nil {
+	s.idleSleep.touch(worker.HostID)
+	if err := s.queueScaleWorker(ctx, pool, worker, spec); err != nil {
 		s.workerScheduleMu.Unlock()
 		return core.Worker{}, err
 	}
-	s.advanceAdmissionTurn(pool.ID, time.Now())
+	s.advanceAdmissionTurn(pool, time.Now())
 	s.workerScheduleMu.Unlock()
 	if s.Metrics != nil {
 		s.Metrics.RunnerRequested()
 	}
 	return worker, nil
 }
+
+// queueScaleWorker is queueManualWorker for a runner that the listener registered.
+func (s *Service) queueScaleWorker(ctx context.Context, pool core.RunnerPool, worker core.Worker, spec provider.WorkerSpec) error {
+	s.poolSaveMu.Lock()
+	defer s.poolSaveMu.Unlock()
+	if !s.poolUnchanged(ctx, pool) {
+		return errPoolChanged
+	}
+	return s.Hub.EnqueueWorkerCreate(ctx, worker, spec)
+}
+
+// savePool and savePools are the only ways this service writes a pool. They wait for a worker
+// that is just being queued from the pool, but never for GitHub.
+func (s *Service) savePool(ctx context.Context, pool core.RunnerPool) error {
+	s.poolSaveMu.Lock()
+	defer s.poolSaveMu.Unlock()
+	return s.Store.UpsertPool(ctx, pool)
+}
+
+func (s *Service) savePools(ctx context.Context, batch store.PoolBatchWriter, pools []core.RunnerPool) error {
+	s.poolSaveMu.Lock()
+	defer s.poolSaveMu.Unlock()
+	return batch.UpsertPools(ctx, pools)
+}
+
 func (s *Service) repositories(w http.ResponseWriter, r *http.Request) {
 	if s.Catalog == nil {
 		problem(w, 503, errors.New("github catalog is not configured"))
@@ -1170,17 +1386,23 @@ func (s *Service) repositories(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, v)
 }
 
-// Confirm the snapshot after GitHub preflight. For a worker reservation the
-// caller holds workerScheduleMu through dispatch, shared with saveOrganizationPool.
+// Confirm the snapshot after GitHub preflight.
 func (s *Service) confirmOrganizationPool(ctx context.Context, pool core.RunnerPool) error {
 	if pool.Scope.Kind != core.ScopeOrganization {
 		return nil
 	}
-	current, err := s.Store.GetPool(ctx, pool.ID)
-	if err != nil || current.ScaleSetDisabled || !reflect.DeepEqual(current, pool) {
+	if pool.ScaleSetDisabled || !s.poolUnchanged(ctx, pool) {
 		return errors.New("organization pool changed or was disabled during admission")
 	}
 	return nil
+}
+
+// poolUnchanged reports whether the saved pool is still the one a request read.
+// A repository ID that was recorded meanwhile does not change what a worker may do.
+func (s *Service) poolUnchanged(ctx context.Context, pool core.RunnerPool) bool {
+	current, err := s.Store.GetPool(ctx, pool.ID)
+	current.GitHubRepositoryIDs, pool.GitHubRepositoryIDs = nil, nil
+	return err == nil && reflect.DeepEqual(current, pool)
 }
 
 // GitHub can first identify a shared runner's repository at job start or

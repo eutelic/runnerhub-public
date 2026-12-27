@@ -1,6 +1,7 @@
 package workflowparser
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -218,6 +219,69 @@ jobs:
 	}
 	if got.ExternalState {
 		t.Fatal("explicitly disabled submodules and LFS must not require external freshness")
+	}
+}
+
+func TestFingerprintJobMovableCheckout(t *testing.T) {
+	const sha = "d23441a48e516b6c34aea4fa41551a30e30af803"
+	for with, want := range map[string]bool{
+		"fetch-depth: 0":                       false,
+		"ref: ''":                              false,
+		"ref: " + sha:                          false,
+		"ref: ${{ github.sha }}":               false,
+		"repository: ${{ github.repository }}": false,
+		"{repository: other/project, ref: " + sha + "}": false,
+		"ref: main":    true,
+		"ref: d23441a": true,
+		"ref: 0１１１１１１１１１１１１１":                                        true,
+		"ref: ${{ github.ref }}":                                     true,
+		"ref: ${{ github.sha }}-x":                                   true,
+		"repository: other/project":                                  true,
+		"{repository: other/project, ref: v1}":                       true,
+		"{repository: other/project, ref: '${{ github.sha }}'}":      true,
+		"{repository: '${{ inputs.repository }}', ref: " + sha + "}": true,
+	} {
+		source := "on: [push]\njobs:\n  test:\n    runs-on: runnerhub\n    steps:\n      - uses: Actions/Checkout@" + sha + "\n        with:\n          " + with + "\n"
+		got, err := FingerprintJob([]byte(source), "test")
+		if err != nil || got.HasMovableCheckout != want {
+			t.Errorf("%s: movable = %t, err = %v, want %t", with, got.HasMovableCheckout, err, want)
+		}
+	}
+}
+
+func TestFingerprintJobMovableCheckoutWithPaddedUses(t *testing.T) {
+	const source = "on: [push]\njobs:\n  test:\n    runs-on: runnerhub\n    steps:\n      - uses: ' actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803'\n        with:\n          ref: main\n"
+	got, err := FingerprintJob([]byte(source), "test")
+	if err != nil || !got.HasMovableCheckout {
+		t.Fatalf("fingerprint = %+v, err = %v", got, err)
+	}
+}
+
+func TestFingerprintJobRefusesNamesOfOtherJobs(t *testing.T) {
+	const plain = "on: [push]\njobs:\n  test:\n    name: %s\n    runs-on: runnerhub\n    steps:\n      - run: go test ./...\n"
+	const call = "  other:\n    name: %s\n    uses: owner/tools/.github/workflows/t.yml@d23441a48e516b6c34aea4fa41551a30e30af803\n"
+	const matrix = "  other:\n    name: %s\n    runs-on: runnerhub\n    strategy:\n      matrix:\n        os: [linux]\n    steps:\n      - run: go vet ./...\n"
+	for _, tc := range []struct {
+		plain, other, otherName, job string
+		found                        bool
+	}{
+		{"test", call, "test (shared)", "test (shared) / unit", false},
+		{"test", call, "test (${{ matrix.os }})", "test (linux) / unit", false},
+		{"call / unit", call, "call", "call / unit", false},
+		{"test", call, "shared", "test", true},
+		{"build / test", matrix, "vet", "build / test", true},
+		{"test", matrix, "test (${{ matrix.os }})", "test (linux)", false},
+		{"test", matrix, "test (${{ matrix.os }})", "test", true},
+		{"test", matrix, "vet ${{ matrix.os }}", "test (linux)", true},
+		{"test", matrix, "vet ${{ matrix.os }}", "test", true},
+		{"test", matrix, "${{ matrix.os }}", "test", false},
+		{"test", matrix, "test${{ matrix.os }}", "test", false},
+		{"test", matrix, "test ${{ matrix.os }}", "test", false},
+	} {
+		source := fmt.Sprintf(plain, tc.plain) + fmt.Sprintf(tc.other, tc.otherName)
+		if _, err := FingerprintJob([]byte(source), tc.job); (err == nil) != tc.found {
+			t.Errorf("job %q beside %q: err = %v, want found %t", tc.job, tc.otherName, err, tc.found)
+		}
 	}
 }
 

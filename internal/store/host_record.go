@@ -14,9 +14,14 @@ import (
 type hostRecord struct {
 	core.Host
 	MachineFingerprints     []core.MachineFingerprint `json:"machineFingerprints,omitempty"`
+	WakeVerifiedMachine     []core.MachineFingerprint `json:"wakeVerifiedMachine,omitempty"`
+	WakeUnproven            *core.UnprovenWake        `json:"wakeUnproven,omitempty"`
+	MachineClock            *core.SeenMachineClock    `json:"machineClock,omitempty"`
+	Rejoin                  *core.RejoinCredential    `json:"rejoin,omitempty"`
 	TokenGeneration         int64                     `json:"tokenGeneration,omitempty"`
 	PreviousTokenGeneration int64                     `json:"previousTokenGeneration,omitempty"`
 	PreviousTokenExpiresAt  time.Time                 `json:"previousTokenExpiresAt,omitempty"`
+	PreviousTokenExpiry     time.Time                 `json:"previousTokenExpiry,omitzero"`
 	TokenExpiresAt          time.Time                 `json:"tokenExpiresAt,omitempty"`
 	TokenUsedAt             time.Time                 `json:"tokenUsedAt,omitempty"`
 	CredentialsRevokedAt    time.Time                 `json:"credentialsRevokedAt,omitempty"`
@@ -25,9 +30,14 @@ type hostRecord struct {
 func (r hostRecord) host() core.Host {
 	h := r.Host
 	h.MachineFingerprints = r.MachineFingerprints
+	h.WakeVerifiedMachine = r.WakeVerifiedMachine
+	h.WakeUnproven = r.WakeUnproven
+	h.MachineClock = r.MachineClock
+	h.Rejoin = r.Rejoin
 	h.TokenGeneration = r.TokenGeneration
 	h.PreviousTokenGeneration = r.PreviousTokenGeneration
 	h.PreviousTokenExpiresAt = r.PreviousTokenExpiresAt
+	h.PreviousTokenExpiry = r.PreviousTokenExpiry
 	h.TokenExpiresAt = r.TokenExpiresAt
 	h.TokenUsedAt = r.TokenUsedAt
 	h.CredentialsRevokedAt = r.CredentialsRevokedAt
@@ -39,9 +49,14 @@ func encodeHost(h core.Host) ([]byte, error) {
 	return json.Marshal(hostRecord{
 		Host:                    h,
 		MachineFingerprints:     h.MachineFingerprints,
+		WakeVerifiedMachine:     h.WakeVerifiedMachine,
+		WakeUnproven:            h.WakeUnproven,
+		MachineClock:            h.MachineClock,
+		Rejoin:                  h.Rejoin,
 		TokenGeneration:         h.TokenGeneration,
 		PreviousTokenGeneration: h.PreviousTokenGeneration,
 		PreviousTokenExpiresAt:  h.PreviousTokenExpiresAt,
+		PreviousTokenExpiry:     h.PreviousTokenExpiry,
 		TokenExpiresAt:          h.TokenExpiresAt,
 		TokenUsedAt:             h.TokenUsedAt,
 		CredentialsRevokedAt:    h.CredentialsRevokedAt,

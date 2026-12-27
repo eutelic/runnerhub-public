@@ -20,6 +20,9 @@ for f in compose.yaml init-env.sh README.md; do
 done
 [ -x "$dir/init-env.sh" ] || fail "init-env.sh is not executable"
 grep -q 'runnerhub-control:${RUNNERHUB_IMAGE_TAG:-v1.2.3-rc.1}' "$dir/compose.yaml" || fail "compose not pinned"
+# "Add machine" installs the agent of the pinned version, not the latest one.
+grep -qF 'RUNNERHUB_MACHINE_AGENT_IMAGE: ${RUNNERHUB_MACHINE_AGENT_IMAGE:-ghcr.io/eutelic/runnerhub-agent:${RUNNERHUB_IMAGE_TAG:-v1.2.3-rc.1}}' \
+  "$dir/compose.yaml" || fail "added machines are not pinned"
 
 # Relative links lead to the public docs of this release.
 docs_url=https://github.com/eutelic/runnerhub-public/blob/v1.2.3-rc.1
@@ -61,7 +64,11 @@ done
 [ -z "$(ls "$tmp/bad")" ] || fail "a bundle with a broken link was written"
 
 # The generated .env pins the release tag and is private.
-(cd "$dir" && bash ./init-env.sh "$tmp/env" >/dev/null)
+next="$(cd "$dir" && bash ./init-env.sh "$tmp/env")"
+grep -qF " -f compose.yaml up -d" <<<"$next" || fail "bundle instructions name the wrong compose file"
+# A checkout has no release compose.yaml.
+checkout="$(bash "$repo_root/deploy/docker/init-release-env.sh" "$tmp/checkout-env")"
+grep -qF " -f $repo_root/deploy/docker/compose.release.yaml up -d" <<<"$checkout" || fail "checkout instructions name the wrong compose file"
 grep -qx 'RUNNERHUB_IMAGE_TAG=v1.2.3-rc.1' "$tmp/env" || fail "env not pinned"
 [ "$(stat -c %a "$tmp/env")" = 600 ] || fail "env mode is not 0600"
 if bash "$dir/init-env.sh" "$tmp/env" 2>/dev/null; then
@@ -78,6 +85,9 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   resolved="$(docker compose --env-file "$tmp/env" -f "$dir/compose.yaml" config)"
   grep -q 'ghcr.io/eutelic/runnerhub-control:v1.2.3-rc.1' <<<"$resolved" || fail "resolved image tag is wrong"
   grep -q 'host_ip: 127.0.0.1' <<<"$resolved" || fail "dashboard is not loopback-only by default"
+  grep -q 'RUNNERHUB_MACHINE_AGENT_IMAGE: ghcr.io/eutelic/runnerhub-agent:v1.2.3-rc.1' <<<"$resolved" || fail "added machines get another version"
+  resolved="$(RUNNERHUB_MACHINE_AGENT_IMAGE=example/agent:1 docker compose --env-file "$tmp/env" -f "$dir/compose.yaml" config)"
+  grep -q 'RUNNERHUB_MACHINE_AGENT_IMAGE: example/agent:1' <<<"$resolved" || fail "the machine agent image cannot be overridden"
 fi
 
 # Deterministic output for identical inputs.

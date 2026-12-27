@@ -57,6 +57,33 @@ func TestAgentCommandsEndpointReturns500OnStoreError(t *testing.T) {
 }
 
 func TestLateCreateResultAfterDeletedWorkerExpiryStillQueuesDelete(t *testing.T) {
+	testLateCreateResult(t, func(*store.SQLite, string) {})
+}
+
+// The clock jumps ahead after the create expired, and the acknowledgement of
+// another command clears old ones.
+func TestLateCreateResultAfterClockJumpStillQueuesDelete(t *testing.T) {
+	testLateCreateResult(t, func(st *store.SQLite, hostID string) {
+		ctx, now := t.Context(), time.Now()
+		for _, id := range []string{"done", "other"} {
+			if err := st.EnqueueCommand(ctx, hostID, agent.Command{ID: id, WorkerID: id, Type: agent.CommandInspect, CreatedAt: now}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.AckCommand(ctx, "done", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AckCommand(ctx, "other", now.AddDate(1, 0, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GetCommand(ctx, "done"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("an old finished command was kept: %v", err)
+		}
+	})
+}
+
+func testLateCreateResult(t *testing.T, afterExpiry func(st *store.SQLite, hostID string)) {
+	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")
 	if err != nil {
@@ -108,6 +135,8 @@ func TestLateCreateResultAfterDeletedWorkerExpiryStillQueuesDelete(t *testing.T)
 		t.Fatal(err)
 	}
 
+	afterExpiry(st, enrolled.HostID)
+
 	// Late result arrives with a created container handle: must still queue CommandDelete.
 	if err := hub.HandleResult(ctx, enrolled.HostID, agent.CommandResult{
 		CommandID: cmds[0].ID,
@@ -122,5 +151,16 @@ func TestLateCreateResultAfterDeletedWorkerExpiryStillQueuesDelete(t *testing.T)
 	next := hub.Next(enrolled.HostID)
 	if len(next) != 1 || next[0].Type != agent.CommandDelete || next[0].Handle == nil || next[0].Handle.ProviderID != "ctr-late" {
 		t.Fatalf("expected delete command for ctr-late, got %+v", next)
+	}
+
+	// Its result is known now, so the record goes like any other.
+	if err := st.EnqueueCommand(ctx, enrolled.HostID, agent.Command{ID: "last", WorkerID: "last", Type: agent.CommandInspect, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AckCommand(ctx, "last", time.Now().AddDate(0, 0, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetCommand(ctx, cmds[0].ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the finished create was kept: %v", err)
 	}
 }

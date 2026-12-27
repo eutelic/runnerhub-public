@@ -71,7 +71,7 @@ func newWithRunner(config Config, runner Runner) (*Provider, error) {
 
 	allowed := map[string]struct{}{}
 	for _, image := range config.AllowedImages {
-		allowed[image] = struct{}{}
+		allowed[images.ReplaceRetired(image)] = struct{}{}
 	}
 	return &Provider{cfg: config, run: runner, allowed: allowed}, nil
 }
@@ -149,6 +149,8 @@ func (p *Provider) Create(ctx context.Context, spec provider.WorkerSpec) (provid
 	if spec.Image == "" {
 		spec.Image = images.DefaultRunnerImage
 	}
+	// A control plane that hasn't been updated yet still asks for the old image.
+	spec.Image = images.ReplaceRetired(spec.Image)
 	if err := p.Validate(ctx, spec); err != nil {
 		return provider.WorkerHandle{}, err
 	}

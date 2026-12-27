@@ -94,6 +94,7 @@ func (r *Reconciler) tryReconcileCompletedGitHubJob(ctx context.Context, w *core
 		}
 		latest.JobResult = outcome
 		latest.CompletedAt = job.CompletedAt.UTC()
+		latest.SettleJobStart(job.StartedAt)
 		if !latest.StartedAt.IsZero() && latest.CompletedAt.Before(latest.StartedAt) {
 			latest.CompletedAt = now.UTC()
 		}

@@ -100,7 +100,7 @@ func TestOrganizationCatalogPinsInstallationAndRechecksAccess(t *testing.T) {
 				return
 			}
 			inherited := scenario == "inherited"
-			fmt.Fprintf(w, `{"id":7,"name":"shared","visibility":"selected","allows_public_repositories":false,"default":false,"inherited":%t}`, inherited)
+			fmt.Fprintf(w, `{"id":7,"name":"shared","visibility":"selected","allows_public_repositories":false,"default":false,"inherited":%t,"restricted_to_workflows":false}`, inherited)
 		case "/orgs/acme/actions/runner-groups/7/repositories":
 			total := 1
 			if scenario == "partial listing" {

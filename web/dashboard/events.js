@@ -1,6 +1,9 @@
 // Dashboard events feature. Bundled into a private scope; see docs/DASHBOARD.md.
 try{els.token.value=sessionStorage.getItem('runnerhub-token')||''}catch{}
-els.token.addEventListener('input',()=>{try{sessionStorage.setItem('runnerhub-token',els.token.value)}catch{}refresh()});
+appliedKey=els.token.value;
+els.token.addEventListener('input',()=>{keyEditing=true});
+els.token.addEventListener('change',applyAPIKey); // Also fires for Enter.
+els.token.addEventListener('blur',applyAPIKey);
 bind('create','click',createPool);
 bind('access-form','submit',event=>{event.preventDefault();void addAccessGrant()});
 bind('access-grants','click',event=>{
@@ -201,6 +204,8 @@ if(els.repoShowPublic){
 els.pools.addEventListener('click',event=>{
   const edit=event.target.closest('button[data-warm-pool]');
   if(edit)editPoolWarmSettings(edit.dataset);
+  const weight=event.target.closest('button[data-weight-pool]');
+  if(weight)editPoolAdmissionWeight(weight.dataset);
 });
 els.activeRunners.addEventListener('click',event=>{
   const button=event.target.closest('button[data-worker-reconcile]');
@@ -233,6 +238,8 @@ els.hosts.addEventListener('click',e=>{
   if(availability){saveHostAvailability(availability);return}
   const wakeSettings=e.target.closest('button[data-host-wake-settings]');
   if(wakeSettings){saveHostWakeSettings(wakeSettings);return}
+  const sleepSettings=e.target.closest('button[data-host-sleep-settings]');
+  if(sleepSettings){saveHostIdleSleep(sleepSettings);return}
   const wake=e.target.closest('button[data-host-wake]');
   if(wake)wakeHost(wake);
 });
@@ -300,9 +307,30 @@ document.getElementById('org-pool-account')?.addEventListener('change',()=>{
   if(lastRepoRenderArgs)renderOrganizationPoolSetup(lastRepoRenderArgs[0],lastRepoRenderArgs[1],lastRepoRenderArgs[2],lastRepoRenderArgs[5]);
 });
 document.getElementById('org-pool-save')?.addEventListener('click',()=>saveOrganizationPool(true));
+// The class suggests a label, but never replaces one that somebody typed.
+// Going back to "Keep current" brings back the label from before.
+let organizationPoolLabelBefore=null;
+document.getElementById('org-pool-name')?.addEventListener('change',()=>{organizationPoolLabelBefore=null});
 document.getElementById('org-pool-isolation')?.addEventListener('change',e=>{
   const name=document.getElementById('org-pool-name');
-  if(name)name.value=e.target.value==='container-dind'?'runnerhub-publisher':'runnerhub-org';
+  if(!name||!['runnerhub-org','runnerhub-publisher',''].includes(name.value.trim()))return;
+  organizationPoolLabelBefore??=name.value;
+  name.value=e.target.value?(e.target.value==='container-dind'?'runnerhub-publisher':'runnerhub-org'):organizationPoolLabelBefore;
+  if(!e.target.value)organizationPoolLabelBefore=null;
+});
+for(const id of ['org-pool-account','org-pool-name','org-pool-isolation','org-pool-group','org-pool-concurrency','org-pool-workflows','org-pool-repositories','org-pool-egress']){
+  document.getElementById(id)?.addEventListener('input',clearOrganizationMigration);
+}
+bind('org-pool-migrate-shared','click',()=>previewOrganizationMigration('to-shared'));
+bind('org-pool-migrate-dedicated','click',()=>previewOrganizationMigration('to-dedicated'));
+bind('org-pool-migration','click',e=>{
+  const button=e.target.closest('button[data-org-pool-migrate-apply]');
+  if(button)applyOrganizationMigration(button);
+});
+bind('org-pool-usage-load','click',loadOrganizationPoolUsage);
+bind('onboarding-preflight-results','click',e=>{
+  const button=e.target.closest('button[data-connection-kind]');
+  if(button)chooseConnection(button.dataset.connectionKind);
 });
 document.getElementById('org-pool-existing')?.addEventListener('click',e=>{
   const button=e.target.closest('button[data-org-pool-toggle]');

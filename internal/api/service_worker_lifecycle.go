@@ -32,6 +32,8 @@ func (s *Service) handleSpecialAgentResult(ctx context.Context, hostID string, r
 		return true, s.handleHostDiagnosticsResult(ctx, rec, hostID, res)
 	case agent.CommandWakeHost:
 		return true, s.handleWakeHostResult(ctx, rec, hostID, res)
+	case agent.CommandSleepHost:
+		return true, s.handleSleepHostResult(ctx, rec, hostID, res)
 	}
 	return false, nil
 }
@@ -82,7 +84,7 @@ func (s *Service) handleInspectUnavailable(ctx context.Context, hostID string, w
 		next := wk
 		next.InspectFailures++
 		next.LastInspectFailureCommandID = res.CommandID
-		next.UpdatedAt = now
+		next.UpdatedAt, next.AgentHeardAt = now, now
 		failing := next.InspectFailures >= maxConsecutiveInspectFailures
 		if failing {
 			next.State = core.WorkerFailed
@@ -108,10 +110,46 @@ func (s *Service) handleInspectUnavailable(ctx context.Context, hostID string, w
 	return nil
 }
 
+// agentHeardInterval matches how often an agent renews the lease of a command
+// it is still running.
+const agentHeardInterval = 15 * time.Second
+
+// noteAgentHeard records that an agent is still running a command for a worker.
+// An inspection that hangs with its runtime never reports a result, so this can
+// be the only sign that the host is alive. Heartbeats say the same, so nothing
+// is written while they arrive.
+func (s *Service) noteAgentHeard(ctx context.Context, hostID, commandID string) error {
+	now := time.Now().UTC()
+	host, err := s.Store.GetHost(ctx, hostID)
+	if err != nil || now.Sub(host.LastSeenAt) < agentHeardInterval {
+		return err
+	}
+	rec, err := s.Store.GetCommand(ctx, commandID)
+	if err != nil {
+		return err
+	}
+	for range 3 {
+		wk, err := s.Store.GetWorker(ctx, rec.Command.WorkerID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil // The command is for the host, not for a worker.
+		}
+		if err != nil || wk.State == core.WorkerDeleted {
+			return err
+		}
+		next := wk
+		next.AgentHeardAt = now
+		if saved, err := s.Store.UpdateWorkerIfUnchanged(ctx, wk, next); err != nil || saved {
+			return err
+		}
+	}
+	return errAgentWorkerChanged
+}
+
 func (s *Service) HandleAgentResult(ctx context.Context, hostID string, res agent.CommandResult) error {
 	if handled, err := s.handleSpecialAgentResult(ctx, hostID, res); handled {
 		return err
 	}
+	res = publicAgentResult(hostID, res)
 	s.scaleEventMu.Lock()
 	defer s.scaleEventMu.Unlock()
 	for range 3 {
@@ -176,7 +214,7 @@ func (s *Service) applyAgentWorkerResult(ctx context.Context, hostID string, wk 
 	if !res.OK && rec.Command.Type == agent.CommandInspect {
 		return s.handleInspectUnavailable(ctx, hostID, wk, res, now)
 	}
-	wk.UpdatedAt = now
+	wk.UpdatedAt, wk.AgentHeardAt = now, now
 	recordJobDiagnostics(&wk, res.JobDiagnostics, now)
 	if res.OK && res.State != nil {
 		wk.InspectFailures = 0
@@ -247,6 +285,25 @@ func visibleJobDiagnostics(ctx context.Context, wk core.Worker) *core.JobDiagnos
 	return wk.JobDiagnostics
 }
 
+// checkRunnerRefusal returns the version of a runner that GitHub refused as too
+// old. A runner that was given a job was not refused: its output only looked
+// that way, so its exit code decides as usual.
+func checkRunnerRefusal(wk core.Worker, state *provider.WorkerState) (*provider.WorkerState, string) {
+	version, refused := core.DeprecatedRunnerVersion(state.SafeDetail)
+	if state.State != core.WorkerFailed || !refused {
+		return state, ""
+	}
+	if !wk.HasJobEvidence() && wk.State != core.WorkerBusy {
+		return state, version
+	}
+	exited := *state
+	exited.SafeDetail = "runner exited"
+	if exited.ExitCode != nil && *exited.ExitCode == 0 && !exited.OOMKilled {
+		exited.State = core.WorkerCompleted
+	}
+	return &exited, ""
+}
+
 func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult, now time.Time) (terminal, absentBeforeCleanup bool) {
 	if res.Handle != nil {
 		if core.CanTransitionWorker(wk.State, core.WorkerStarting) {
@@ -260,6 +317,8 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 		}
 	}
 	if res.State != nil {
+		var refusedVersion string
+		res.State, refusedVersion = checkRunnerRefusal(*wk, res.State)
 		if res.State.State != core.WorkerDeleted {
 			wk.ProviderSeenAt = now
 		}
@@ -278,7 +337,9 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 			wk.State = core.WorkerFailed
 			wk.FailureReason = truncate(res.State.SafeDetail)
 			wk.FailedAt = now
-			if res.State.ExitCode != nil {
+			if refusedVersion != "" {
+				wk.RefusedRunnerVersion = refusedVersion
+			} else if res.State.ExitCode != nil {
 				wk.FailureReason = truncate(fmt.Sprintf("%s (exit code %d)", wk.FailureReason, *res.State.ExitCode))
 			}
 			terminal = true
@@ -391,7 +452,7 @@ func applyProviderAbsent(wk *core.Worker, now time.Time) bool {
 			wk.CleanupOutcome = core.CleanupOutcomeAlreadyGone
 		}
 		return false
-	case wk.State == core.WorkerCompleted && successfulJobResult(wk.JobResult):
+	case wk.State == core.WorkerCompleted && wk.JobResult != "" && wk.JobSucceeded():
 		// GitHub completion can race provider inspection before terminal cleanup is queued.
 		// Preserve the successful job result and queue idempotent deletion so providers
 		// can still remove dependent resources (for example a DinD sidecar).
@@ -565,14 +626,6 @@ func (s *Service) recordProviderDeleteResult(ctx context.Context, hostID string,
 	}
 	return nil
 }
-func successfulJobResult(result string) bool {
-	switch strings.ToLower(strings.TrimSpace(result)) {
-	case "success", "succeeded":
-		return true
-	default:
-		return false
-	}
-}
 func normalizeCompletionTime(started, completed, observed time.Time) time.Time {
 	if completed.IsZero() || started.IsZero() || !completed.Before(started) {
 		return completed
@@ -706,7 +759,7 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 	if !p.AutoTuneResources {
 		return nil
 	}
-	workers, err := s.Store.ListWorkers(ctx)
+	workers, err := s.listSizingHistory(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -745,7 +798,7 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 		return err
 	}
 	oldCPU, oldMemory := p.Resources.CPUMillis, p.Resources.MemoryBytes
-	save := s.Store.UpsertPool
+	save := s.savePool
 	if candidate.Scope.Kind == core.ScopeOrganization {
 		// Fence in-flight organization admissions like an owner edit does.
 		save = s.saveOrganizationPoolContext
@@ -784,6 +837,6 @@ func (s *Service) enqueueTerminalCleanup(ctx context.Context, wk *core.Worker) e
 	if err != nil || !inserted {
 		return err
 	}
-	_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: "control", Action: "cleanup_worker", ResourceType: "worker", ResourceID: wk.ID, Result: "queued", SafeDetail: wk.FailureReason})
+	_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: "control", Action: "cleanup_worker", ResourceType: "worker", ResourceID: wk.ID, Result: "queued", SafeDetail: loggedAgentReason("clean-up of worker "+wk.ID, wk.FailureReason)})
 	return nil
 }

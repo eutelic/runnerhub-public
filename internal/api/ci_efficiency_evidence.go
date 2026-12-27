@@ -30,6 +30,9 @@ type ciEfficiencyAdvisory struct {
 	MeasuredSavings    *ciaudit.ResourceTotals `json:"measuredSavings,omitempty"`
 	SavingsBasis       string                  `json:"savingsBasis,omitempty"`
 	SavingsUnavailable string                  `json:"savingsUnavailable,omitempty"`
+	// Patch is a change for a person to review. RunnerHub never applies it.
+	Patch            *ciaudit.WorkflowPatch `json:"patch,omitempty"`
+	PatchUnavailable string                 `json:"patchUnavailable,omitempty"`
 }
 
 type ciEfficiencyWorkflow struct {
@@ -185,6 +188,10 @@ func buildWorkflowAdvisories(repository string, latest map[string]store.CIWorkfl
 				JobID: advisory.JobID, Subject: advisory.Subject, Evidence: append([]string(nil), advisory.Evidence...),
 				EvidenceURL: githubBlobURL(repository, run.HeadSHA, path), SuggestedFix: ciAdvisorySuggestedFix(advisory.DetectorID),
 				SavingsUnavailable: savingsUnavailableStatic,
+				Patch:              advisory.Patch, PatchUnavailable: advisory.PatchUnavailable,
+			}
+			if item.Patch == nil && item.PatchUnavailable == "" {
+				item.PatchUnavailable = "this file was analyzed before RunnerHub wrote patches; the next run is analyzed again"
 			}
 			if measured, ok := supersededByPath[path]; ok && advisory.DetectorID == ciaudit.AdvisoryConcurrencyMissing {
 				totals := measured.totals

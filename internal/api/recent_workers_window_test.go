@@ -54,6 +54,18 @@ func (s *windowedSpyStore) ListWorkersForWindow(ctx context.Context, cutoff time
 	return out, nil
 }
 
+func (s *windowedSpyStore) ListRecentPoolWorkers(ctx context.Context, poolID string, limit int) ([]core.Worker, error) {
+	return s.Store.(store.PoolHistoryReader).ListRecentPoolWorkers(ctx, poolID, limit)
+}
+
+func (s *windowedSpyStore) ListLatestHostRunners(ctx context.Context, poolID string) ([]core.Worker, error) {
+	return s.Store.(store.PoolHistoryReader).ListLatestHostRunners(ctx, poolID)
+}
+
+func (s *windowedSpyStore) ScanPoolWorkers(ctx context.Context, poolID string, cutoff time.Time, visit func(core.Worker, time.Time) bool) error {
+	return s.Store.(store.PoolHistoryReader).ScanPoolWorkers(ctx, poolID, cutoff, visit)
+}
+
 func seedWindowEquivalenceData(t *testing.T, st store.Store, now time.Time) {
 	t.Helper()
 	ctx := context.Background()
@@ -218,6 +230,67 @@ func TestWindowedEndpointsMatchFullHistoryListWorkers(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("ci-efficiency mismatch:\ngot:  %#v\nwant: %#v", got, want)
+		}
+	})
+
+	// A pool that last ran a job long ago keeps its state and evidence.
+	idle := now.Add(-200 * 24 * time.Hour)
+	if err := db.UpsertPool(context.Background(), core.RunnerPool{ID: "pool-idle", Name: "Idle", Isolation: core.IsolationContainerTrusted, MaxConcurrency: 1,
+		Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpsertWorker(context.Background(), core.Worker{ID: "idle-1", PoolID: "pool-idle", State: core.WorkerDeleted, JobResult: "succeeded",
+		CreatedAt: idle, RegisteredAt: idle, StartedAt: idle, CompletedAt: idle.Add(time.Minute), UpdatedAt: idle.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, path := range map[string]string{"runtime-health": "/api/v1/runtime-health", "workers-window": "/api/v1/workers?window=7d"} {
+		t.Run(name, func(t *testing.T) {
+			spy.listWorkersCalls, spy.listWorkersForWindowCalls = 0, 0
+			got := doJSONGetSlice(t, windowedSvc.Handler(), path)
+			want := doJSONGetSlice(t, fullSvc.Handler(), path)
+			if spy.listWorkersForWindowCalls != 1 || spy.listWorkersCalls != 0 {
+				t.Fatalf("unexpected store calls: window=%d list=%d", spy.listWorkersForWindowCalls, spy.listWorkersCalls)
+			}
+			if name == "workers-window" {
+				if len(got) == 0 || len(got) >= len(want) {
+					t.Fatalf("%d workers in the window, %d in all", len(got), len(want))
+				}
+				return
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("mismatch:\ngot:  %#v\nwant: %#v", got, want)
+			}
+		})
+	}
+	for _, path := range []string{"/api/v1/pools/recommendations", "/api/v1/pools/pool-idle/recommendation"} {
+		t.Run(path, func(t *testing.T) {
+			spy.listWorkersCalls = 0
+			got := stripTimeKeys(doJSONGet(t, windowedSvc.Handler(), path))
+			want := stripTimeKeys(doJSONGet(t, fullSvc.Handler(), path))
+			if spy.listWorkersCalls != 0 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("read the whole history %d times\ngot:  %#v\nwant: %#v", spy.listWorkersCalls, got, want)
+			}
+		})
+	}
+	t.Run("fleet alerts and automatic sizing", func(t *testing.T) {
+		spy.listWorkersCalls = 0
+		if err := windowedSvc.reconcileFleetAlertsAt(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		pool, err := db.GetPool(context.Background(), "pool-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.AutoTuneResources = true
+		if err := db.UpsertPool(context.Background(), pool); err != nil {
+			t.Fatal(err)
+		}
+		if err := windowedSvc.maybeAutoTunePool(context.Background(), pool.ID); err != nil {
+			t.Fatal(err)
+		}
+		if spy.listWorkersCalls != 0 {
+			t.Fatalf("read the whole history %d times", spy.listWorkersCalls)
 		}
 	})
 

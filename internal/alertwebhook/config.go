@@ -40,7 +40,8 @@ const (
 
 // Kinds are the alert causes that a destination can be limited to.
 var Kinds = []string{"host_offline", "lost_cleanup_full", "listener_error", "listener_heartbeat_stale", "listener_outage", "no_ready_listeners",
-	"runtime_degraded", "worker_cleanup_backlog", "runner_startup_failures", "shared_machine_placement_domain", "egress_isolation_lost", "host_wake_failed"}
+	"runtime_degraded", "worker_cleanup_backlog", "runner_startup_failures", "shared_machine_placement_domain", "egress_isolation_lost", "host_wake_failed",
+	"runner_version_refused", "runner_version_support", "runners_exposed", "pool_repository_not_found"}
 
 var (
 	validName  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)

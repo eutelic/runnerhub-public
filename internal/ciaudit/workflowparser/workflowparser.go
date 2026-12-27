@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/rhysd/actionlint"
 )
@@ -25,6 +24,9 @@ type JobFingerprint struct {
 	HasMutableAction       bool     `json:"hasMutableAction,omitempty"`
 	HasOpaqueAction        bool     `json:"hasOpaqueAction,omitempty"`
 	ExternalState          bool     `json:"externalState,omitempty"`
+	// HasMovableCheckout means a checkout names a ref or repository whose
+	// commit is neither in the definition nor in the run's head tree.
+	HasMovableCheckout bool `json:"hasMovableCheckout,omitempty"`
 }
 
 // FingerprintJob parses a GitHub Actions workflow using actionlint's syntax
@@ -115,6 +117,7 @@ func FingerprintJob(source []byte, githubJobName string) (JobFingerprint, error)
 		HasMutableAction:       mutableAction,
 		HasOpaqueAction:        opaqueAction,
 		ExternalState:          externalState,
+		HasMovableCheckout:     movableCheckout(job),
 	}, nil
 }
 
@@ -132,14 +135,26 @@ func findJob(workflow *actionlint.Workflow, githubJobName string) (*actionlint.J
 		return nil, errors.New("GitHub job name is required")
 	}
 	var matches []*actionlint.Job
+	computed := false
 	for _, job := range workflow.Jobs {
 		if job == nil || job.ID == nil || strings.TrimSpace(job.ID.Value) == "" {
 			continue
+		}
+		// GitHub names the jobs of a reusable workflow "caller / job". They are
+		// not defined in this file, and a name can look like one that is.
+		if job.WorkflowCall != nil && strings.Contains(name, " / ") {
+			return nil, fmt.Errorf("workflow job %q may belong to a reusable workflow", name)
 		}
 		base := baseDisplayName(job)
 		if name == base || strings.HasPrefix(name, base+" (") {
 			matches = append(matches, job)
 		}
+		static, _, dynamic := strings.Cut(base, "${{")
+		computed = computed || dynamic && strings.HasPrefix(name, strings.TrimSpace(static))
+	}
+	// A computed name can come out as "test" or "test (linux)" too.
+	if len(matches) > 0 && computed {
+		return nil, fmt.Errorf("workflow job %q is ambiguous in parsed workflow", name)
 	}
 	if len(matches) == 0 {
 		return nil, fmt.Errorf("workflow job %q was not found in parsed workflow", name)
@@ -186,6 +201,38 @@ func checkoutUsesExternalState(action *actionlint.ExecAction) bool {
 	return false
 }
 
+// movableCheckout reports a checkout that can get different code for the same
+// job definition and head tree. A full commit SHA is fixed by the definition,
+// and github.sha by the context hash.
+func movableCheckout(job *actionlint.Job) bool {
+	for _, step := range job.Steps {
+		if step == nil || !isCheckoutAction(step.Exec) {
+			continue
+		}
+		action := step.Exec.(*actionlint.ExecAction)
+		ref := strings.TrimSpace(actionInput(action, "ref"))
+		repository := strings.TrimSpace(actionInput(action, "repository"))
+		sameRepository := repository == "" || isContextExpression(repository, "github.repository")
+		switch {
+		case isFullGitSHA(ref) && (sameRepository || !strings.Contains(repository, "${{")):
+		case sameRepository && (ref == "" || isContextExpression(ref, "github.sha")):
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// isContextExpression reports a value that is exactly one context reference.
+func isContextExpression(value, context string) bool {
+	inner, ok := strings.CutPrefix(strings.TrimSpace(value), "${{")
+	if !ok {
+		return false
+	}
+	inner, ok = strings.CutSuffix(inner, "}}")
+	return ok && strings.EqualFold(strings.TrimSpace(inner), context)
+}
+
 func actionPolicy(job *actionlint.Job) (mutable, opaque, externalState bool) {
 	for _, step := range job.Steps {
 		if step == nil || step.Exec == nil {
@@ -195,7 +242,7 @@ func actionPolicy(job *actionlint.Job) (mutable, opaque, externalState bool) {
 		if !ok || action.Uses == nil {
 			continue
 		}
-		uses := strings.TrimSpace(action.Uses.Value)
+		uses := actionUses(action)
 		if uses == "" {
 			continue
 		}
@@ -252,7 +299,7 @@ func isFullGitSHA(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if !unicode.IsDigit(r) && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
 			return false
 		}
 	}

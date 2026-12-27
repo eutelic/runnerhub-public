@@ -13,7 +13,7 @@ RunnerHub needs its own record that it lost the worker while a job was running o
 
 | Evidence | Meaning |
 | --- | --- |
-| Host offline | RunnerHub had been listening for at least a minute and heard nothing from the host in that time: no heartbeat, and no inspection that found the worker. This counts only while the host stays silent; see [If the host comes back](#if-the-host-comes-back). |
+| Host offline | RunnerHub had been listening for at least a minute and heard nothing from the host in that time: no heartbeat, and no report about any worker on it. A failed inspection counts as a report, and so does a sign that an inspection is still running. This counts only while the host stays silent; see [If the host comes back](#if-the-host-comes-back). |
 | Worker gone | The host reported that the container or VM no longer exists, before the job had a result. |
 | Worker can't be inspected | The host failed to inspect the worker 8 times in a row, so RunnerHub removed it. |
 | Forced agent update | An administrator forced an agent update, which removed the worker. |
@@ -70,9 +70,9 @@ RunnerHub records a re-run before it sends the request, and never repeats a requ
 - **A host that is offline may still be running the job.** Silence doesn't prove that the old process stopped. The job can continue next to its re-run, for example when only the network failed. A host that slept in the middle of a job can also be woken by the re-run: with [automatic wake](SELF_HOSTING.md#waking-a-host-automatically), the queued job wakes the host, and the old job may resume next to its re-run.
 - **A failure during the silence can be missed.** If the host stays offline, or comes back and finds the worker gone, RunnerHub can't know whether the job had already failed by itself, for example by using up the memory.
 - **A missing container counts as proof, whoever removed it.** If the host comes back, the job's container crashes by itself, and something outside RunnerHub removes it before RunnerHub's first inspection, the job can be re-run. The TrueNAS provider also reports a worker as gone after any error that contains "not found".
-- **A host whose agent runs but can't reach its runtime counts as silent.** Only a heartbeat or an inspection that found the worker counts as contact. If both fail while the agent is still running, for example because Docker hangs, the host is treated as offline, and a job that then fails by itself could be re-run.
+- **An agent that restarts while its runtime hangs counts as silent.** An agent that was already running still reports failed inspections and says which ones haven't ended, so its host isn't treated as offline when Docker hangs. But a restarted agent can't report anything until its runtime answers. A job that fails by itself in that time could be re-run. This was tested with a simulated runtime, not with a real hung Docker daemon.
 - **A host that comes back under another identity isn't recognized.** A machine that enrolls again gets a new host ID, so the old host stays silent for good. A job that survived and later fails by itself could then be re-run. The same can happen after you revoke a host's credentials, because its agent can no longer report.
-- **Rolling back RunnerHub loses evidence.** An older version drops the time at which a worker was last seen when it updates that worker. After you upgrade again, RunnerHub may treat such a worker as lost although its host had reported it. Set the mode to `off` before you roll back, and turn it on again when the jobs that were running have finished.
+- **Rolling back RunnerHub loses evidence.** An older version drops the times at which a worker was last seen and its host last reported on it when it updates that worker. After you upgrade again, RunnerHub may treat such a worker as lost although its host had reported it. Set the mode to `off` before you roll back, and turn it on again when the jobs that were running have finished.
 
 ## Turning it on
 
@@ -96,6 +96,6 @@ The **Diagnostics** page lists recent decisions, and `GET /api/v1/infra-retries`
 - `infra_retry_decision`: `waiting` and `skipped` give the reason, and `would_rerun` is what dry-run mode would have done. `waiting` is recorded once per cause for each lost job. For GitHub errors the cause is the kind of error, such as `4xx` or `5xx`, so repeated errors of one kind add one event.
 - `infra_retry_rerun`: `sending`, then the result. `rerun_requested` means GitHub accepted it, `rejected` means GitHub refused, and `unknown` means you should check the run.
 
-If RunnerHub's checks are delayed by more than 45 seconds several times in a row, a `scan` event with the result `delayed` says that offline hosts aren't being treated as lost. This is recorded at most once every 6 hours. Check whether RunnerHub is overloaded or often suspended.
+If RunnerHub's checks are delayed by more than 45 seconds several times in a row, or the system clock is set back before them, a `scan` event with the result `delayed` says which it was, and that offline hosts aren't being treated as lost. This is recorded at most once every 6 hours. Check whether RunnerHub is overloaded or often suspended, or whether its clock is synchronized.
 
 Like stuck-job retries, these don't send [alert notifications](SELF_HOSTING.md#alert-notifications). The offline host does.

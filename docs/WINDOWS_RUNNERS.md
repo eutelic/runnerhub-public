@@ -12,17 +12,17 @@ jobs:
     runs-on: runnerhub-windows
     steps:
       - uses: actions/checkout@v4
-      - name: Checkout AseApi
+      - name: Checkout a dependency
         uses: actions/checkout@v4
         with:
-          repository: ArkServerApi/AseApi
+          repository: my-org/native-sdk
           ref: main
-          path: extern/AseApi
+          path: extern/native-sdk
       - name: Configure
         shell: pwsh
         run: >
           cmake -S plugin -B build/plugin -A x64
-          -DASE_API_DIR="$env:GITHUB_WORKSPACE/extern/AseApi"
+          -DSDK_DIR="$env:GITHUB_WORKSPACE/extern/native-sdk"
       - name: Build
         shell: pwsh
         run: cmake --build build/plugin --config Release
@@ -30,14 +30,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force runtime-plugin | Out-Null
-          Copy-Item build/plugin/plugin/ArkCompat.dll runtime-plugin/
+          Copy-Item build/plugin/plugin/MyPlugin.dll runtime-plugin/
           Copy-Item build/plugin/plugin/PluginInfo.json runtime-plugin/
-          if (Test-Path build/plugin/plugin/ArkCompat.pdb) {
-            Copy-Item build/plugin/plugin/ArkCompat.pdb runtime-plugin/
+          if (Test-Path build/plugin/plugin/MyPlugin.pdb) {
+            Copy-Item build/plugin/plugin/MyPlugin.pdb runtime-plugin/
           }
       - uses: actions/upload-artifact@v4
         with:
-          name: ArkCompat-tracer
+          name: windows-plugin
           path: runtime-plugin/
           if-no-files-found: error
 ```

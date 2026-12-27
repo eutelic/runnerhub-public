@@ -67,6 +67,7 @@ The generator enables the required privileged-worker gate at the same time.
 
 ```text
 --root PATH
+--github-app-id ID
 --github-client-id ID
 --github-app-slug SLUG
 --public-url URL
@@ -74,6 +75,7 @@ The generator enables the required privileged-worker gate at the same time.
 --github-client-secret-path /mnt/.../FILE
 --port PORT
 --isolation container-trusted|container-dind
+--allow-privileged-workers true|false
 --runnerhub-tag TAG
 --runner-image IMAGE
 --dind-image IMAGE

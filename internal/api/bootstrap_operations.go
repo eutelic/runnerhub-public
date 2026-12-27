@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eutelic/runnerhub/internal/agenthub"
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
@@ -69,7 +70,7 @@ func (s *Service) runHostBootstrap(ctx context.Context, in bootstrapHostRequest,
 		}
 		for _, h := range before {
 			if strings.EqualFold(h.Name, in.Name) && h.State == core.HostOnline {
-				return core.Host{}, errors.New("an online host already uses this name; use a separate identity such as builder-android")
+				return core.Host{}, errHostStillOnline
 			}
 		}
 		ttl = 5 * time.Minute
@@ -111,19 +112,65 @@ func (s *Service) runHostBootstrap(ctx context.Context, in bootstrapHostRequest,
 	// Even on cancellation, account for an exchange that won the race
 	// with revocation but was not observed by the SSH waiter.
 	enrolled := enrollment.Finish()
-	if enrolled.ID != "" && (host.ID != enrolled.ID || !s.bootstrapOperationActive(ctx, opID)) {
+	if enrolled.ID != "" && !enrollment.Rejoined() && (host.ID != enrolled.ID || !s.bootstrapOperationActive(ctx, opID)) {
 		return enrolled, errors.Join(errLateEnrollment, err)
 	}
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
+		if enrollment.RenewalUnused() {
+			err = errors.Join(errRenewalUnconfirmed, err)
+		}
 		return host, err
 	}
 	if nativeAndroid && (host.Provider != "process" || host.SystemTags[core.AndroidEmulatorCapabilityTag] != "true") {
 		return host, errors.New("native Android agent lacks a verified process provider and hardware.kvm capability")
 	}
+	if enrollment.Rejoined() {
+		// Tags, priority and scheduling stay as the operator left them.
+		return host, nil
+	}
 	return s.finishBootstrapHost(ctx, host, in.Priority, enrolled.ID != "")
+}
+
+// errRenewalUnconfirmed means that the host got a new credential, but its agent
+// has not used it. The answer with it may have been lost.
+var errRenewalUnconfirmed = errors.New("the agent did not use its renewed credential")
+
+var errHostStillOnline = errors.New("an online host already uses this name")
+
+const drainAndroidHostFirst = "To run setup again on a host, drain it first: click Disable host and wait until it has no busy workers. Then run \"sudo systemctl stop runnerhub-android-agent\" on the machine and wait until RunnerHub shows the host as offline."
+
+// bootstrapRefusal returns the operator message of a setup that was refused for
+// a known reason, or "". Other errors can contain remote output.
+func bootstrapRefusal(err error) string {
+	var rejoin *agenthub.RejoinRefusal
+	switch {
+	case errors.As(err, &rejoin):
+		return rejoin.Detail
+	case errors.Is(err, errRenewalUnconfirmed):
+		return "RunnerHub gave this host a new credential, but its agent has not used it, so the machine may not have received it. Run setup again."
+	case errors.Is(err, errHostStillOnline):
+		return "An online host already uses this name. " + drainAndroidHostFirst + " For a different machine, choose a separate name such as builder-android."
+	case errors.Is(err, machinebootstrap.ErrAndroidAgentRunning):
+		return "The Android agent is still running on this machine, so setup did not replace it. " + drainAndroidHostFirst
+	case errors.Is(err, machinebootstrap.ErrSetupRunning):
+		return "Another setup is still running on this machine. Wait until it has ended, then run setup again."
+	}
+	return ""
+}
+
+// previousAgentWarning says when a failed Docker setup may have left the machine
+// without a running agent. It is empty or starts with a space.
+func previousAgentWarning(err error) string {
+	switch {
+	case errors.Is(err, machinebootstrap.ErrAgentNotRestored):
+		return " The previous agent could not be started again, so this machine may have no running agent. On the machine, run \"docker start runnerhub-agent-previous\", or run setup again."
+	case errors.Is(err, machinebootstrap.ErrRestoreUnconfirmed):
+		return " RunnerHub could not check that the previous agent, if there was one, is running again. On the machine, run \"docker ps -a --filter name=runnerhub-agent\". If runnerhub-agent-previous is stopped, start it with \"docker start runnerhub-agent-previous\", or run setup again."
+	}
+	return ""
 }
 
 // A delayed SSH result must not release scheduling for an operation that
@@ -162,10 +209,12 @@ func (s *Service) finishBootstrapHost(ctx context.Context, host core.Host, prior
 	return host, err
 }
 
+const bootstrapSucceededDetail = "The agent checked in. A machine that was already enrolled keeps its identity, tags, priority and scheduling setting. If its scheduling is disabled, click Enable host. Review other hosts with the same name separately before cleanup."
+
 var errLateEnrollment = errors.New("agent enrolled despite bootstrap failure")
 
-func (s *Service) recordLateEnrollment(ctx context.Context, opID, hostID, initiator string) {
-	const detail = "Agent enrolled despite bootstrap failure or cancellation. Scheduling is disabled. Inspect the remote agent and its credentials before enabling the host or retrying."
+func (s *Service) recordLateEnrollment(ctx context.Context, opID, hostID, initiator, warning string) {
+	detail := "Agent enrolled despite bootstrap failure or cancellation. Scheduling is disabled. Inspect the remote agent and its credentials before enabling the host or retrying." + warning
 	if opID != "" {
 		s.transitionHostOperation(ctx, opID, "blocked", "late-enrollment", detail, hostID)
 	}
@@ -192,8 +241,7 @@ func newHostOperation(name, actorName string) store.Operation {
 }
 
 func (s *Service) startHostBootstrapOperation(w http.ResponseWriter, r *http.Request) {
-	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
-		problem(w, http.StatusForbidden, errors.New("machine bootstrap requires admin access"))
+	if !s.hostEnrollmentAllowed(w, r, "machine bootstrap") {
 		return
 	}
 	if s.MachineBootstrap == nil || strings.TrimSpace(s.MachineBootstrapURL) == "" || s.Hub == nil {
@@ -282,7 +330,7 @@ func (s *Service) performHostBootstrapOperation(id string, in bootstrapHostReque
 			detail = "Running remote prerequisites, Docker image pull and agent startup. This may take several minutes."
 		case "waiting-for-agent":
 			state = "waiting"
-			detail = "Remote setup returned. Waiting up to 45 seconds for a new agent heartbeat."
+			detail = "Remote setup returned. Waiting up to 45 seconds for the new agent to check in."
 		case "cleaning-enrollment-secret":
 			detail = "Agent was observed. Finalizing the container without the temporary enrollment token."
 		default:
@@ -295,7 +343,7 @@ func (s *Service) performHostBootstrapOperation(id string, in bootstrapHostReque
 	finalCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	if errors.Is(err, errLateEnrollment) {
-		s.recordLateEnrollment(finalCtx, id, host.ID, initiator)
+		s.recordLateEnrollment(finalCtx, id, host.ID, initiator, previousAgentWarning(err))
 		return
 	}
 	if err != nil {
@@ -315,8 +363,10 @@ func (s *Service) performHostBootstrapOperation(id string, in bootstrapHostReque
 			state = "unknown"
 			step = "bootstrap-timed-out"
 			detail = "The server-side time limit was reached. Remote changes may have completed; check the agent before retrying."
+		} else if refusal := bootstrapRefusal(err); refusal != "" {
+			detail = refusal
 		}
-		s.transitionHostOperation(finalCtx, id, state, step, detail, host.ID)
+		s.transitionHostOperation(finalCtx, id, state, step, detail+previousAgentWarning(err), host.ID)
 		_ = s.Store.AppendAudit(finalCtx, core.AuditEvent{
 			Actor: initiator, Action: "bootstrap_host", ResourceType: "host", ResourceID: host.ID,
 			Result: state, SafeDetail: "Tracked bootstrap did not confirm safe readiness; inspect the host before retrying.",
@@ -324,7 +374,7 @@ func (s *Service) performHostBootstrapOperation(id string, in bootstrapHostReque
 		return
 	}
 	s.transitionHostOperation(finalCtx, id, "succeeded", "agent-ready",
-		"New agent identity confirmed. Review earlier identities separately before cleanup.", host.ID)
+		bootstrapSucceededDetail, host.ID)
 	_ = s.Store.AppendAudit(finalCtx, core.AuditEvent{
 		Actor: initiator, Action: "bootstrap_host", ResourceType: "host",
 		ResourceID: host.ID, Result: "ok", SafeDetail: in.Name,

@@ -74,7 +74,7 @@ for path in "${changed[@]}"; do
     deploy/docker/*|.dockerignore)
       docker_stack=true
       ;;
-    deploy/truenas/*|scripts/init-docker-env.sh|scripts/start-docker.sh)
+    deploy/truenas/*|scripts/init-docker-env.sh|scripts/start-docker.sh|scripts/test-start-docker.sh)
       core=true; docker_stack=true
       ;;
     .github/actionlint.yaml|.github/dependabot.yml|.github/workflows/*)

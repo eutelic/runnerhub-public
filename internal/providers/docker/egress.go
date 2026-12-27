@@ -85,11 +85,8 @@ const (
 	// Workers are stopped after this many failed restores in a row, about one
 	// a minute. Until then their rules may be missing.
 	egressRestoreAttempts = 3
-	// Networks outside RunnerHub also use Docker's address pools, so a full
-	// host is tried again after this time even if no worker ended on it.
-	egressExhaustedRetry = 5 * time.Minute
-	egressLogInterval    = 15 * time.Minute
-	egressParallelStops  = 8
+	egressLogInterval     = 15 * time.Minute
+	egressParallelStops   = 8
 	// How long a stalled daemon may take to finish an abandoned network create.
 	egressLateNetworkWait = time.Hour
 
@@ -101,6 +98,7 @@ const (
 // Reasons that do not come from the firewall helper.
 const (
 	egressPoolsExhausted    = "docker_address_pools_exhausted"
+	egressProbeNameTaken    = "docker_test_network_name_taken"
 	egressRecordsUnreadable = "worker_records_unreadable"
 )
 
@@ -226,22 +224,26 @@ type egressState struct {
 	firewall egressLock
 
 	// mu guards the fields below and is never held during a Docker call.
-	mu             sync.Mutex
-	checking       bool
-	requestedAt    time.Time
-	lastCheck      time.Time // paces checks; only checkEgress moves it
-	leftoverSince  time.Time // when rules may have been left behind, or zero
-	supported      bool
-	reason         string
-	checkedAt      time.Time // when supported and reason were last updated
-	failedRestores int
-	isolation      string          // a core.EgressIsolation value, or empty
-	stoppedWorkers bool            // a running worker was interrupted since the host last worked
-	incident       string          // file that keeps stoppedWorkers across restarts
-	starts         map[string]bool // creates in progress by safe worker ID, and whether they were canceled
-	exhaustedUntil time.Time
-	loggedAt       map[string]time.Time
-	now            func() time.Time
+	mu               sync.Mutex
+	checking         bool
+	requestedAt      time.Time
+	lastCheck        time.Time // paces checks; only checkEgress moves it
+	leftoverSince    time.Time // when rules may have been left behind, or zero
+	supported        bool
+	reason           string
+	checkedAt        time.Time // when supported and reason were last updated
+	failedRestores   int
+	isolation        string          // a core.EgressIsolation value, or empty
+	stoppedWorkers   bool            // a running worker was interrupted since the host last worked
+	incident         string          // file that keeps stoppedWorkers across restarts
+	starts           map[string]bool // creates in progress by safe worker ID, and whether they were canceled
+	exhaustedAt      time.Time       // when Docker last had no free address pool, or zero
+	networkProbed    time.Time       // when the last probe for one started
+	networkProbeWait time.Duration   // until the next probe, or zero for the shortest
+	exhaustedReason  string          // what the last probe found
+	probingNetwork   bool
+	loggedAt         map[string]time.Time
+	now              func() time.Time
 }
 
 func newEgressState(stateDir string) *egressState {
@@ -489,10 +491,11 @@ func (p *Provider) removeEgressHelper(ctx context.Context, name string) {
 }
 
 // prepareEgress returns the network arguments for the worker's runner
-// container, or nothing for an open pool. Any error must fail the create.
+// container; an open pool's worker has some only while workers are isolated from
+// each other. Any error must fail the create.
 func (p *Provider) prepareEgress(ctx context.Context, s provider.WorkerSpec, secretDir string) ([]string, error) {
 	if s.EgressPolicy != core.EgressInternetOnly {
-		return nil, nil
+		return p.prepareWorkerNetwork(ctx, s, secretDir)
 	}
 	allow, err := core.ParseEgressAllow(s.EgressAllow)
 	if err != nil {
@@ -544,15 +547,24 @@ func (p *Provider) prepareDinDStart(ctx context.Context, startup *dindStartup, s
 
 // dindDNSArgs gives nested containers the same resolvers. The inner daemon
 // would otherwise see only Docker's loopback resolver, which it cannot pass on.
-func (p *Provider) dindDNSArgs(s provider.WorkerSpec) []string {
-	if s.EgressPolicy != core.EgressInternetOnly {
-		return nil
+func (p *Provider) dindDNSArgs(ctx context.Context, s provider.WorkerSpec) ([]string, error) {
+	var args []string
+	servers := p.cfg.EgressDNS
+	if s.EgressPolicy == core.EgressInternetOnly {
+		args = append(args, "--dns-search=.")
+	} else {
+		if !p.cfg.IsolateWorkers {
+			return nil, nil
+		}
+		var err error
+		if servers, err = p.sharedBridgeDNS(ctx, s.Image); err != nil {
+			return nil, err
+		}
 	}
-	args := []string{"--dns-search=."}
-	for _, server := range p.cfg.EgressDNS {
+	for _, server := range servers {
 		args = append(args, "--dns="+server)
 	}
-	return args
+	return args, nil
 }
 
 type dockerNetwork struct {
@@ -614,12 +626,7 @@ func (p *Provider) ensureEgressNetwork(ctx context.Context, names egressNames, r
 			"--label", egressAllowLabel + "=" + allow,
 			"--opt", "com.docker.network.bridge.name=" + names.bridge,
 		}
-		// User-defined networks do not inherit the daemon's MTU.
-		if bridge, ok, err := p.inspectNetwork(ctx, "bridge"); err == nil && ok {
-			if mtu := bridge.Options["com.docker.network.driver.mtu"]; egressMTUPattern.MatchString(mtu) {
-				args = append(args, "--opt", "com.docker.network.driver.mtu="+mtu)
-			}
-		}
+		args = append(args, p.defaultBridgeMTUArgs(ctx)...)
 		if _, err := p.run.Run(ctx, p.cfg.DockerBinary, append(args, names.network)...); err != nil {
 			if ctx.Err() != nil {
 				p.expectLateNetwork()
@@ -634,6 +641,16 @@ func (p *Provider) ensureEgressNetwork(ctx context.Context, names egressNames, r
 	if !found || !p.ownsEgressNetwork(n, record.Worker) || n.Labels[egressAllowLabel] != allow || n.Driver != "bridge" || n.EnableIPv6 ||
 		n.Options["com.docker.network.bridge.name"] != names.bridge {
 		return fmt.Errorf("network %s does not have the expected owner and settings", names.network)
+	}
+	return nil
+}
+
+// defaultBridgeMTUArgs copies the daemon's MTU, which user-defined networks do
+// not inherit.
+func (p *Provider) defaultBridgeMTUArgs(ctx context.Context) []string {
+	bridge, ok, err := p.inspectNetwork(ctx, "bridge")
+	if mtu := bridge.Options["com.docker.network.driver.mtu"]; err == nil && ok && egressMTUPattern.MatchString(mtu) {
+		return []string{"--opt", "com.docker.network.driver.mtu=" + mtu}
 	}
 	return nil
 }
@@ -661,9 +678,13 @@ func (p *Provider) lateNetworksSwept() {
 }
 
 // releaseEgress removes a worker's network and then its rules. It runs after
-// the worker's containers are gone and does nothing for an open worker. Docker
-// refuses to remove a network in use, so rules never outlive their protection.
+// the worker's containers are gone. An open worker has no rules, and a network
+// only if workers were isolated from each other. Docker refuses to remove a
+// network in use, so rules never outlive their protection.
 func (p *Provider) releaseEgress(ctx context.Context, stateDir string) error {
+	if err := p.releaseWorkerNetwork(ctx, stateDir); err != nil {
+		return err
+	}
 	if !hasEgressMarker(stateDir) {
 		return nil
 	}
@@ -687,6 +708,9 @@ func (p *Provider) releaseEgress(ctx context.Context, stateDir string) error {
 // releaseEgressLater is releaseEgress for heartbeats. It does not wait for a
 // firewall change, and leaves the rules to the next background check.
 func (p *Provider) releaseEgressLater(ctx context.Context, stateDir string) error {
+	if err := p.releaseWorkerNetwork(ctx, stateDir); err != nil {
+		return err
+	}
 	if !hasEgressMarker(stateDir) {
 		return nil
 	}
@@ -976,8 +1000,8 @@ func (e *egressState) status() egressStatus {
 	switch {
 	case e.checkedAt.IsZero() || e.now().Sub(e.checkedAt) > egressResultLifetime:
 		status.supported, status.reason = false, core.EgressNotChecked
-	case e.supported && e.now().Before(e.exhaustedUntil):
-		status.supported, status.reason = false, egressPoolsExhausted
+	case e.supported && !e.exhaustedAt.IsZero():
+		status.supported, status.reason = false, e.exhaustedReason
 	}
 	return status
 }
@@ -1002,13 +1026,27 @@ func (e *egressState) setLeftovers(left bool) {
 	}
 }
 
+// setExhausted records that Docker had no free address pool for a worker's
+// network, or that it has one again. Until then no worker that needs a network
+// is placed here; see networksExhausted.
 func (e *egressState) setExhausted(exhausted bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.exhaustedUntil = time.Time{}
-	if exhausted {
-		e.exhaustedUntil = e.now().Add(egressExhaustedRetry)
+	if !exhausted {
+		e.exhaustedAt, e.networkProbeWait = time.Time{}, 0
+		return
 	}
+	e.exhaustedAt, e.exhaustedReason = e.now(), egressPoolsExhausted
+}
+
+// exhausted returns why there is no network for the next worker, or nothing.
+func (e *egressState) exhausted() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.exhaustedAt.IsZero() {
+		return ""
+	}
+	return e.exhaustedReason
 }
 
 // recordRestore publishes a check's whole result at once; an empty reason means
@@ -1176,8 +1214,10 @@ func (p *Provider) egressStateDirs() ([]string, error) {
 }
 
 // hasEgressMarker also reports a record that exists but cannot be read.
-func hasEgressMarker(dir string) bool {
-	_, err := os.Lstat(filepath.Join(dir, egressMarker))
+func hasEgressMarker(dir string) bool { return hasMarker(dir, egressMarker) }
+
+func hasMarker(dir, name string) bool {
+	_, err := os.Lstat(filepath.Join(dir, name))
 	return err == nil || !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
 }
 

@@ -33,6 +33,13 @@ async function collect(name,path){
 }
 
 let incidentSnapshot=null;
+function workerHistoryLink(){
+  const link=document.createElement('a');
+  link.href='/#activity';
+  link.textContent='worker history';
+  return link;
+}
+
 function renderIncidents(){
   const container=document.getElementById('incident-results');
   if(!container)return;
@@ -52,13 +59,14 @@ function renderIncidents(){
   if(!report.length){
     const empty=document.createElement('div');
     empty.className='empty';
-    empty.textContent='No matching RunnerHub worker record. GitHub jobs can remain queued before RunnerHub creates a worker; check the workflow run on GitHub and the pool readiness above.';
+    empty.append('No matching worker record from the last 7 days. For an older run, search ',workerHistoryLink(),
+      '. A job that is still queued on GitHub may have no worker yet; check the workflow run on GitHub and the pool readiness above.');
     container.append(empty);
     return;
   }
   const label=document.createElement('p');
   label.className='muted small';
-  label.textContent='Showing up to 30 most recent matching worker records. Evidence is a snapshot, not GitHub queue depth or live job completion percentage.';
+  label.append('Showing up to 30 most recent matching worker records from the last 7 days. For older runs, search ',workerHistoryLink(),'. Evidence is a snapshot, not GitHub queue depth or live job completion percentage.');
   container.append(label);
   const formatTime=value=>{
     const date=new Date(value);
@@ -468,7 +476,7 @@ async function buildBundle(){
       collect('auth','/auth/github/status'),
       collect('hosts','/api/v1/hosts'),
       collect('pools','/api/v1/pools'),
-      collect('workers','/api/v1/workers'),
+      collect('workers','/api/v1/workers?window=7d'),
       collect('audit','/api/v1/audit?limit=200'),
       collect('scalesets','/api/v1/scalesets/status'),
       collect('runtime','/api/v1/runtime-health'),
@@ -491,6 +499,7 @@ async function buildBundle(){
     renderIncidents();
     if(auth.ok&&auth.value&&typeof auth.value==='object'){
       delete auth.value.csrf;
+      delete auth.value.access?.user; // A sign-in proxy often sends an email address.
     }
     const bundle={
       runnerhubSupportBundleVersion:1,
@@ -502,6 +511,7 @@ async function buildBundle(){
         'RUNNERHUB_DIAGNOSTICS_ENABLED=true enables capture for clean pre-job Docker exits.'
       ],
       auth,
+      placementDomains:hosts.ok?{ok:true,value:window.RunnerHubQueueDiagnostics.summarizePlacementDomains(hosts.value)}:hosts,
       hosts,
       pools,
       workers,
@@ -543,4 +553,7 @@ async function copyBundle(){
 
 refreshButton.addEventListener('click',buildBundle);
 copyButton.addEventListener('click',copyBundle);
+// Back can show this page again after a sign-out, so it loads itself anew.
+window.addEventListener('pagehide',event=>{if(event.persisted)document.body.classList.add('hidden')});
+window.addEventListener('pageshow',event=>{if(event.persisted)location.reload()});
 buildBundle();

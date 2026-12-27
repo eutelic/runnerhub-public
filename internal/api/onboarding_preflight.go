@@ -16,6 +16,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/githubauth"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/images"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 )
 
@@ -58,6 +59,8 @@ type onboardingGitHubStatus struct {
 	PermissionsKnown  bool     `json:"permissionsKnown,omitempty"`
 	Blockers          []string `json:"blockers,omitempty"`
 	Warnings          []string `json:"warnings,omitempty"`
+
+	repositoryID int64
 }
 
 type onboardingLabelRoute struct {
@@ -129,6 +132,8 @@ type onboardingPreflightResponse struct {
 	EligibleHostCount int                             `json:"eligibleHostCount"`
 	Fixes             []onboardingFix                 `json:"fixes"`
 	Limitations       []string                        `json:"limitations"`
+
+	ConnectionOptions []onboardingConnectionOption `json:"connectionOptions"`
 }
 
 type onboardingTargetSpec struct {
@@ -176,16 +181,28 @@ func (s *Service) onboardingPreflight(w http.ResponseWriter, r *http.Request) {
 	ghStatus, ghFixes := s.inspectOnboardingGitHub(r, owner, repoName, in.InstallationID, repoPools)
 	existingPools, labelRoutes, targetConflict := analyzeOnboardingLabelRoutes(canonicalRepo, target.Pool, repoPools, pools, hosts, workers, statuses)
 	hostChecks, eligibleHosts := evaluateOnboardingHosts(hosts, workers, target.Pool, target.OS, target.Arch)
-	profiles := evaluateOnboardingProfiles(owner, repoName, s.Policy, ghStatus, repoPools, hosts, workers)
+	// Saving would be refused for the same reason.
+	probe := target.Pool
+	probe.SetRepositoryID(canonicalRepo, ghStatus.repositoryID)
+	identified := s.identifyRestrictedPools(r.Context(), probe, pools)
+	egressErr := func(spec onboardingTargetSpec) error {
+		return s.checkEgressCoverage(r, onboardingSavedPool(spec, pools, ghStatus.repositoryID), identified)
+	}
+	profiles := evaluateOnboardingProfiles(owner, repoName, s.Policy, egressErr, ghStatus, repoPools, hosts, workers)
 
 	var policyErr error
 	if target.ConfigErr == nil {
 		policyErr = s.Policy.ValidatePool(target.Pool)
 	}
-	fixes := buildOnboardingFixes(ghStatus, ghFixes, target, policyErr, repoPools, labelRoutes, targetConflict, hostChecks, eligibleHosts)
+	targetEgressErr := egressErr(target)
+	fixes := buildOnboardingFixes(ghStatus, ghFixes, target, policyErr, targetEgressErr, repoPools, labelRoutes, targetConflict, hostChecks, eligibleHosts)
+	if notice := s.egressNotice(r, onboardingSavedPool(target, pools, ghStatus.repositoryID), identified); notice != "" {
+		// An admin may go on, so this does not block.
+		fixes = append(fixes, onboardingFix{Code: "network-restriction-bypassed", Title: "Keep the network restriction", Detail: notice, Action: "restrict_pool"})
+	}
 
 	status := "ready"
-	if target.ConfigErr != nil || policyErr != nil || targetConflict || eligibleHosts == 0 || ghStatus.Status == "blocked" {
+	if target.ConfigErr != nil || policyErr != nil || targetEgressErr != nil || targetConflict || eligibleHosts == 0 || ghStatus.Status == "blocked" {
 		status = "blocked"
 	} else if ghStatus.Status == "unverified" {
 		status = "unverified"
@@ -209,6 +226,7 @@ func (s *Service) onboardingPreflight(w http.ResponseWriter, r *http.Request) {
 		HostChecks:        hostChecks,
 		EligibleHostCount: eligibleHosts,
 		Fixes:             fixes,
+		ConnectionOptions: s.onboardingConnectionOptions(r.Context(), owner, repoName, ghStatus, pools),
 		Limitations: []string{
 			"Preflight evaluates current GitHub App installation metadata, RunnerHub pool routing, policy, and point-in-time host capabilities without modifying configuration.",
 			"GitHub remains authoritative for workflow job assignment; verify scale-set listener readiness and a real smoke run after connecting.",
@@ -397,6 +415,35 @@ func presetTargetSpec(owner, repo, profile string) onboardingTargetSpec {
 	}
 }
 
+// onboardingSavedPool returns the pool that saving the target would store. The
+// forms edit the repository's matching pool, which keeps its network profile.
+func onboardingSavedPool(target onboardingTargetSpec, pools []core.RunnerPool, repositoryID int64) core.RunnerPool {
+	name, scope := target.Pool.ScaleSetName, target.Pool.Scope
+	existing := repositoryPool(pools, scope.Owner, scope.Repository, repositoryID, func(p core.RunnerPool) bool {
+		switch target.Profile {
+		case "standard":
+			return isStandardPool(p)
+		case "publisher":
+			return isPublisherPool(p)
+		}
+		return strings.EqualFold(strings.TrimSpace(p.ScaleSetName), name)
+	})
+	if existing == nil {
+		p := target.Pool
+		p.SetRepositoryID(scope.Owner+"/"+scope.Repository, repositoryID)
+		return p
+	}
+	p := *existing
+	p.SetRepositoryID(p.Repositories()[0], repositoryID)
+	if target.Profile == "standard" {
+		renameRepositoryScaleSet(&p, name)
+	} else {
+		p.Labels, p.ScaleSetName = []string{name}, name
+	}
+	p.ScaleSetDisabled = false
+	return p
+}
+
 func validateOnboardingPoolCandidate(pool core.RunnerPool) error {
 	if err := core.ValidateRunnerPool(pool); err != nil {
 		return err
@@ -488,11 +535,12 @@ func (s *Service) inspectOnboardingGitHub(r *http.Request, owner, repoName strin
 				if live.Status != "ready" {
 					return live, liveFixes
 				}
+				session.Warnings = append(session.Warnings, live.Warnings...)
 			}
 			return session, fixes
 		} else if !strings.Contains(strings.ToLower(err.Error()), "github login required") {
 			status.Status = "blocked"
-			msg := safeMCPText(err.Error(), 240)
+			msg := safeMCPText(publicerr.Reason("onboarding preflight for "+fullName, err), 240)
 			status.Blockers = append(status.Blockers, msg)
 			fixes = append(fixes, onboardingFix{
 				Code:   "github-session-error",
@@ -543,6 +591,7 @@ func (s *Service) evaluateSessionGitHub(r *http.Request, owner, fullName string,
 
 	priv := matched.Private
 	status.Private = &priv
+	status.repositoryID = matched.ID
 	status.InstallationID = matched.InstallationID
 	status.Account = matched.Account
 	status.AccountType = matched.AccountType
@@ -608,7 +657,7 @@ func (s *Service) evaluateBackendGitHub(ctx context.Context, owner, repoName str
 		}
 		if err != nil {
 			status.Status = "blocked"
-			msg := safeMCPText(err.Error(), 240)
+			msg := safeMCPText(publicerr.Reason("onboarding preflight for "+fullName, err), 240)
 			status.Blockers = append(status.Blockers, "GitHub catalog lookup failed: "+msg)
 			fixes = append(fixes, onboardingFix{
 				Code:   "github-repository-inaccessible",
@@ -621,6 +670,7 @@ func (s *Service) evaluateBackendGitHub(ctx context.Context, owner, repoName str
 		}
 		priv := repo.Private
 		status.Private = &priv
+		status.repositoryID = repo.ID
 		status.DefaultBranch = repo.DefaultBranch
 		if !repo.Private {
 			status.Status = "blocked"
@@ -634,6 +684,7 @@ func (s *Service) evaluateBackendGitHub(ctx context.Context, owner, repoName str
 			return status, fixes
 		}
 		status.Status = "ready"
+		status.Warnings = append(status.Warnings, s.forkWorkflowWarnings(ctx, owner, repoName)...)
 	}
 
 	if checker, ok := s.GitHub.(githubrunner.InstallationActionsReadBackend); ok && installID > 0 {
@@ -736,8 +787,19 @@ func analyzeOnboardingLabelRoutes(
 	sort.Strings(keys)
 	for _, k := range keys {
 		matches := byLabel[k]
-		if len(matches) > 1 {
+		// A pool that was moved to a shared pool stays stored but disabled. It
+		// answers nothing, so it cannot make the label ambiguous.
+		enabled := 0
+		for _, match := range matches {
+			if !match.Disabled {
+				enabled++
+			}
+		}
+		if enabled > 1 {
 			for i := range matches {
+				if matches[i].Disabled {
+					continue
+				}
 				matches[i].Conflict = true
 				matches[i].Status = "conflict"
 				matches[i].Detail = fmt.Sprintf("Multiple pools serve %q for %s; keep one active pool per runs-on label.", matches[i].Label, canonicalRepo)
@@ -973,6 +1035,7 @@ func remainingHostResources(cap, used core.Resources) core.Resources {
 func evaluateOnboardingProfiles(
 	owner, repo string,
 	pol interface{ ValidatePool(core.RunnerPool) error },
+	egressErr func(onboardingTargetSpec) error,
 	ghStatus onboardingGitHubStatus,
 	repoPools []core.RunnerPool,
 	hosts []core.Host,
@@ -994,6 +1057,12 @@ func evaluateOnboardingProfiles(
 		}
 		if err := pol.ValidatePool(spec.Pool); err != nil {
 			status = "unsupported"
+			blockers = append(blockers, err.Error())
+		}
+		if err := egressErr(spec); err != nil {
+			if status == "ready" {
+				status = "blocked"
+			}
 			blockers = append(blockers, err.Error())
 		}
 		if eligible == 0 {
@@ -1046,6 +1115,7 @@ func buildOnboardingFixes(
 	ghFixes []onboardingFix,
 	target onboardingTargetSpec,
 	policyErr error,
+	egressErr error,
 	repoPools []core.RunnerPool,
 	routes []onboardingLabelRoute,
 	targetConflict bool,
@@ -1069,6 +1139,9 @@ func buildOnboardingFixes(
 	}
 	if policyErr != nil {
 		add(onboardingFix{Code: "policy-blocked", Title: "Blocked by control-plane policy", Detail: policyErr.Error(), Action: "adjust_policy_or_profile"})
+	}
+	if egressErr != nil {
+		add(onboardingFix{Code: "restricted-network-profile", Title: "Ask an admin to add this pool", Detail: egressErr.Error(), Action: "ask_admin"})
 	}
 	if targetConflict {
 		add(onboardingFix{

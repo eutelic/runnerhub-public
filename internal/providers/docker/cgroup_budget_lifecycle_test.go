@@ -97,7 +97,7 @@ func TestAgentCleansUpFailedDockerBudgetCreateReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.State == core.WorkerDeleted {
-			if got.ProviderHandle != "" || !strings.Contains(got.FailureReason, "temporary Docker inspect error") {
+			if got.ProviderHandle != "" || !strings.Contains(got.FailureReason, "RunnerHub server log") {
 				t.Fatalf("unexpected final worker: %+v", got)
 			}
 			break

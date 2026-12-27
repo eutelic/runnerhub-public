@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/deployer"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 func (s *Service) deployerApps(w http.ResponseWriter, r *http.Request) {
@@ -24,7 +26,7 @@ func (s *Service) deployerApps(w http.ResponseWriter, r *http.Request) {
 	}
 	apps, err := s.DeployerBootstrap.ManagedApps(r.Context())
 	if err != nil {
-		problem(w, http.StatusBadGateway, err)
+		problem(w, http.StatusBadGateway, errors.New(deployerFailure("list_truenas_apps", "all apps", err)))
 		return
 	}
 	// An unreadable publishing-rules file must not hide the apps (and their
@@ -48,7 +50,8 @@ func (s *Service) deployerApps(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]any{"apps": response}
 	if rulesErr != nil {
-		out["publishingWarning"] = truncate("Automatic publishing settings could not be read: " + rulesErr.Error())
+		publicerr.Log("automatic publishing settings", rulesErr)
+		out["publishingWarning"] = "Automatic publishing settings could not be read; see the RunnerHub server log."
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -78,11 +81,12 @@ func (s *Service) setDeployerApp(w http.ResponseWriter, r *http.Request) {
 		err = s.DeployerBootstrap.DisableAutoPublish(app)
 	}
 	if err != nil {
+		reason := deployerFailure("configure_truenas_redeploy", app, err)
 		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{
 			Actor: actor(r.Context()), Action: "configure_truenas_redeploy",
-			ResourceType: "deployment", ResourceID: app, Result: "error", SafeDetail: truncate(err.Error()),
+			ResourceType: "deployment", ResourceID: app, Result: "error", SafeDetail: reason,
 		})
-		problem(w, deployer.ManagedActionStatus(err), err)
+		problem(w, deployer.ManagedActionStatus(err), errors.New(reason))
 		return
 	}
 	detail, _ := json.Marshal(map[string]bool{"enabled": *input.Enabled})
@@ -119,18 +123,20 @@ func (s *Service) redeployApp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 12*time.Minute)
 	defer cancel()
 	if err := s.DeployerBootstrap.RedeployManagedApp(ctx, app); err != nil {
+		reason := deployerFailure("redeploy_truenas_app", app, err)
 		_ = s.Store.AppendAudit(ctx, core.AuditEvent{
 			Actor: actor(ctx), Action: "redeploy_truenas_app",
-			ResourceType: "deployment", ResourceID: app, Result: "error", SafeDetail: truncate(err.Error()),
+			ResourceType: "deployment", ResourceID: app, Result: "error", SafeDetail: reason,
 		})
-		problem(w, deployer.ManagedActionStatus(err), err)
+		problem(w, deployer.ManagedActionStatus(err), errors.New(reason))
 		return
 	}
 	if holdErr != nil {
+		log.Printf("redeploy_truenas_app for %q: automatic publishing state unreadable: %v", app, holdErr)
 		_ = s.Store.AppendAudit(ctx, core.AuditEvent{
 			Actor: actor(ctx), Action: "redeploy_truenas_app",
 			ResourceType: "deployment", ResourceID: app, Result: "error",
-			SafeDetail: truncate("TrueNAS redeployed; automatic publishing state unreadable: " + holdErr.Error()),
+			SafeDetail: "TrueNAS redeployed; automatic publishing state unreadable, see the RunnerHub server log",
 		})
 		problem(w, http.StatusInternalServerError, errors.New("TrueNAS redeployed, but the automatic publishing settings could not be read, so any automatic-publishing hold was left in place"))
 		return
@@ -138,10 +144,11 @@ func (s *Service) redeployApp(w http.ResponseWriter, r *http.Request) {
 	// A successful operator-initiated redeployment is the recovery step for a
 	// failed or interrupted auto-publish. Only release the hold after success.
 	if err := s.DeployerBootstrap.MarkManualAutoPublishRecovery(ctx, app, hold); err != nil {
+		log.Printf("redeploy_truenas_app for %q: automatic publishing recovery: %v", app, err)
 		_ = s.Store.AppendAudit(ctx, core.AuditEvent{
 			Actor: actor(ctx), Action: "redeploy_truenas_app",
 			ResourceType: "deployment", ResourceID: app, Result: "error",
-			SafeDetail: truncate("TrueNAS redeployed; automatic publishing recovery verification failed: " + err.Error()),
+			SafeDetail: "TrueNAS redeployed; automatic publishing recovery could not be verified, see the RunnerHub server log",
 		})
 		problem(w, http.StatusInternalServerError, errors.New("TrueNAS redeployed but automatic publishing recovery could not be verified; inspect the app image and publishing status before resuming"))
 		return

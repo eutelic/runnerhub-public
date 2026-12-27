@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,7 +12,33 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/deployer"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
+
+const autoSettingsReason = "automatic publishing settings could not be read or saved; see the RunnerHub server log"
+
+// deployerFailure logs err and returns the fixed reason for the response and
+// the audit log, which viewers can read.
+func deployerFailure(action, app string, err error) string {
+	publicerr.Log(fmt.Sprintf("%s for %q", action, app), err)
+	if errors.Is(err, deployer.ErrAutoPublishSettings) {
+		return autoSettingsReason
+	}
+	return deployer.PublicManagedFailure(err)
+}
+
+// autoPublishAllowed reports whether app is an enabled, unprotected custom app
+// that runs image.
+func autoPublishAllowed(apps []deployer.ManagedApp, app, image string) bool {
+	for _, candidate := range apps {
+		if candidate.Name == app && candidate.Enabled && !candidate.Protected && candidate.CustomApp {
+			return slices.ContainsFunc(candidate.Images, func(candidateImage string) bool {
+				return deployer.SameLatestImage(candidateImage, image)
+			})
+		}
+	}
+	return false
+}
 
 func (s *Service) configureAutoPublishing(w http.ResponseWriter, r *http.Request) {
 	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
@@ -36,13 +63,33 @@ func (s *Service) configureAutoPublishing(w http.ResponseWriter, r *http.Request
 		problem(w, http.StatusBadRequest, errors.New("enabled boolean is required"))
 		return
 	}
+	action := "disable_auto_publish"
+	if *input.Enabled {
+		action = "enable_auto_publish"
+	}
+	reject := func(status int, err error) {
+		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{
+			Actor: actor(r.Context()), Action: action,
+			ResourceType: "deployment", ResourceID: app, Result: "error", SafeDetail: truncate(err.Error()),
+		})
+		problem(w, status, err)
+	}
+	// Viewers can read the audit log, so an internal error goes only to the
+	// server log; the response and the audit get a fixed reason.
+	fail := func(status int, reason string, err error) {
+		publicerr.Log(fmt.Sprintf("%s for %q", action, app), err)
+		reject(status, errors.New(reason))
+	}
 	if !*input.Enabled {
-		if err := s.DeployerBootstrap.DisableAutoPublish(app); err != nil {
-			problem(w, http.StatusInternalServerError, err)
+		if err := s.DeployerBootstrap.DisableAutoPublish(app); errors.Is(err, deployer.ErrAutoPublishSettings) {
+			fail(http.StatusInternalServerError, autoSettingsReason, err)
+			return
+		} else if err != nil {
+			reject(http.StatusBadRequest, err)
 			return
 		}
 		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{
-			Actor: actor(r.Context()), Action: "disable_auto_publish",
+			Actor: actor(r.Context()), Action: action,
 			ResourceType: "deployment", ResourceID: app, Result: "ok",
 		})
 		writeJSON(w, http.StatusOK, map[string]any{"app": app, "enabled": false})
@@ -50,72 +97,67 @@ func (s *Service) configureAutoPublishing(w http.ResponseWriter, r *http.Request
 	}
 	apps, err := s.DeployerBootstrap.ManagedApps(r.Context())
 	if err != nil {
-		problem(w, http.StatusBadGateway, err)
+		fail(http.StatusBadGateway, deployer.PublicManagedFailure(err), err)
 		return
 	}
-	allowed := false
 	image := strings.TrimSpace(input.Image)
-	for _, candidate := range apps {
-		if candidate.Name == app && candidate.Enabled && !candidate.Protected && candidate.CustomApp {
-			for _, candidateImage := range candidate.Images {
-				if deployer.SameLatestImage(candidateImage, image) {
-					allowed = true
-					break
-				}
-			}
-			break
-		}
-	}
-	if !allowed {
-		problem(w, http.StatusForbidden, errors.New("automatic redeployment requires an enabled, unprotected custom TrueNAS Compose app running the selected GHCR :latest image"))
+	if !autoPublishAllowed(apps, app, image) {
+		reject(http.StatusForbidden, errors.New("automatic redeployment requires an enabled, unprotected custom TrueNAS Compose app running the selected GHCR :latest image"))
 		return
 	}
 	repository := strings.TrimSpace(input.Repository)
 	if !deployer.ImageMatchesPublicationRepository(image, repository) {
-		problem(w, http.StatusBadRequest, errors.New("automatic redeploy requires a matching ghcr.io/<repository>:latest image installed in this TrueNAS app"))
+		reject(http.StatusBadRequest, errors.New("automatic redeploy requires a matching ghcr.io/<repository>:latest image installed in this TrueNAS app"))
 		return
 	}
 	parts := strings.Split(repository, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		problem(w, http.StatusBadRequest, errors.New("GitHub repository must be owner/name"))
+		reject(http.StatusBadRequest, errors.New("GitHub repository must be owner/name"))
 		return
 	}
 	if s.Catalog == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("GitHub App repository lookup unavailable"))
+		reject(http.StatusServiceUnavailable, errors.New("GitHub App repository lookup unavailable"))
 		return
 	}
 	repo, err := s.Catalog.GetRepository(r.Context(), parts[0], parts[1])
 	if err != nil {
-		problem(w, http.StatusBadGateway, err)
+		fail(http.StatusBadGateway, githubrunner.PublicFailure(err), err)
 		return
 	}
 	if !repo.Private || !strings.EqualFold(repo.FullName, repository) || repo.DefaultBranch != "main" {
-		problem(w, http.StatusForbidden, errors.New("automatic deployment requires a connected private GitHub repository with default branch main"))
+		reject(http.StatusForbidden, errors.New("automatic deployment requires a connected private GitHub repository with default branch main"))
 		return
 	}
 	backend, ok := s.GitHub.(githubrunner.PublicationRunsBackend)
 	if !ok {
-		problem(w, http.StatusServiceUnavailable, errors.New("GitHub workflow status lookup unavailable"))
+		reject(http.StatusServiceUnavailable, errors.New("GitHub workflow status lookup unavailable"))
 		return
 	}
 	scope := core.GitHubScope{Kind: core.ScopeRepository, Owner: parts[0], Repository: parts[1]}
 	lister, _ := s.GitHub.(githubrunner.PublicationWorkflowLister)
 	workflow, latest, found, status, err := resolvePublicationWorkflow(r.Context(), backend, lister, scope,
 		strings.TrimSpace(input.Workflow), repo.FullName, image)
+	if status == http.StatusBadGateway {
+		fail(status, githubrunner.PublicFailure(err), err)
+		return
+	}
 	if err != nil {
-		problem(w, status, err)
+		reject(status, err)
 		return
 	}
 	rule := deployer.AutoPublishRule{
 		App: app, Repository: repo.FullName, Workflow: workflow, Image: image, Branch: "main",
 	}
 	rule.LastRunID, rule.LastAttempt = initialPublicationCursor(latest, found)
-	if err := s.DeployerBootstrap.SetAutoPublish(rule); err != nil {
-		problem(w, http.StatusBadRequest, err)
+	if err := s.DeployerBootstrap.SetAutoPublish(rule); errors.Is(err, deployer.ErrAutoPublishSettings) {
+		fail(http.StatusInternalServerError, autoSettingsReason, err)
+		return
+	} else if err != nil {
+		reject(http.StatusBadRequest, err)
 		return
 	}
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{
-		Actor: actor(r.Context()), Action: "enable_auto_publish",
+		Actor: actor(r.Context()), Action: action,
 		ResourceType: "deployment", ResourceID: app, Result: "ok",
 		SafeDetail: rule.Repository + " " + rule.Workflow + " " + rule.Image,
 	})
@@ -201,7 +243,7 @@ func workflowListProblem(err error, repository string) (int, error) {
 		return http.StatusBadRequest, errors.New("could not list the Actions workflows of " + repository +
 			"; grant the GitHub App Actions-read access to it, or enter the publishing workflow filename")
 	}
-	return http.StatusBadGateway, errors.New("listing Actions workflows of " + repository + ": " + err.Error())
+	return http.StatusBadGateway, fmt.Errorf("listing Actions workflows of %s: %w", repository, err)
 }
 
 func workflowDetectionProblem(requested, repository, image string, candidates []string) error {

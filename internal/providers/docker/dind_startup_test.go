@@ -39,6 +39,10 @@ func (d *startupTestDocker) Run(ctx context.Context, _ string, args ...string) (
 		return "28.0.0", nil
 	case "info":
 		return "1|cgroupfs", nil
+	case "network":
+		if args[1] == "ls" {
+			return "", nil
+		}
 	case "run":
 		return "1001:1001:123", nil
 	case "create":

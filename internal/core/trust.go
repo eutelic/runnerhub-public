@@ -105,7 +105,7 @@ func validateUntrustedPool(p RunnerPool) error {
 			return errors.New("untrusted pools cannot override dedicated host selection")
 		}
 	}
-	if p.Image != "" || p.Resources.GPUs != 0 || p.MinIdle != 0 || p.AutoTuneResources {
+	if p.Image != "" || p.Resources.GPUs != 0 || p.MinIdle != 0 || p.AdaptiveWarmMax != 0 || p.AutoTuneResources {
 		return errors.New("untrusted pools cannot use custom images, GPUs, warm workers or automatic tuning")
 	}
 	if p.Resources.CPUMillis <= 0 || p.Resources.MemoryBytes <= 0 || p.Resources.DiskBytes <= 0 {

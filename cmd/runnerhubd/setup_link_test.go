@@ -18,9 +18,11 @@ func TestSetupLink(t *testing.T) {
 		change  map[string]string
 		args    []string
 		problem string
+		base    string
 	}{
 		{name: "release stack defaults", change: map[string]string{"RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE": os.DevNull, "RUNNERHUB_GITHUB_CLIENT_SECRET_FILE": os.DevNull}},
 		{name: "mounted admin keys", change: map[string]string{"RUNNERHUB_API_KEYS": "", "RUNNERHUB_ADMIN_KEY_FILE": "/unreadable", "RUNNERHUB_SCALESET_KEY_FILE": "/unreadable"}},
+		{name: "default port", change: map[string]string{"RUNNERHUB_PUBLIC_URL": "http://localhost:80"}, base: "http://localhost"},
 		{name: "arguments", args: []string{"--help"}, problem: "no arguments"},
 		{name: "app ID", change: map[string]string{"RUNNERHUB_GITHUB_APP_ID": "1"}, problem: "already configured through RUNNERHUB_GITHUB_APP_ID"},
 		{name: "partial app", change: map[string]string{"RUNNERHUB_GITHUB_APP_SLUG": "x"}, problem: "already configured"},
@@ -50,7 +52,10 @@ func TestSetupLink(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !strings.HasPrefix(link, "http://localhost:8080/setup/github-app#token=") || len(files) != 2 { // the link and the save lock
+			if tc.base == "" {
+				tc.base = "http://localhost:8080"
+			}
+			if err != nil || !strings.HasPrefix(link, tc.base+"/setup/github-app#token=") || len(files) != 2 { // the link and the save lock
 				t.Fatalf("link=%q err=%v files=%d", link, err, len(files))
 			}
 		})

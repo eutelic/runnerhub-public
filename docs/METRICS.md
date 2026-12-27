@@ -35,7 +35,7 @@ Then add it to the control plane:
 - **TrueNAS catalog app:** edit the app and fill in **Prometheus Metrics Key**.
 - **Running `runnerhubd` directly:** set `RUNNERHUB_VIEWER_KEY=<key>`.
 - **The source Compose file:** add `<key>:viewer:metrics` to the
-  comma-separated `RUNNERHUB_API_KEYS`.
+  comma-separated `RUNNERHUB_API_KEYS`. Every key there needs at least 16 characters, or the control plane refuses to start.
 
 `RUNNERHUB_VIEWER_KEY` must be a new key. If it is too short, has other
 characters, or is also any other secret RunnerHub uses, the control plane stops
@@ -82,6 +82,7 @@ choose may themselves contain a repository name.
 | `host_state` | gauge | 1 for the current `state` of each host. |
 | `host_scheduling_enabled` | gauge | 0 when an operator turned off scheduling. |
 | `host_schedule_available` | gauge | 0 while the host's availability schedule or maintenance window keeps new work off it. |
+| `host_sleeping` | gauge | 1 while the host is offline because RunnerHub [put it to sleep](SELF_HOSTING.md#putting-idle-hosts-to-sleep). |
 | `host_capacity_*`, `host_reserved_*` | gauge | `cpu_cores`, `memory_bytes`, `disk_bytes` and `gpus`. |
 | `open_alerts` | gauge | Open RunnerHub alerts by `severity` and `state`. |
 | `runner_requests_total` | counter | Runners requested. |

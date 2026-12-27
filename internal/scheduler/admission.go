@@ -21,7 +21,9 @@ type AdmissionDemand struct {
 // Allow ordinary backfill before protecting headroom for an older pool that
 // could fit an otherwise empty domain. The bound is on priority escalation.
 // Running and cleanup reservations must still finish before the pool can run.
-const admissionAge = 30 * time.Second
+// Holding capacity makes every smaller job wait, so give a slot of the right
+// size some time to open by itself; docs/ADMISSION_FAIRNESS.md compares values.
+const admissionAge = 10 * time.Minute
 
 // SelectAdmissionHost arbitrates against fresh listener demand using the same
 // limits and placement ranking as SelectHost. Callers serialize this check

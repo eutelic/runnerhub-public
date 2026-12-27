@@ -4,7 +4,6 @@ package store
 
 import (
 	"context"
-	"sort"
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
@@ -46,17 +45,7 @@ func (s *SQLite) DeleteStuckJobAction(ctx context.Context, id string) error {
 }
 
 func (s *SQLite) ListStuckJobActions(ctx context.Context) ([]StuckJobAction, error) {
-	out, err := list[StuckJobAction](ctx, s.db, "stuck_job_actions")
-	if err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].CreatedAt.Before(out[j].CreatedAt)
-		}
-		return out[i].ID < out[j].ID
-	})
-	return out, nil
+	return listOrdered[StuckJobAction](ctx, s.db, "stuck_job_actions", "rowid")
 }
 
 func (s *SQLite) ListStuckJobEvents(ctx context.Context, limit int) ([]core.AuditEvent, error) {

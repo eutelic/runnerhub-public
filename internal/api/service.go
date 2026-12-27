@@ -33,17 +33,26 @@ type Service struct {
 	Hub               *agenthub.Hub
 	Scheduler         scheduler.Scheduler
 	AdmissionFairness bool
+	HistoryRetention  time.Duration // Shown with the worker history. Zero or less means forever.
 	admissionIntents  map[string]admissionIntent
 	WakeTimeout       time.Duration // zero means core.DefaultWakeTimeout
 	AutoWakeCooldown  time.Duration // zero means core.DefaultAutoWakeCooldown
 	autoWake          autoWaker
-	StuckJobMode      string // "off" (or empty), "dry-run" or "retry"; shown in Diagnostics
-	InfraRetryMode    string // same values, for jobs lost with their host or worker
-	Policy            policy.Engine
-	Metrics           *telemetry.Metrics
-	EnrollmentToken   string
-	Auth              *auth.Manager
-	MCP               *mcpaccess.Registry
+	adaptiveWarm      adaptiveWarm
+	idleSleep         idleSleeper
+	// MachineFingerprints identify the machine that the control plane runs on,
+	// which must stay awake. They are empty if it cannot tell.
+	MachineFingerprints []core.MachineFingerprint
+	StuckJobMode        string // "off" (or empty), "dry-run" or "retry"; shown in Diagnostics
+	InfraRetryMode      string // same values, for jobs lost with their host or worker
+	Policy              policy.Engine
+	Metrics             *telemetry.Metrics
+	EnrollmentToken     string
+	// OwnerOnlyEnrollment refuses host enrollment to admins whose role comes
+	// from an access grant (RUNNERHUB_HOST_ENROLLMENT=owner).
+	OwnerOnlyEnrollment bool
+	Auth                *auth.Manager
+	MCP                 *mcpaccess.Registry
 	// TrustedProxies lists reverse proxies whose X-Forwarded-For header is
 	// honored when identifying unauthenticated MCP pairing clients.
 	TrustedProxies            []netip.Prefix
@@ -65,12 +74,15 @@ type Service struct {
 	// Readiness serves GET /readyz without authentication, so it must not
 	// return details.
 	Readiness              http.Handler
+	RunnerVersionWatch     *RunnerVersionWatch // nil turns the check for old runners off
 	CIReconcilerStatus     *cireconcile.Status
+	Exposure               *githubrunner.ExposureStatus
 	fleetAlertMu           sync.Mutex
 	fleetAlertsSampled     atomic.Bool              // a sample succeeded since the process started
 	fleetAlertBaseline     time.Time                // evidence before this does not announce an alert
 	AlertNotifier          *alertwebhook.Dispatcher // nil when delivery is not configured
 	scaleEventMu           sync.Mutex
+	runnerIDMismatches     map[string]time.Time // last audit entry by pool; scaleEventMu guards it
 	workerScheduleMu       sync.Mutex
 	hostPortProbeMu        sync.Mutex
 	hostPortProbeWaiters   map[string]chan agent.CommandResult
@@ -79,10 +91,15 @@ type Service struct {
 	hostDiagnosticsFlights map[string]*hostDiagnosticsFlight
 	hostDiagnosticsCache   map[string]hostDiagnosticsCacheEntry
 	poolMutationMu         sync.Mutex
+	poolSaveMu             sync.Mutex // taken last, after poolMutationMu and workerScheduleMu; never held during a GitHub request
+	repositoryNotesMu      sync.Mutex
+	repositoryNotes        map[string]map[string]string // pool ID to repository name to why its ID is missing
 	egressChecksMu         sync.Mutex
 	egressChecks           map[string]time.Time // host ID to when an admin's request lapses
 	egressPools            []core.RunnerPool    // enabled restricted pools, as of egressPoolsAt
 	egressPoolsAt          time.Time
+	securityFailuresMu     sync.Mutex
+	securityFailures       map[string]securityFailure // by pool, as last logged
 	visibilityMu           sync.Mutex
 	visibility             map[string]discoveryVisibility
 	visibilityGen          map[string]uint64
@@ -133,6 +150,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /setup/github-app/confirm", s.githubAppSetup)
 	m.HandleFunc("POST /auth/logout", s.githubLogout)
 	m.HandleFunc("GET /api/v1/access-grants", s.listAccessGrants)
+	m.HandleFunc("GET /api/v1/access-grants/hosts", s.listHostsToReview)
 	m.HandleFunc("POST /api/v1/access-grants", s.addAccessGrant)
 	m.HandleFunc("DELETE /api/v1/access-grants/{id}", s.removeAccessGrant)
 	m.HandleFunc("POST /api/v1/agent/enroll", s.enroll)
@@ -168,6 +186,8 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("PUT /api/v1/hosts/{id}/wake-settings", s.setHostWakeSettings)
 	m.HandleFunc("DELETE /api/v1/hosts/{id}/wake-settings", s.clearHostWakeSettings)
 	m.HandleFunc("POST /api/v1/hosts/{id}/wake", s.wakeHost)
+	m.HandleFunc("PUT /api/v1/hosts/{id}/idle-sleep", s.setHostIdleSleep)
+	m.HandleFunc("DELETE /api/v1/hosts/{id}/idle-sleep", s.clearHostIdleSleep)
 	m.HandleFunc("PUT /api/v1/hosts/{id}/cpu-overcommit", s.setHostCPUOvercommit)
 	m.HandleFunc("POST /api/v1/hosts/{id}/port-preflight", s.hostPortPreflight)
 	m.HandleFunc("POST /api/v1/hosts/drain", s.bulkDrain)
@@ -194,6 +214,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/workers/{id}/timeline", s.workerJobTimeline)
 	m.HandleFunc("GET /api/v1/jobs/{jobId}/timeline", s.githubJobTimeline)
 	m.HandleFunc("GET /api/v1/repositories/{owner}/{repo}/ci-efficiency", s.ciEfficiency)
+	m.HandleFunc("GET /api/v1/repositories/{owner}/{repo}/ci-executions", s.ciExecutions)
 	m.HandleFunc("GET /api/v1/latency", s.latency)
 	m.HandleFunc("GET /api/v1/workers/progress", s.workerProgress)
 	m.HandleFunc("POST /api/v1/workers/{id}/reconcile-github", s.reconcileGitHubCompletedWorker)
@@ -217,6 +238,8 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/github/repositories/{owner}/{repo}/queued-jobs", s.queuedGitHubJobs)
 	m.HandleFunc("POST /api/v1/github/connect", s.connectRepository)
 	m.HandleFunc("POST /api/v1/github/organization-pools", s.configureOrganizationPool)
+	m.HandleFunc("POST /api/v1/github/organization-pools/migration", s.migrateOrganizationPool)
+	m.HandleFunc("GET /api/v1/github/organization-pools/usage", s.organizationPoolUsage)
 	m.HandleFunc("POST /api/v1/github/profile", s.configureRunnerProfile)
 	m.HandleFunc("POST /api/v1/github/publisher", s.configurePublisherRepository)
 	m.HandleFunc("POST /api/v1/onboarding/preflight", s.onboardingPreflight)

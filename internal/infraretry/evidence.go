@@ -27,9 +27,10 @@ var evidenceText = map[string]string{
 // lossOf returns evidence that a worker was lost while a job was in progress
 // on it. It uses only RunnerHub's own records. Anything that could also be the
 // job's doing is not evidence: a non-zero exit code, or a native runner or
-// microVM that stopped without anyone seeing how. listeningSince is
-// since when the control plane has been able to hear from hosts.
-func lossOf(w core.Worker, host core.Host, hostKnown bool, listeningSince, now time.Time) (evidence string, lostAt time.Time, ok bool) {
+// microVM that stopped without anyone seeing how. heard is when the host was
+// last heard from, and listeningSince is since when the control plane has been
+// able to hear from hosts.
+func lossOf(w core.Worker, host core.Host, hostKnown bool, heard, listeningSince, now time.Time) (evidence string, lostAt time.Time, ok bool) {
 	if w.StartedAt.IsZero() || !w.CompletedAt.IsZero() || w.JobResult != "" || w.WorkflowRunID <= 0 || strings.TrimSpace(w.RunnerName) == "" || oomKilled(w) {
 		return "", time.Time{}, false
 	}
@@ -37,8 +38,6 @@ func lossOf(w core.Worker, host core.Host, hostKnown bool, listeningSince, now t
 		if !hostKnown || host.State != core.HostOffline || host.LastSeenAt.IsZero() {
 			return "", time.Time{}, false
 		}
-		// An agent whose heartbeats fail can still report on its workers.
-		heard := later(host.LastSeenAt, w.ProviderSeenAt)
 		// Silence counts only while RunnerHub was there to listen.
 		if now.Sub(later(heard, listeningSince)) < hostQuiet {
 			return "", time.Time{}, false
@@ -57,6 +56,20 @@ func lossOf(w core.Worker, host core.Host, hostKnown bool, listeningSince, now t
 		return "", time.Time{}, false
 	}
 	return evidence, lostAt, !lostAt.Before(w.StartedAt)
+}
+
+// lastHeard returns when RunnerHub last heard from a host. An agent whose
+// heartbeats fail can still report on its workers, so a report about any of them
+// counts, also when it says that the worker could not be inspected.
+func lastHeard(host core.Host, workers []core.Worker) time.Time {
+	heard := host.LastSeenAt
+	for _, w := range workers {
+		if w.HostID == host.ID {
+			// Workers saved by older versions have no AgentHeardAt.
+			heard = later(heard, later(w.ProviderSeenAt, w.AgentHeardAt))
+		}
+	}
+	return heard
 }
 
 func oomKilled(w core.Worker) bool {

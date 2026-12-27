@@ -30,7 +30,7 @@ func TestDeployerPortPreflightRejectsBeforeBootstrapMutation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer st.Close()
+			t.Cleanup(func() { st.Close() })
 			hub, err := agenthub.New(st, "0123456789abcdef", "0123456789abcdef0123456789abcdef")
 			if err != nil {
 				t.Fatal(err)
@@ -180,7 +180,10 @@ func postProbeResult(t *testing.T, svc *Service, agentToken string, result agent
 // ports in occupied with that status and every other port as available.
 func answerPortProbes(t *testing.T, ctx context.Context, svc *Service, hub *agenthub.Hub, hostID, agentToken string, done <-chan struct{}, occupied map[int]string) {
 	t.Helper()
+	stopped := make(chan struct{})
+	t.Cleanup(func() { <-stopped }) // The last result may still be using the store.
 	go func() {
+		defer close(stopped)
 		for {
 			select {
 			case <-done:
@@ -203,4 +206,54 @@ func answerPortProbes(t *testing.T, ctx context.Context, svc *Service, hub *agen
 			time.Sleep(time.Millisecond)
 		}
 	}()
+}
+
+// Viewers can read the audit log, so a failed installation's error, which can
+// hold an address or a path, goes only to the owner who started it.
+func TestFailedDeployerInstallKeepsErrorOutOfAudit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	hub, err := agenthub.New(st, "0123456789abcdef", "0123456789abcdef0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, err := hub.Enroll(ctx, "0123456789abcdef", agent.EnrollRequest{Name: "truenas", Provider: "docker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const private = "dial tcp 10.9.8.7:443: open /run/private/ca.pem"
+	svc := &Service{Store: st, Hub: hub, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("admin:admin:operator")}),
+		DeployerBootstrap: &deployer.BootstrapManager{Root: t.TempDir(), MaintenanceToken: "synthetic-admin-key",
+			NewClient: func(deployer.TrueNASConfig) (deployer.TrueNASBootstrapClient, error) { return nil, errors.New(private) }}}
+	hub.SetResultHandler(svc.HandleAgentResult)
+	body, _ := json.Marshal(deployer.BootstrapRequest{Endpoint: "wss://truenas.invalid/api/current", Port: 8790, PortCheckHostID: enrolled.HostID,
+		Username: "service", APIKey: "synthetic-key", HostDataPath: "/mnt/data/runnerhub", RunnerHubApp: "runnerhub", HealthURL: "http://runnerhub.invalid/healthz"})
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/deployer/install", bytes.NewReader(body)).WithContext(ctx)
+	request.Header.Set("Authorization", "Bearer admin")
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	answerPortProbes(t, ctx, svc, hub, enrolled.HostID, enrolled.AgentToken, done, nil)
+	svc.Handler().ServeHTTP(response, request)
+	close(done)
+	if response.Code != http.StatusBadGateway || !strings.Contains(response.Body.String(), private) {
+		t.Fatalf("install status=%d: %s", response.Code, response.Body)
+	}
+	events, err := st.ListAudit(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		if event.Action == "install_deployer" {
+			if event.Result != "error" || !strings.Contains(event.SafeDetail, "installation failed") || strings.Contains(event.SafeDetail, "10.9.8.7") || strings.Contains(event.SafeDetail, "/run/private") {
+				t.Fatalf("audit: %+v", event)
+			}
+			return
+		}
+	}
+	t.Fatalf("installation not audited: %+v", events)
 }

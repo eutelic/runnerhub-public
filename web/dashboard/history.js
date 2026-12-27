@@ -34,7 +34,7 @@ function restoreHistoryFiltersFromURL(){
   const n=Number(raw);
   historyOffset=Number.isSafeInteger(n)&&n>=0&&n<=100000&&n%20===0?n:0;
 }
-function writeHistoryFiltersToURL(){
+function writeHistoryFiltersToURL(hash='#activity'){
   const params=new URLSearchParams(location.search||'');
   for(const [key,id] of historyQueryFields){
     params.delete('h_'+key);
@@ -44,7 +44,7 @@ function writeHistoryFiltersToURL(){
   params.delete('h_offset');
   if(historyOffset)params.set('h_offset',String(historyOffset));
   const query=params.toString();
-  history.replaceState(null,'',(location.pathname||'/')+(query?'?'+query:'')+'#activity');
+  history.replaceState({visit:visit.id},'',(location.pathname||'/')+(query?'?'+query:'')+hash);
 }
 
 async function loadHistory(){
@@ -54,7 +54,7 @@ async function loadHistory(){
   const next=document.getElementById('history-next');
   const count=document.getElementById('history-count');
   const container=document.getElementById('history-results');
-  if(!container||!(auth.authenticated||els.token.value))return;
+  if(!container||!canUseAPI())return;
   if(!historyDatesAreOrdered())return;
   const sequence=++historyRequestSequence;
   button.disabled=true;
@@ -75,6 +75,11 @@ async function loadHistory(){
     const page=await j('/api/v1/workers/history?'+params);
     if(sequence!==historyRequestSequence)return;
     const workers=Array.isArray(page.items)?page.items:[];
+    if(page.retentionDays>0)document.getElementById('history-retention').textContent=
+      'Finished workers, operations, alerts and CI records older than '+Number(page.retentionDays)+
+      (page.retentionHeldBack
+        ?' days are due for deletion, but nothing is deleted at the moment: the control plane must first run for 20 hours without a break or a clock change. Deleting can\'t be undone, so make a backup before then.'
+        :' days are deleted automatically. This can\'t be undone; only a backup made earlier still has them.');
     const total=Number(page.total)||0;
     if(historyOffset>=total&&historyOffset>0){
       historyOffset=Math.max(0,Math.floor((total-1)/20)*20);
@@ -92,7 +97,7 @@ async function loadHistory(){
         ['Job',x=>x.jobName||'startup'],
         ['State',x=>statePill(workerDisplayState(x)),true],
         ['Duration',x=>x.startedAt&&x.completedAt?
-          fmtAgeBetween(x.startedAt,x.completedAt):'—'],
+          (x.startedAtEstimated?'about ':'')+fmtAgeBetween(x.startedAt,x.completedAt):'—'],
         ['CPU peak',x=>x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—'],
         ['RAM peak',x=>x.usage?.samples?usageRAM(x.usage.peakMemoryBytes):'—'],
         ['GitHub',x=>githubRunLink(x,byPool.get(x.poolId)),true],

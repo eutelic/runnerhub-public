@@ -33,6 +33,7 @@ const (
 	validationExclusionWorkflowUnclassified  = "workflow-not-classified"
 	validationExclusionSideEffectingWorkflow = "side-effecting-workflow"
 	validationExclusionUnverifiedCheckout    = "unverified-checkout-tree"
+	validationExclusionMovableCheckout       = "movable-checkout-ref"
 )
 
 const validationExclusionMutableSnapshotPublication = "mutable-snapshot-publication"
@@ -132,7 +133,8 @@ func (r *Reconciler) reconcileValidationIdentity(
 	if err != nil {
 		return err
 	}
-	if !matched {
+	// A failure suggests that the job was not equal to the one that passed.
+	if !matched || !core.ExplicitSuccess(worker.JobResult) {
 		return nil
 	}
 
@@ -142,7 +144,8 @@ func (r *Reconciler) reconcileValidationIdentity(
 	}
 	repository := normalizeRepository(worker.Repository)
 	if prior, err := certificates.GetCIValidationCertificate(ctx, repository, key); err == nil {
-		if finding, ok := ciaudit.EquivalentValidationFinding(job, identity, prior, externalValidationTTL); ok {
+		// An estimated start would overstate the time that could be saved.
+		if finding, ok := ciaudit.EquivalentValidationFinding(job, identity, prior, externalValidationTTL); ok && !worker.StartedAtEstimated {
 			finding.Evidence = append(finding.Evidence,
 				fmt.Sprintf("definition hash %s", identity.DefinitionHash),
 				fmt.Sprintf("input tree hash %s", identity.InputHash),
@@ -156,9 +159,6 @@ func (r *Reconciler) reconcileValidationIdentity(
 		return err
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(worker.JobResult), "success") {
-		return nil
-	}
 	certificate := ciaudit.ValidationCertificate{
 		Key:            key,
 		Result:         "success",
@@ -206,6 +206,9 @@ func (r *Reconciler) validationIdentity(
 	if identity, ok := cachedWorkerIdentity(worker); ok && checksOutHeadTree(run.Event) {
 		return identity, true, nil
 	}
+	if reason := settledValidationExclusion(worker); reason != "" && checksOutHeadTree(run.Event) {
+		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(reason, nil)
+	}
 	if strings.TrimSpace(run.HeadTreeSHA) == "" ||
 		strings.TrimSpace(run.HeadSHA) == "" ||
 		strings.TrimSpace(run.Path) == "" ||
@@ -244,6 +247,9 @@ func (r *Reconciler) validationIdentity(
 	}
 	if fingerprint.HasOpaqueAction {
 		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(validationExclusionOpaqueAction, nil)
+	}
+	if fingerprint.HasMovableCheckout {
+		return ciaudit.ValidationIdentity{}, false, unsupportedValidation(validationExclusionMovableCheckout, nil)
 	}
 
 	contextHash, err := workflowparser.ContextHash(
@@ -286,6 +292,22 @@ func (r *Reconciler) validationIdentity(
 		return true
 	})
 	return identity, matched, err
+}
+
+// settledValidationExclusion returns the worker's stored exclusion when it
+// follows only from the workflow file at the run's commit and the stored run, so
+// that reading the file again cannot change it. Other reasons, such as missing
+// host context, are checked again on every pass, before the file is read.
+func settledValidationExclusion(worker core.Worker) string {
+	if worker.ValidationExclusionAnalysisVersion != ciaudit.AnalyzerVersion {
+		return ""
+	}
+	switch worker.ValidationExclusionReason {
+	case validationExclusionWorkflowParse, validationExclusionRuntimeEnvironment, validationExclusionMutableAction,
+		validationExclusionOpaqueAction, validationExclusionMovableCheckout, validationExclusionUnresolvedContext:
+		return worker.ValidationExclusionReason
+	}
+	return ""
 }
 
 // checksOutHeadTree reports whether a default checkout in a run of this event

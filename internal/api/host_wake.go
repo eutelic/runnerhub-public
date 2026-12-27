@@ -64,7 +64,8 @@ func (s *Service) changeHostWakeSettings(w http.ResponseWriter, r *http.Request,
 	var dropped *core.WakeAttempt
 	h, err := s.mutateHost(r.Context(), r.PathValue("id"), func(h *core.Host) error {
 		dropped = h.WakeAttempt
-		h.WakeSettings, h.WakeAttempt = settings, nil
+		h.SetWakeSettings(settings)
+		h.WakeAttempt = nil
 		h.ResetAutoWake()
 		return nil
 	})
@@ -133,6 +134,8 @@ func (s *Service) startWake(ctx context.Context, hostID string, req wakeRequest,
 		return core.Host{}, hostStatusError{http.StatusConflict, errors.New(reason)}
 	}
 	attempt := core.WakeAttempt{RequestedAt: now, RequestedBy: req.actor, Deadline: now.Add(s.wakeTimeout()), CommandID: "wake-host-" + randomID(), Reason: req.reason}
+	var unverified, stopped bool
+	var failure string
 	h, err = s.mutateHost(ctx, h.ID, func(h *core.Host) error {
 		if err := s.wakeAllowed(req, *h, now); err != nil {
 			return err
@@ -145,6 +148,10 @@ func (s *Service) startWake(ctx context.Context, hostID string, req wakeRequest,
 		if req.reason != "" {
 			next.AutoAttempts++
 		}
+		enabled := h.IdleSleep != nil
+		failure = h.WakeFailure(now)
+		unverified = h.DropFailedWake(now)
+		stopped = enabled && h.IdleSleep == nil
 		h.WakeAttempt = &next
 		return nil
 	})
@@ -153,6 +160,9 @@ func (s *Service) startWake(ctx context.Context, hostID string, req wakeRequest,
 	}
 	// The attempt is stored: finish even if the caller goes away.
 	ctx = context.WithoutCancel(ctx)
+	if unverified {
+		s.auditFailedWake(ctx, hostID, failure, stopped)
+	}
 	audit := core.AuditEvent{Actor: req.actor, Action: "wake_host", ResourceType: "host", ResourceID: hostID, Result: "ok", SafeDetail: "via " + via.ID}
 	if req.reason != "" {
 		audit.SafeDetail += ", automatically " + req.reason
@@ -224,6 +234,23 @@ func (s *Service) failWakeAttempt(ctx context.Context, hostID, commandID, reason
 	return err
 }
 
+// noteWakeSent records that the packet was sent, which a verified wake needs.
+func (s *Service) noteWakeSent(ctx context.Context, hostID, commandID string) error {
+	_, err := s.mutateHost(ctx, hostID, func(h *core.Host) error {
+		if h.WakeAttempt == nil || h.WakeAttempt.CommandID != commandID {
+			return errHostUnchanged
+		}
+		attempt := *h.WakeAttempt
+		attempt.SentAt = time.Now().UTC()
+		h.WakeAttempt = &attempt
+		return nil
+	})
+	if errors.Is(err, errHostUnchanged) || errors.Is(err, store.ErrHostArchived) || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
 func (s *Service) handleWakeHostResult(ctx context.Context, rec store.CommandRecord, viaHostID string, result agent.CommandResult) error {
 	if rec.HostID != viaHostID || rec.Command.WorkerID != result.WorkerID {
 		return errors.New("wake result identity mismatch")
@@ -236,6 +263,7 @@ func (s *Service) handleWakeHostResult(ctx context.Context, rec store.CommandRec
 		if h.WakeAttempt == nil || h.WakeAttempt.CommandID != rec.Command.ID {
 			continue
 		}
+		result = publicAgentResult(viaHostID, result)
 		audit := core.AuditEvent{Actor: "agent:" + viaHostID, Action: "wake_host_result", ResourceType: "host", ResourceID: h.ID, Result: "ok", SafeDetail: "wake packet sent"}
 		if !result.OK {
 			reason := firstNonEmpty(result.SafeError, "the agent did not say why")
@@ -246,6 +274,8 @@ func (s *Service) handleWakeHostResult(ctx context.Context, rec store.CommandRec
 				return err
 			}
 			audit.Result, audit.SafeDetail = "error", truncate(reason)
+		} else if err := s.noteWakeSent(ctx, h.ID, rec.Command.ID); err != nil {
+			return err
 		}
 		_ = s.Store.AppendAudit(ctx, audit)
 		return nil

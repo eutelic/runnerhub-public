@@ -94,3 +94,41 @@ func TestTokenGenerationOverlapAndImmediateRevocation(t *testing.T) {
 		t.Fatal("overlap token t2 must be rejected immediately after revocation")
 	}
 }
+
+// A restored backup can be one rotation behind its agent. Revoking then reaches
+// the generation of the agent's credential, which must not make it valid.
+func TestRevocationAfterRestoreRefusesTheNewerCredential(t *testing.T) {
+	ctx := t.Context()
+	h, st := newTestHub(t)
+	defer st.Close()
+	token, err := h.IssueEnrollmentToken(ctx, "compute", nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, err := h.Enroll(ctx, token, agent.EnrollRequest{Name: "compute", Provider: "docker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := st.GetHost(ctx, enrolled.HostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer, err := h.RotateToken(ctx, enrolled.HostID, enrolled.AgentToken)
+	if err != nil || newer == "" {
+		t.Fatalf("rotate: %q %v", newer, err)
+	}
+	if err := st.UpsertHost(ctx, backup); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := h.RevokeHostCredentials(ctx, enrolled.HostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, expires, ok := h.verifyToken(enrolled.HostID, newer)
+	if !ok || gen != revoked.TokenGeneration {
+		t.Fatalf("the test needs a credential of the new generation: %d, host has %d", gen, revoked.TokenGeneration)
+	}
+	if h.Authenticate(enrolled.HostID, newer) || h.canRenew(revoked, gen, expires) {
+		t.Fatal("a revoked credential works again")
+	}
+}

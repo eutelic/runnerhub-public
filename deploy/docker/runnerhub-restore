@@ -1,7 +1,7 @@
 #!/bin/sh
 # List database snapshots, or restore one while the control plane is stopped:
 #
-#   docker compose run --rm --no-deps --entrypoint runnerhub-restore control [SNAPSHOT]
+#   docker compose run --rm --no-deps --pull never --entrypoint runnerhub-restore control [SNAPSHOT]
 #
 # The container starts as root, but the database belongs to the service user.
 # Images without this command fail to start it, whereas their runnerhubd would

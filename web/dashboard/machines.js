@@ -36,7 +36,7 @@ function machineStepLabel(step){
 function renderMachineBootstrap(){
   const panel=document.getElementById('machine-bootstrap-status');
   if(!panel)return;
-  if(!machineBootstrap){panel.innerHTML='';return}
+  if(!machineBootstrap||signedOut){panel.innerHTML='';return}
   const status=machineBootstrap;
   const op=machineOperation?.id===status.operationId?machineOperation:null;
   const labels={
@@ -65,7 +65,7 @@ function renderMachineBootstrap(){
 }
 async function refreshMachineOperation(){
   const id=machineBootstrap?.operationId;
-  if(!id||machineOperationPolling)return;
+  if(!id||machineOperationPolling||signedOut)return;
   machineOperationPolling=true;
   try{
     const op=await j('/api/v1/operations/'+encodeURIComponent(id));
@@ -85,11 +85,14 @@ async function refreshMachineOperation(){
     }
   }finally{machineOperationPolling=false}
 }
+let operationsRequest=0;
 async function refreshRecentOperations(){
   const panel=document.getElementById('machine-operations');
-  if(!panel)return;
+  if(!panel||signedOut)return;
+  const request=++operationsRequest;
   try{
     const ops=await j('/api/v1/operations?limit=10');
+    if(request!==operationsRequest)return;
     if(!Array.isArray(ops))throw new Error('Invalid operations response');
     const cards=ops.map(op=>'<div class="machine-operation-row"><div><strong>'+esc(op.target)+
       '</strong> · '+esc(op.state)+' · '+esc(machineStepLabel(op.step))+
@@ -99,6 +102,7 @@ async function refreshRecentOperations(){
       '" data-operation-name="'+esc(op.target)+'" aria-label="Details for '+esc(op.target)+' operation '+esc(op.id)+'">Details</button></div>').join('');
     if(panel.innerHTML!==cards)panel.innerHTML=cards||'<div class="muted small">No tracked enrollments yet.</div>';
   }catch{
+    if(request!==operationsRequest)return;
     panel.innerHTML='<div class="muted small">Operation history unavailable. Check your admin session or server connection.</div>';
   }
 }
@@ -137,10 +141,11 @@ function recoverHost(button){
   const isAndroid=String(host.provider||'').toLowerCase()==='process' &&
     (host.systemTags?.['feature.android-emulator-only']==='true' || host.systemTags?.['workload.android-emulator-only']==='true');
   document.getElementById('machine-mode').value=isAndroid?'android-emulator':'docker';
-  document.getElementById('machine-name').value=host.name||'';
   document.getElementById('machine-tags').value=hostTagText(host);
   document.getElementById('machine-priority').value=String(host.priority||0);
   chooseMachineMode();
+  // Set last: the mode adds a suffix to names, but a repeat setup needs this one.
+  document.getElementById('machine-name').value=host.name||'';
   // Credentials and fingerprints are not transferable between host identities.
   for(const id of ['machine-host-fingerprint','machine-password','machine-sudo-password',
     'machine-private-key','machine-registry-password'])document.getElementById(id).value='';
@@ -166,6 +171,17 @@ async function scanMachineHostKey(){
   }catch(e){message(e.message,'error')}finally{button.disabled=false}
 }
 
+// The server refuses enrollment by granted admins when it is owner-only; say so
+// before someone fills in the form.
+let enrollmentBlocked=false;
+function renderEnrollmentPolicy(){
+  const blocked=Boolean(auth.ownerOnlyEnrollment)&&(auth.access?!auth.access.owner:isGrantedUser());
+  if(blocked===enrollmentBlocked)return; // Leave a button alone that is busy.
+  enrollmentBlocked=blocked;
+  show(document.getElementById('machine-owner-only'),blocked);
+  for(const id of ['add-machine','machine-scan-fingerprint'])document.getElementById(id).disabled=blocked;
+}
+
 function chooseMachineMode(){
   const native=document.getElementById('machine-mode').value==='android-emulator';
   const name=document.getElementById('machine-name');
@@ -181,7 +197,7 @@ function chooseMachineMode(){
     privileged.checked=false;
     privileged.disabled=true;
     button.textContent='Set up Android KVM agent';
-    hint.textContent='Installs a dedicated unprivileged native agent and verified GitHub Actions runner on this machine, without touching its existing Docker agent. Requires Linux x64, KVM, Docker for binary extraction, and sudo during SSH setup. Only trusted private repositories should run here.';
+    hint.textContent='Installs a dedicated unprivileged native agent and verified GitHub Actions runner on this machine, without touching its existing Docker agent. Requires Linux x64, KVM, Docker for binary extraction, and sudo during SSH setup. Only trusted private repositories should run here. To run it again on a host that is already set up: disable the host, wait until it has no busy workers, stop its runnerhub-android-agent service and wait until it shows as offline.';
   }else{
     privileged.disabled=false;
     button.textContent='Add machine';

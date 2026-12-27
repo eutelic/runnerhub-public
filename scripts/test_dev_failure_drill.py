@@ -2,14 +2,22 @@ import datetime as dt
 import fcntl
 import json
 import re
+import contextlib
+import io
+import os
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import dev_failure_drill as drill
+
+REAL_SIGNAL, REAL_GETSIGNAL = signal.signal, signal.getsignal  # before any patch
+
+ROOT = Path(__file__).resolve().parents[1]
 
 OUTER, TARGET, CONTROL, RUNNER = "a" * 64, "b" * 64, "c" * 64, "d" * 64
 REPO = "owner/tester"
@@ -33,7 +41,8 @@ def worker(number, **changes):
     return {"id": f"w{number}", "runnerName": f"r{number}", "state": "deleted", "cleanupOutcome": "removed", "jobId": "j",
             "githubRunnerId": number, "githubDeregistered": True, "jobResult": "succeeded",
             "scope": {"kind": "repository", "owner": "owner", "repository": "tester"},
-            "createdAt": dt.datetime.now(dt.timezone.utc).isoformat(), **changes}
+            # Never before the drill's start, which is cut to whole seconds.
+            "createdAt": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1)).isoformat(), **changes}
 
 
 class DrillTest(unittest.TestCase):
@@ -49,11 +58,13 @@ class DrillTest(unittest.TestCase):
         self.registered, self.earlier, self.statuses = [], [], []
         self.outer = f"true true {OUTER}\n"
         self.dispatched, self.printed, self.start_errors, self.clock = 0, [], [], 0
+        self.stopped, self.stopping, self.slow_stop, self.during_restart = set(), set(), False, []
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         for target, replacement in (
                 ("subprocess.run", self.docker), ("time.sleep", self.sleep), ("time.monotonic", lambda: self.clock), ("builtins.print", lambda *text, **_: self.printed.append(" ".join(text))),
-                ("signal.signal", self.handlers.__setitem__)):
+                ("signal.signal", self.handlers.__setitem__),
+                ("signal.getsignal", lambda number: self.handlers.get(number, signal.SIG_DFL))):
             self.start(patch(target, replacement))
         self.start(patch.object(drill, "LOCK", Path(folder.name) / "lock"))
         self.start(patch.object(drill.dev_ci, "api", self.api))
@@ -84,13 +95,16 @@ class DrillTest(unittest.TestCase):
             if verb == "info":
                 out = self.inner_id
             elif verb == "inspect":
-                out = json.dumps([self.control if command[-1] in self.control_ids else
-                                  self.runner if command[-1] in self.runner_ids else self.container])
+                found = (self.control if command[-1] in self.control_ids else
+                         self.runner if command[-1] in self.runner_ids else self.container)
+                if command[-1] in self.stopped:
+                    found = dict(found, State={"Running": False})
+                out = json.dumps([found])
             elif verb == "exec":
                 self.assertEqual(command[5], CONTROL)
                 self.assertRegex(command[-1], "^/api/v1/workers/history")
                 error = self.history_errors.pop(0) if self.history_errors else None
-                if isinstance(error, Exception):
+                if isinstance(error, BaseException):
                     raise error
                 limit, offset = (int(re.search(rf"{key}=(\d+)", command[-1])[1]) for key in ("limit", "offset"))
                 out = error or json.dumps({"items": self.workers[offset:offset + limit], "hasMore": len(self.workers) > offset + limit})
@@ -103,11 +117,26 @@ class DrillTest(unittest.TestCase):
             elif verb == "ps":
                 out = self.ids
             else:
-                self.assertIn(verb, ("stop", "kill", "start"))
+                self.assertIn(verb, ("stop", "kill", "start", "restart"))
                 self.assertIn(command[5:], ([TARGET], [CONTROL], [RUNNER]))
                 self.calls.append(verb + {CONTROL: " control", RUNNER: " runner"}.get(command[5], ""))
-                if verb == "start" and self.start_errors:
-                    raise self.start_errors.pop(0)
+                if verb == "stop" and self.slow_stop:
+                    self.stopping.add(command[5])  # The daemon carries on without its client.
+                    raise KeyboardInterrupt
+                if verb in ("start", "restart"):
+                    while self.during_restart:
+                        self.during_restart.pop(0)()
+                    if self.start_errors:
+                        raise self.start_errors.pop(0)
+                    if command[5] in self.stopping:
+                        self.stopping.discard(command[5])
+                        # start reports success and does nothing; the stop then finishes.
+                        # restart waits for the stop first.
+                        self.stopped.add(command[5])
+                    if verb == "restart":
+                        self.stopped.discard(command[5])
+                elif command[5] != RUNNER:
+                    self.stopped.add(command[5])
                 out = ""
         return subprocess.CompletedProcess(command, 0, out)
 
@@ -152,17 +181,17 @@ class DrillTest(unittest.TestCase):
 
     def test_order_of_each_scenario(self):
         self.run_drill("listener-queued", "--apply")
-        self.assertEqual(self.calls, ["stop", "dispatch", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart"])
         self.calls.clear()
         self.runner_lists = ["", "", "runner", "runner", ""]
         self.run_drill("listener-running", "--apply")
-        self.assertEqual(self.calls, ["dispatch", "kill", "start"])
+        self.assertEqual(self.calls, ["dispatch", "kill", "restart"])
         self.calls.clear()
         self.container["Name"] = "/runnerhub-agent-1"
         self.container["Config"]["Image"] = "ghcr.io/eutelic/runnerhub-agent:dev"
         self.container["Config"]["Labels"]["com.docker.compose.service"] = "agent"
         self.run_drill("host-queued", "--apply")
-        self.assertEqual(self.calls, ["stop", "dispatch", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart"])
 
     def test_refuse_ambiguous_ownership(self):
         def label(key, value):
@@ -200,32 +229,26 @@ class DrillTest(unittest.TestCase):
         self.status = "completed"  # another runner took the job
         self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
         self.assertProblem("Another runner")
-        self.assertEqual(self.calls, ["stop", "dispatch", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart"])
 
     def test_start_is_retried_once_and_keeps_the_first_error(self):
-        restore = f"docker exec {OUTER} docker start {TARGET}"
+        restore = f"docker exec {OUTER} docker restart {TARGET}"
         failed = subprocess.CalledProcessError(1, "docker")
         self.start_errors = [failed]
         self.assertEqual(self.run_drill("listener-queued", "--apply"), 0)
-        self.assertEqual(self.calls, ["stop", "dispatch", "start", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart", "restart"])
         self.assertIn(restore, " ".join(self.printed))
 
-        # An interrupt while starting still starts the container, then stops the drill.
         self.calls.clear()
-        self.start_errors = [KeyboardInterrupt()]
-        with self.assertRaises(KeyboardInterrupt):
-            self.run_drill("listener-queued", "--apply")
-        self.assertEqual(self.calls, ["stop", "dispatch", "start", "start"])
-
-        for errors in ([failed, failed], [KeyboardInterrupt(), KeyboardInterrupt()], [failed, KeyboardInterrupt()]):
-            self.calls.clear()
-            self.printed.clear()
-            self.start_errors = list(errors)
-            self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
-            self.assertEqual(self.calls, ["stop", "dispatch", "start", "start"])
-            self.assertIn(restore, self.printed[-1])
+        self.printed.clear()
+        self.start_errors = [failed, failed]
+        self.stopped.clear()
+        self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart", "restart"])
+        self.assertIn(restore, self.printed[-1])
 
         self.start_errors = [failed, failed]
+        self.stopped.clear()
         self.status = "completed"
         self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
         self.assertProblem("Another runner(.|\n)*still stopped")
@@ -297,7 +320,7 @@ class DrillTest(unittest.TestCase):
 
     def test_control_restart_with_running_and_queued_jobs(self):
         self.assertEqual(self.fleet("control-running", [self.QUEUED, self.QUEUED], [job(1), job(2)], "--jobs", "2"), 0)
-        self.assertEqual(self.calls, ["dispatch", "stop control", "start control"])
+        self.assertEqual(self.calls, ["dispatch", "stop control", "restart control"])
 
     def test_no_queued_job_is_incomplete(self):
         # Every job got a runner at once: nothing is stopped or cancelled.
@@ -322,7 +345,7 @@ class DrillTest(unittest.TestCase):
         self.target("agent")
         self.statuses = ["in_progress"]
         self.assertEqual(self.fleet("agent-running", [self.BUSY], [job(1)]), 0)
-        self.assertEqual(self.calls, ["dispatch", "kill", "start"])
+        self.assertEqual(self.calls, ["dispatch", "kill", "restart"])
         self.assertEqual(self.fleet("agent-running", [self.BUSY], [job(1)]), 3)  # Ended during the outage.
         self.assertProblem("ended while the agent was down", "untested")
         self.assertEqual(self.fleet("agent-running", [], [job(1)]), 3)
@@ -333,7 +356,7 @@ class DrillTest(unittest.TestCase):
         self.target("agent")
         failed = [worker(1, jobResult="")]
         self.assertEqual(self.fleet("host-lost", [self.BUSY], [job(1, conclusion="failure")], workers=failed), 0)
-        self.assertEqual(self.calls, ["dispatch", "kill", "kill runner", "start"])
+        self.assertEqual(self.calls, ["dispatch", "kill", "kill runner", "restart"])
         for conclusion in ("success", "cancelled"):
             self.assertEqual(self.fleet("host-lost", [self.BUSY], [job(1, conclusion=conclusion)]), 1)
             self.assertProblem(f"concluded {conclusion}")
@@ -419,20 +442,20 @@ class DrillTest(unittest.TestCase):
                     with self.assertRaises(KeyboardInterrupt):
                         self.fleet(scenario, during, [job(1)], *options)
                     name = " control" if plan.service == "control" else ""
-                    self.assertIn(self.calls[-2 if plan.jobs else -1], ["start" + name])
+                    self.assertIn(self.calls[-2 if plan.jobs else -1], ["restart" + name])
                     self.assertTrue(any(call in ("stop" + name, "kill") for call in self.calls))
 
     def test_nohup_is_respected(self):
         with patch("signal.getsignal", return_value=signal.SIG_IGN):
             self.run_drill("listener-queued", "--apply")
-        self.assertNotIn(signal.SIGHUP, self.handlers)
+        self.assertIs(self.handlers.get(signal.SIGHUP, signal.SIG_IGN), signal.SIG_IGN)
 
     def test_closed_terminal_does_not_prevent_the_restart(self):
         failed = subprocess.CalledProcessError(1, "docker")
         self.start_errors = [failed]
         with patch("builtins.print", side_effect=OSError):
             self.assertEqual(self.run_drill("listener-queued", "--apply"), 0)
-        self.assertEqual(self.calls, ["stop", "dispatch", "start", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart", "restart"])
 
     def test_waits_until_the_outcome_is_recorded(self):
         self.workers = [worker(1, jobResult="")]
@@ -496,7 +519,7 @@ class DrillTest(unittest.TestCase):
     def test_dispatch_is_never_repeated(self):
         with patch.object(drill.dev_ci, "api", side_effect=lambda path, payload=None: self.api(path) if payload is None else self.fail_dispatch()):
             self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
-        self.assertEqual(self.calls, ["stop", "dispatch", "start"])
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart"])
         self.assertProblem("gh failed(.|\n)*GitHub lists 0 of 1 jobs")
 
     def fail_dispatch(self):
@@ -507,6 +530,270 @@ class DrillTest(unittest.TestCase):
         with patch.object(drill, "wait", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.fleet("burst", [], [job(1)])
         self.assertEqual(self.calls, ["dispatch", "cancel"])
+
+    def test_a_queued_job_with_a_runner_is_not_waiting(self):
+        starting = [job(1, "in_progress", None), job(2, "queued", None)]
+        self.assertEqual(self.fleet("control-running", [starting], [job(1), job(2)], "--jobs", "2"), 3)
+        self.assertEqual(self.calls, ["dispatch"])
+        self.assertProblem("No job was left waiting", "untested")
+        self.assertEqual(self.result()["queuedWithRunner"], ["soak (2)"])
+        # The same during the outage: the job that waited has a runner on its way.
+        self.assertEqual(self.fleet("control-running", [self.QUEUED, starting], [job(1), job(2)], "--jobs", "2"), 3)
+        self.assertProblem("while the control plane was down", "untested")
+        # A single job with a runner but not started yet is waited for.
+        self.target("agent")
+        self.statuses = ["in_progress"]
+        self.assertEqual(self.fleet("agent-running", [[job(1, "queued", None)], self.BUSY], [job(1)]), 0)
+        self.assertEqual(self.calls, ["dispatch", "kill", "restart"])
+
+    def saved(self):
+        return json.loads((drill.LOCK.parent / "drill.json").read_text())
+
+    def test_malformed_records_still_give_a_verdict(self):
+        out = str(drill.LOCK.parent / "drill.json")
+        nameless = job(1)
+        del nameless["started_at"]
+        unnamed = worker(1, state="failed")
+        del unnamed["id"]
+        for name, jobs, workers, pattern in (
+                ("worker without id", [job(1)], [unnamed], "None is failed"),
+                ("scope is not an object", [job(1)], [worker(1, scope="repository")], "AttributeError"),
+                ("worker is not an object", [job(1)], ["w1"], "worker history"),
+                ("job without started_at", [nameless], [worker(1)], "queue-to-start times: KeyError"),
+                ("job started_at is null", [dict(job(1), started_at=None)], [worker(1)], "queue-to-start times: TypeError"),
+                ("job without conclusion", [{k: v for k, v in job(1).items() if k != "conclusion"}], [worker(1)], "conclusion"),
+                ("job is not an object", ["job"], [worker(1)], "Could not")):
+            with self.subTest(name):
+                self.assertEqual(self.fleet("burst", [], jobs, "--jobs", "1", "--out", out, workers=workers), 1)
+                self.assertProblem(pattern)
+                self.assertEqual(self.saved()["result"]["verdict"], "fail")
+
+    def test_malformed_first_runner_list_gives_a_verdict_and_changes_nothing(self):
+        out = str(drill.LOCK.parent / "drill.json")
+        self.earlier = [{"id": 5, "name": "elsewhere"}]
+        read = drill.registrations
+        seen = []
+
+        def broken(repo):
+            seen.append(repo)
+            if len(seen) > 1:  # The first call is the check before the drill starts.
+                raise KeyError("name")
+            return read(repo)
+
+        with patch.object(drill, "registrations", broken):
+            self.assertEqual(self.fleet("burst", [], [job(1)], "--jobs", "1", "--out", out), 1)
+        self.assertEqual(self.calls, [])
+        self.assertProblem("KeyError")
+        self.assertEqual(self.saved()["result"]["verdict"], "fail")
+
+    def test_interrupt_writes_a_failed_result(self):
+        out = str(drill.LOCK.parent / "drill.json")
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        def during_cleanup():
+            self.runner_lists = ["", *["left"] * 9]
+            self.on_sleep = [interrupt]
+
+        for name, change, scenario, cancelled in (
+                ("cleanup wait", during_cleanup, "burst", True),
+                ("waiting for the run", lambda: (self.statuses.extend(["queued"] * 3), self.on_sleep.append(interrupt)), "burst", True),
+                ("reading the records", lambda: self.api_errors.update({"/runners": [None, None, KeyboardInterrupt()]}), "burst", True),
+                ("smoke", lambda: self.history_errors.append(KeyboardInterrupt()), "listener-queued", False)):
+            with self.subTest(name):
+                self.runner_lists, self.statuses, self.on_sleep, self.api_errors, self.printed = [], [], [], {}, []
+                self.handlers.clear()
+                self.calls.clear()
+                self.dispatched, self.status, self.job_lists, self.workers = 0, "completed", [[job(1)]], [worker(1)]
+                if scenario == "listener-queued":
+                    self.status = "queued"
+                change()
+                options = ["--jobs", "1"] if scenario == "burst" else []
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_drill(scenario, "--apply", "--out", out, *options)
+                self.assertEqual(self.result()["verdict"], "fail")
+                self.assertProblem("interrupted")
+                self.assertEqual(self.saved()["result"], self.result())
+                self.assertEqual("cancel" in self.calls, cancelled)
+                # A second signal cannot stop the result from being written.
+                self.assertIs(self.handlers[signal.SIGINT], signal.SIG_IGN)
+
+    def test_interrupted_restart_that_fails_is_in_the_result(self):
+        failed = subprocess.CalledProcessError(1, "docker")
+        self.start_errors = [failed, failed]
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        self.on_sleep = [interrupt]
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_drill("listener-queued", "--apply")
+        self.assertProblem("still stopped(.|\n)*interrupted")
+
+    def test_out_never_keeps_an_earlier_verdict(self):
+        out = drill.LOCK.parent / "drill.json"
+        out.write_text('{"result": {"verdict": "pass"}}')
+        with patch.object(drill, "drill", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.run_drill("listener-queued", "--apply", "--out", str(out))
+        self.assertEqual(self.saved()["result"]["verdict"], "fail")
+        # An unwritable file is refused before anything changes.
+        with self.assertRaises(OSError):
+            self.run_drill("listener-queued", "--apply", "--out", str(drill.LOCK.parent / "no" / "such"))
+        self.assertEqual(self.calls, [])
+
+    def test_failed_write_of_out_is_not_a_pass(self):
+        out = str(drill.LOCK.parent / "drill.json")
+        with patch.object(drill, "save", side_effect=[None, OSError("disk full")]):
+            self.assertEqual(self.run_drill("listener-queued", "--apply", "--out", out), 1)
+        self.assertEqual(self.result()["verdict"], "fail")
+        self.assertProblem("disk full")
+
+    def test_worker_history_is_read_to_the_end(self):
+        jobs = [job(n) for n in range(1, 3)]
+        many = [worker(n) for n in range(1, 1101)]
+        many[1050] = worker(1051, state="failed")
+        self.assertEqual(self.fleet("burst", [], jobs, "--jobs", "2", workers=many), 1)
+        self.assertProblem("w1051 is failed")
+        with patch.object(drill, "HISTORY_OFFSET_LIMIT", 100):
+            self.assertEqual(self.fleet("burst", [], jobs, "--jobs", "2", workers=many[:300]), 1)
+        self.assertProblem("Could not read RunnerHub's worker history: .*more records")
+
+    def test_runner_list_is_read_to_the_end(self):
+        self.earlier = [{"id": n, "name": f"old{n}"} for n in range(1000)]
+        self.registered = [*self.earlier, {"id": 5000, "name": "leaked"}]
+        self.assertEqual(self.fleet("burst", [], [job(1), job(2)], "--jobs", "2"), 1)
+        self.assertProblem("still lists runner leaked")
+        with patch.object(drill, "LIST_PAGE_LIMIT", 2), self.assertRaisesRegex(ValueError, "more runners than"):
+            self.fleet("burst", [], [job(1), job(2)], "--jobs", "2")
+        self.assertEqual(self.calls, [])
+
+    def test_worker_of_another_repository_fails(self):
+        other = {"kind": "repository", "owner": "owner", "repository": "elsewhere"}
+        self.workers = [worker(1, scope=other)]
+        self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
+        self.assertProblem("not registered with the repository")
+        self.workers = [worker(1, scope=dict(other, owner="Owner", repository="Tester"))]
+        self.dispatched = 0
+        self.assertEqual(self.run_drill("listener-queued", "--apply"), 0)
+
+    def test_closed_terminal_keeps_a_passing_smoke_drill(self):
+        # The real dev_ci.watch prints while it waits for the run.
+        self.watch.side_effect = lambda *args: drill.dev_ci.say("completed") or 0
+        with patch("builtins.print", side_effect=OSError):
+            self.assertEqual(self.run_drill("listener-queued", "--apply"), 0)
+
+    def test_interrupt_during_a_slow_stop_leaves_the_container_running(self):
+        self.slow_stop = True
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_drill("listener-queued", "--apply")
+        self.assertEqual(self.stopped, set())
+        self.assertIn(f"started {TARGET[:12]}", self.printed)
+
+    def test_a_container_that_stays_stopped_is_not_reported_as_started(self):
+        docker = self.docker
+
+        def never_runs(command, **options):
+            done = docker(command, **options)
+            if command[4:5] == ["restart"]:
+                self.stopped.add(TARGET)
+            return done
+
+        with patch("subprocess.run", never_runs):
+            self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
+        self.assertNotIn(f"started {TARGET[:12]}", self.printed)
+        self.assertProblem("still stopped")
+
+    def test_signals_during_the_restart_are_held_until_it_is_done(self):
+        def signals():
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                self.handlers[number](number, None)
+
+        failed = subprocess.CalledProcessError(1, "docker")
+
+        def printing(*text, **_):
+            self.printed.append(" ".join(text))
+            if text[0].startswith("Could not start"):
+                signals()
+
+        self.during_restart, self.start_errors = [signals, signals], [failed]
+        with patch("builtins.print", printing), self.assertRaises(KeyboardInterrupt):
+            self.run_drill("listener-queued", "--apply")
+        # The first signal cuts the restart short, so it is done again.
+        self.assertEqual(self.calls, ["stop", "dispatch", "restart", "restart", "restart"])
+        self.assertEqual(self.stopped, set())
+        self.assertProblem("interrupted")
+
+    def test_two_signals_at_once_keep_the_restart_and_the_result(self):
+        """Real signals: the second is still pending while the first one is handled."""
+        both = (signal.SIGTERM, signal.SIGHUP)
+        for number in (signal.SIGINT, *both):
+            self.addCleanup(REAL_SIGNAL, number, REAL_GETSIGNAL(number))
+        self.start(patch("signal.signal", REAL_SIGNAL))
+        self.start(patch("signal.getsignal", REAL_GETSIGNAL))
+
+        def send():
+            signal.pthread_sigmask(signal.SIG_BLOCK, both)
+            for number in both:
+                os.kill(os.getpid(), number)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, both)
+
+        def during_cleanup():
+            self.runner_lists = ["", *["left"] * 9]
+            self.on_sleep = [send]
+
+        for name, scenario, arrange in (
+                ("during the outage", "listener-queued", lambda: self.on_sleep.append(send)),
+                ("during the restart", "listener-queued", lambda: self.during_restart.append(send)),
+                ("during the cleanup wait", "burst", during_cleanup)):
+            with self.subTest(name):
+                for number in (signal.SIGINT, *both):
+                    REAL_SIGNAL(number, signal.default_int_handler)
+                self.calls, self.printed, self.runner_lists, self.on_sleep, self.during_restart = [], [], [], [], []
+                self.stopped.clear()
+                self.dispatched = 0
+                self.status = "completed" if scenario == "burst" else "queued"
+                arrange()
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_drill(scenario, "--apply")
+                self.assertEqual(self.stopped, set())
+                self.assertEqual(self.result()["verdict"], "fail")
+                self.assertProblem("interrupted")
+
+    def test_incomplete_runner_list_is_not_a_pass(self):
+        api = self.api
+
+        def short(times):
+            def read(path, payload=None):
+                if self.dispatched and "/runners" in path and times:
+                    times.pop()
+                    return {"runners": [], "total_count": 3}
+                return api(path, payload)
+            return read
+
+        for times, status in (([1], 0), ([1] * 99, 1)):
+            self.dispatched = 0
+            with patch.object(drill.dev_ci, "api", short(times)):
+                self.assertEqual(self.run_drill("listener-queued", "--apply"), status)
+        self.assertProblem("GitHub listed 0 of 3 runners")
+
+    def test_worker_without_a_creation_time_is_not_dropped(self):
+        for created in ("", "0001-01-01T00:00:00Z"):
+            with self.subTest(created):
+                self.dispatched = 0
+                self.workers = [worker(1), worker(2, createdAt=created, state="failed", jobId="")]
+                self.assertEqual(self.run_drill("listener-queued", "--apply"), 1)
+                self.assertProblem("w2 has no creation time(.|\n)*w2 is failed")
+
+    def test_interrupt_during_the_ownership_check_gives_a_result(self):
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        self.local_preflight.side_effect = lambda *_: self.start(patch.object(drill, "verified_daemon", interrupt))
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_drill("listener-queued", "--apply")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.result()["verdict"], "fail")
 
     def test_options_are_checked_before_docker(self):
         for options in (["listener-queued", "--jobs", "2"], ["host-lost", "--jobs", "2"], ["burst", "--jobs", "101"],
@@ -521,13 +808,25 @@ class DrillTest(unittest.TestCase):
         self.assertEqual(drill.queue_to_start([*jobs, job(21, runner="")]), {"p50": 10, "p95": 19, "max": 20})
         self.assertEqual(drill.queue_to_start([]), {})
 
+    @unittest.skipUnless((ROOT / "tools/soak_report.py").is_file(), "the public source omits the live soak report")
     def test_out_can_be_judged_as_a_soak(self):
-        out = drill.LOCK.parent / "drill.json"
-        self.fleet("burst", [], [job(n) for n in range(1, 13)], "--out", str(out))
-        saved = json.loads(out.read_text())
-        self.assertEqual((len(saved["jobs"]), len(saved["items"]), saved["result"]["verdict"]), (12, 12, "pass"))
-        self.assertIn("name: soak (${{ matrix.index }})", drill.DRILL_TEMPLATE.read_text())
+        with patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]):
+            import soak_report
 
+        out = drill.LOCK.parent / "drill.json"
+        jobs = [dict(job(n), id=n, completed_at=AT) for n in range(1, 13)]
+        workers = [worker(n, repository=REPO, workflowRunId=7) for n in range(1, 13)]
+        # A runner that never got a job and was not cleaned up fails the drill.
+        stray = worker(13, repository=REPO, workflowRunId=7, state="failed", jobId="")
+        self.assertEqual(self.fleet("burst", [], jobs, "--out", str(out), workers=[*workers, stray]), 1)
+        self.assertIn("name: soak (${{ matrix.index }})", drill.DRILL_TEMPLATE.read_text())
+        # The report matches workers to jobs, so it does not see that runner.
+        with contextlib.redirect_stdout(io.StringIO()) as printed, patch.dict(os.environ, clear=True):
+            status = soak_report.main(["--repository", REPO, "--run-id", "7", "--expected", "12", "--max-parallel", "12",
+                                       "--hold-seconds", "5", "--jobs", str(out), "--workers", str(out)])
+        self.assertEqual(status, 0, printed.getvalue())
+        doc = (ROOT / "docs/LIVE_RELIABILITY_SOAK.md").read_text(encoding="utf-8")
+        self.assertIn("the drill's own verdict decides", doc)
 
 if __name__ == "__main__":
     unittest.main()

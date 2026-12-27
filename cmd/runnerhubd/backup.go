@@ -12,6 +12,8 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/dbbackup"
 	"github.com/eutelic/runnerhub/internal/store"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // newBackups reads the snapshot settings and exits when they are invalid.
@@ -46,7 +48,7 @@ func openStoreAt(ctx context.Context, dbPath, revision string, backups *dbbackup
 	if err != nil {
 		backups.Stopped()
 		release()
-		return nil, nil, err
+		return nil, nil, explainOpenError(dbPath, err)
 	}
 	closeStore := func() {
 		if st.Close() == nil {
@@ -72,6 +74,24 @@ func openStoreAt(ctx context.Context, dbPath, revision string, backups *dbbackup
 	backups.UpgradeFinished()
 	at("finished")
 	return st, closeStore, nil
+}
+
+// explainOpenError names the database and, where one is known, the way out.
+// SQLite's own message for a damaged file or a full disk has neither.
+func explainOpenError(dbPath string, err error) error {
+	hint := ""
+	var failure *sqlite.Error
+	if errors.As(err, &failure) {
+		switch failure.Code() & 0xff { // The rest is a more specific code.
+		case sqlite3.SQLITE_NOTADB:
+			hint = `; the file may be damaged, or RUNNERHUB_DB may name the wrong file. To restore a snapshot, see "Restore a snapshot" in docs/SELF_HOSTING.md`
+		case sqlite3.SQLITE_CORRUPT:
+			hint = `; the file is damaged: restore a snapshot as described under "Restore a snapshot" in docs/SELF_HOSTING.md`
+		case sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY:
+			hint = "; check the free space and permissions of its directory"
+		}
+	}
+	return fmt.Errorf("open the database %s: %w%s", dbPath, err, hint)
 }
 
 // restoreCommand implements "runnerhubd restore [SNAPSHOT]". Without an

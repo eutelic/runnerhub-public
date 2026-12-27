@@ -114,7 +114,7 @@ func (s *Service) agentUpdatePreflight(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	workers, err := s.Store.ListWorkers(r.Context())
+	workers, err := s.listNonDeletedWorkers(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return

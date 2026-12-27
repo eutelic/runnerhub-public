@@ -27,6 +27,7 @@ type deadHostGH struct {
 	getErr  error
 	gone    map[int64]bool
 	deletes []int64
+	scopes  []core.GitHubScope // of the deletions
 	// deleting runs before a deletion. Its error is the answer, and the
 	// registration then stays.
 	deleting func(ctx context.Context, id int64) error
@@ -52,8 +53,8 @@ func (g *deadHostGH) GetRunner(_ context.Context, _ core.GitHubScope, id int64) 
 	return runner, nil
 }
 
-func (g *deadHostGH) DeleteRunner(ctx context.Context, _ core.GitHubScope, id int64) error {
-	g.deletes = append(g.deletes, id)
+func (g *deadHostGH) DeleteRunner(ctx context.Context, scope core.GitHubScope, id int64) error {
+	g.deletes, g.scopes = append(g.deletes, id), append(g.scopes, scope)
 	if g.deleting != nil {
 		if err := g.deleting(ctx, id); err != nil {
 			return err
@@ -345,7 +346,13 @@ func TestRestartBetweenDeletionAndRelease(t *testing.T) {
 	if w := wantWorker(t, st, "w-1", core.WorkerReady, 0); w.GitHubDeregistered || !gh.gone[1] {
 		t.Fatalf("expected an unrecorded deletion: %+v", w)
 	}
+	gh.deleting = nil
 	restarted := &Reconciler{Store: st, Hub: r.Hub, GitHub: gh, Now: func() time.Time { return *clock }}
+	pass(t, restarted)
+	// The deletion was not recorded, so the runner may have run a job.
+	wantWorker(t, st, "w-1", core.WorkerReady, 0)
+	*clock = clock.Add(runnerGoneGrace)
+	storetest.Listened(t, st, *clock, runnerGoneGrace)
 	pass(t, restarted)
 	if w := wantWorker(t, st, "w-1", core.WorkerCleanupPending, 0); !scheduler.OccupiesHostResources(w) {
 		t.Fatalf("lost its reservation: %+v", w)

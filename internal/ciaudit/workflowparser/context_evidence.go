@@ -295,11 +295,14 @@ func workflowContext(w *actionlint.Workflow, source []byte) (shellClassification
 // attempt. Every job must independently establish its purpose, including
 // setup-only jobs that would otherwise borrow evidence from another job.
 func (r *compositeResolver) classifyJob(job *actionlint.Job) (shellClassification, []string) {
-	if job == nil || job.WorkflowCall != nil || len(job.Steps) == 0 {
-		return shellClassification{unknown: true}, []string{"reusable or missing job steps"}
+	if job == nil || (job.WorkflowCall == nil && len(job.Steps) == 0) {
+		return shellClassification{unknown: true}, []string{"missing job steps"}
 	}
 	var result shellClassification
 	var facts []string
+	if job.WorkflowCall != nil {
+		result, facts = r.classifyCall(job.WorkflowCall)
+	}
 	if elevated(job.Permissions) {
 		result.unknown = true
 		facts = append(facts, "job requests elevated permissions")
@@ -324,7 +327,7 @@ func (r *compositeResolver) classifyJob(job *actionlint.Job) (shellClassificatio
 		result.unknown = true
 		facts = append(facts, "job environment can alter command execution")
 	}
-	checkout := defaultCheckout(job.Steps[0])
+	checkout := len(job.Steps) > 0 && r.headCheckout(job.Steps[0])
 	for i, step := range job.Steps {
 		if step == nil {
 			result.unknown = true
@@ -338,7 +341,7 @@ func (r *compositeResolver) classifyJob(job *actionlint.Job) (shellClassificatio
 		}
 		result.merge(part)
 		facts = append(facts, evidence...)
-		checkout = checkout && !part.unknown && (i == 0 || !isCheckoutAction(step.Exec))
+		checkout = checkout && !part.unknown && (i == 0 || !part.checkedOut)
 	}
 	if !result.validation && !result.build && !result.deployment {
 		result.unknown = true

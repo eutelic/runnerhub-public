@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,8 +21,8 @@ import (
 func TestControlPlaneURLRequiresProtectedTransport(t *testing.T) {
 	base := ClientConfig{EnrollmentToken: "1234567890123456", Name: "host", Provider: "docker"}
 	base.ControlPlaneURL = "http://10.0.0.5:8080"
-	if _, err := NewClient(base, nil); err == nil {
-		t.Fatal("remote plaintext control plane accepted")
+	if _, err := NewClient(base, nil); err == nil || !strings.Contains(err.Error(), "RUNNERHUB_ALLOW_INSECURE_HTTP=true") {
+		t.Fatalf("remote plaintext control plane: err=%v", err)
 	}
 	base.AllowInsecureHTTP = true
 	if _, err := NewClient(base, nil); err != nil {

@@ -150,6 +150,7 @@ ghcr.io/eutelic/runnerhub-agent
 ghcr.io/eutelic/runnerhub-bootstrap
 ghcr.io/eutelic/runnerhub-scaleset
 ghcr.io/eutelic/runnerhub-deployer
+ghcr.io/eutelic/runnerhub-agent-updater
 ```
 
 Verify the release:
@@ -201,11 +202,13 @@ Useful options:
 --isolation container-trusted
 --allow-privileged-workers true   # permits opt-in runnerhub-publisher pools
 --runnerhub-tag sha-FULL_COMMIT_SHA
---runner-image ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4
+--runner-image ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
 --dind-image docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
 ```
 
 There is intentionally no `--github-installation-id` and no `--github-url`.
+
+The dashboard port and the redeployer's port `8789` are published on every address of the NAS over plain HTTP, so anyone who can watch that network can read API keys and session cookies; use a trusted LAN, Tailscale or a TLS reverse proxy.
 
 ## 7. Install RunnerHub
 
@@ -276,7 +279,7 @@ Sign in with GitHub
 After sign-in, choose:
 
 ```text
-Install / manage repositories
+Add / manage accounts
 ```
 
 GitHub then lets you install the RunnerHub App on your user/org and choose **All repositories** or **Only select repositories**.
@@ -499,7 +502,7 @@ All RunnerHub services should always move together to the same release SHA.
 
 ### Dashboard setup
 
-Current RunnerHub releases can install or update the standalone TrueNAS redeployer from the **Deployments** card in the dashboard. The wizard asks for the TrueNAS WSS endpoint and a service account/API key with `APPS_READ` + `APPS_WRITE`. The redeployer port defaults to `8789`, but can be changed (for example to `8790` if another TrueNAS app already uses `8789`). RunnerHub discovers the host path backing the current app's `/data` mount through TrueNAS; the UI keeps a data-path field only as an override. The RunnerHub app name and health URL are prefilled.
+Current RunnerHub releases can install or update the standalone TrueNAS redeployer from the **Deployments** card in the dashboard. The wizard asks for the TrueNAS WSS endpoint and a service account/API key with `APPS_READ` + `APPS_WRITE`. The wizard's redeployer port defaults to `8790`; change it if another TrueNAS app already uses that port. The manual `deployer.compose.yaml` template publishes `8789` instead. RunnerHub discovers the host path backing the current app's `/data` mount through TrueNAS; the UI keeps a data-path field only as an override. The RunnerHub app name and health URL are prefilled.
 
 RunnerHub then:
 
@@ -518,34 +521,111 @@ RunnerHub can run a small deployment coordinator as a **separate TrueNAS Custom 
 
 The deployer never gives a workflow the TrueNAS API key or the host Docker socket. A workflow receives only a target-specific RunnerHub deployment token. The server-side policy maps that target to one fixed TrueNAS app and optional health URL.
 
-### RunnerHub's own automatic redeployment (maintenance/drain)
+### Upgrading RunnerHub itself to a published release
 
-RunnerHub self-redeployment is different from updating ordinary apps. The
-standalone `runnerhub-deployer` must be a **separate TrueNAS Custom App**, not
-a service inside the `runnerhub` app that it restarts.
+The public source has no workflow that publishes images or redeploys
+RunnerHub, so you upgrade the app yourself. Neither path below has been tried
+against a real release yet. The image tag you run decides which path to take.
 
-After the Deployments wizard installs the standalone deployer:
+**You stay on `:latest`.** This is the template default and the normal choice if
+you use the redeployer. `:latest` moves only when a maintainer publishes from
+the main branch, so it can be older or newer than the newest release. For one
+particular release, use its version tag.
 
-1. Store the **one-time workflow token** as the `eutelic/runnerhub` repository
-   Actions secret `RUNNERHUB_DEPLOY_TOKEN`.
-2. Set repository Actions variable `RUNNERHUB_DEPLOY_URL` to the deployer's
-   **base HTTP URL**, such as `http://TRUENAS_HOST:8790` if you chose port
-   8790 in the updated wizard (not the full `/api/v1/deployments/...` path).
-3. Automatic publication on `main` never requests self-redeployment.
-   Manual **Publish images** dispatches publish only by default. Select
-   `redeploy_runnerhub: true` to explicitly request the coordinated CI drain
-   and RunnerHub redeploy after the exact control-image digest is published.
-   Version-tag publications do not trigger RunnerHub self-redeployment.
-4. The deployer immediately returns HTTP **202 Accepted**, so that requesting
-   RunnerHub CI job can **exit before the drain**. The independent deployer
-   then tells RunnerHub to pause new worker admissions in a SQLite-persisted
+1. Read the release notes. If the release adds Compose settings, run
+   `prepare-compose.sh` from its checkout with your original options and without
+   `--runnerhub-tag`. Do not save the output in TrueNAS yet.
+2. Pause new workers and wait (step 2 below).
+3. Redeploy the `runnerhub` app in TrueNAS so it pulls the new images. If you
+   made new YAML, replace the app's YAML with it and save instead. The template
+   sets `pull_policy: always`, so this pulls too. Replacing YAML drops manual
+   edits.
+4. Verify and resume (steps 4 and 5 below).
+
+**You use version tags.** Self-redeploy then needs
+`"self_redeploy_mode": "pinned"` and a `FULL_ADMIN` key.
+
+1. Pick a release `vX.Y.Z` and read its notes. Check its images:
+
+   ```bash
+   bash deploy/truenas/check-images.sh --tag vX.Y.Z
+   ```
+
+2. Pause new workers. Read the admin key on the NAS, then call the API from the
+   same shell:
+
+   ```bash
+   RUNNERHUB_ADMIN_KEY="$(sudo cat /mnt/tank/runnerhub/secrets/admin-key)"
+   curl --fail-with-body -X POST -H "Authorization: Bearer $RUNNERHUB_ADMIN_KEY" \
+     http://TRUENAS_HOST:8787/api/v1/maintenance/pause
+   ```
+
+   Keep the `generation` from the reply. Repeat a `GET` of
+   `/api/v1/maintenance` until `activeWorkers` is `0`.
+3. From a checkout of that release, run `prepare-compose.sh` with your original
+   options and `--runnerhub-tag vX.Y.Z`. In TrueNAS, edit the `runnerhub`
+   Custom App, replace its YAML with the output and save. This drops any edits
+   you made to the YAML by hand, so copy the old YAML first and apply them again.
+4. Wait until TrueNAS shows the app as running. On the NAS, run:
+
+   ```bash
+   sudo bash deploy/truenas/verify.sh /mnt/tank/runnerhub http://127.0.0.1:8787
+   ```
+
+   If your GitHub secret files are outside `/mnt/tank/runnerhub/secrets`, pass
+   them as arguments 6 and 7:
+
+   ```bash
+   sudo bash deploy/truenas/verify.sh /mnt/tank/runnerhub http://127.0.0.1:8787 \
+     "" "" "" /path/to/github-app.pem /path/to/github-client-secret
+   ```
+
+5. Resume:
+
+   ```bash
+   curl --fail-with-body -X POST -H "Authorization: Bearer $RUNNERHUB_ADMIN_KEY" \
+     -H "Content-Type: application/json" -d '{"generation":"GENERATION"}' \
+     http://TRUENAS_HOST:8787/api/v1/maintenance/resume
+   ```
+
+Neither path changes the `runnerhub-deployer` app. If you installed it, keep it
+on `:latest` and redeploy that app in TrueNAS to pull the new image. To pin it
+instead, use an `@sha256:...` digest, which this command shows:
+
+```bash
+docker buildx imagetools inspect ghcr.io/eutelic/runnerhub-deployer:vX.Y.Z
+```
+
+Do not put a version tag on the redeployer. The dashboard wizard and **Repair
+deployer** would no longer recognize the app as theirs and would refuse it.
+Running the wizard again puts it back on `:latest`.
+
+### Self-redeployment through the redeployer (maintenance/drain)
+
+The redeployer can also redeploy RunnerHub when a release pipeline of your own
+asks it to. It must be a **separate TrueNAS Custom App**, not a service inside
+the `runnerhub` app that it restarts.
+
+Self-redeploy needs the `control` service on the `:latest` tag, which is the
+normal choice if you use the redeployer. After a manual upgrade to a version tag
+it fails its preflight check. To redeploy from a version tag, set
+`"self_redeploy_mode": "pinned"` on the `runnerhub` target and use a
+`FULL_ADMIN` key. Pinned mode changes only the control image.
+
+Send `POST /api/v1/deployments/runnerhub` with the workflow token. The JSON
+body needs `sha` (the 40-character source commit), `run_id` (a string of digits) and
+`image_digest` (the control image's `sha256:` digest).
+
+1. The deployer immediately returns HTTP **202 Accepted**, so that a requesting
+   RunnerHub CI job can **exit before the drain**.
+2. It tells RunnerHub to pause new worker admissions in a SQLite-persisted
    maintenance state. GitHub Actions jobs stay queued instead of being
    provisioned. Already-running jobs on all hosts keep working.
-5. Only after there are **zero active/provisioning/cleanup-reserved workers**
-   does the separate deployer ask TrueNAS to pull and redeploy the RunnerHub
-   app. It verifies the new app's health, its readiness (`/readyz`) and the
-   exact maintenance generation, then resumes admissions. The default drain deadline is four hours.
-6. If draining times out **before** an app update, the deployer attempts to
+3. Only after there are **zero active/provisioning/cleanup-reserved workers**
+   does it ask TrueNAS to pull and redeploy the RunnerHub app. It verifies the
+   new app's health, its readiness (`/readyz`) and the exact maintenance
+   generation, then resumes admissions. The default drain deadline is four hours.
+4. If draining times out **before** an app update, the deployer attempts to
    resume admissions and reports failure. If TrueNAS redeployment or health
    verification fails **after an update was attempted**, admissions remain
    paused for manual recovery. There is no unverified automatic rollback.
@@ -571,8 +651,8 @@ RunnerHub app's `control` service must use
 `app.pull_images` with redeploy and waits for the TrueNAS job and for the app to
 return to RUNNING. It then trusts whatever `:latest` TrueNAS pulled, using
 TrueNAS's own registry login, and records that digest in the deployment status.
-It does not check GHCR beforehand. `:latest` must only move forward (the
-publish workflow moves it only from the current head of main), so the pulled
+It does not check GHCR beforehand. `:latest` must only move forward (image
+publishing moves it only from the current head of the main branch), so the pulled
 image is the requested one or a newer publish. This only needs the
 `APPS_READ` and `APPS_WRITE` roles, plus permission to see its own TrueNAS
 jobs. A failure before TrueNAS is asked to pull reopens CI admissions. A
@@ -585,8 +665,8 @@ service starts its listeners about one every 10 seconds. Give large fleets
 enough time, or a healthy redeploy ends in `recovery_required` with CI paused.
 
 When `self_redeploy_mode` is unset, the deployer picks the mode per request:
-`latest` if the control service tracks `:latest`, or `pinned` if an earlier
-pinned deploy left it on `@sha256:…`. Setting `"self_redeploy_mode": "pinned"`
+`latest` if the control service tracks `:latest`, or `pinned` if it is on a
+`sha-` commit tag or on `@sha256:…`, as an earlier pinned deploy leaves it. Setting `"self_redeploy_mode": "pinned"`
 on the `runnerhub` target instead
 rewrites the control image to `@sha256:…` through `app.update`. TrueNAS only
 allows custom Compose updates for identities with the `FULL_ADMIN` role, so
@@ -694,9 +774,11 @@ cause an unexpected redeploy when a workflow completes.
 ### Opt in to automatic redeploy after publishing
 
 Under **Deployments → TrueNAS apps**, enable manual redeploy for an app.
-When the app uses a matching mutable GHCR image
-(`ghcr.io/OWNER/REPOSITORY:latest`), the dashboard also offers
-**Auto-redeploy after successful image publishing**.
+When a custom Compose app runs a matching mutable GHCR image
+(`ghcr.io/OWNER/REPOSITORY:latest`), you can also turn on
+**Auto-redeploy after successful image publishing**. The publishing
+repository must be private, connected to RunnerHub, and use `main` as its
+default branch.
 
 Choose the connected publishing GitHub repository and the installed image.
 RunnerHub automatically selects the repository and image if it can find one
@@ -719,9 +801,10 @@ so previously successful runs do not immediately trigger a deployment.
 
 A persistent per-app run cursor (in
 `/data/deployer-bootstrap/config/automatic-publishing.json`) prevents
-repeated deploys on restart. A failed redeploy is recorded and not retried
-automatically for the same run; use **Redeploy now** after diagnosing the
-failure. Disabling manual redeploy also removes the automatic watch.
+repeated deploys on restart. A failed redeploy is recorded, is not retried
+automatically, and holds newer releases; use **Redeploy now** after
+diagnosing the failure. The app's row shows why a run was skipped or what an
+automatic redeploy is waiting for. Disabling manual redeploy also removes the automatic watch.
 RunnerHub's own CI-control app and the deployer itself remain protected.
 
 The redeploy is the same TrueNAS `app.pull_images` (with `redeploy: true`)
@@ -772,13 +855,15 @@ For each deployment the coordinator:
 2. acquires a per-app deployment lock;
 3. calls TrueNAS `app.pull_images(app, {"redeploy": true})` and waits for the job result;
 4. waits for the app state to become `RUNNING`;
-5. runs the configured HTTP health check, when present;
-6. appends a sanitized record to `/data/deployments.jsonl`.
 
-This first implementation pins the RunnerHub control image by registry digest
-for self-redeployment. Ordinary targets still use their configured image and
-pull policy. GitHub OIDC authorization, rollback, and dashboard deployment
-history remain follow-up hardening.
+The deployer also runs the configured HTTP health check, when present. It appends a sanitized record to `/data/deployments.jsonl`.
+
+Ordinary targets use their configured image and pull policy. RunnerHub's own
+redeploy tracks `:latest` unless pinned mode applies (see above). If the
+control image uses a version tag such as `:v0.1.0`, that redeploy fails its
+preflight check before CI is paused, unless `self_redeploy_mode` is explicitly
+`pinned`. The dashboard shows only each app's last deployment. GitHub OIDC authorization, rollback and
+a full deployment history in the dashboard are not implemented.
 
 ## Troubleshooting
 
@@ -792,7 +877,7 @@ Check in this order:
 
 If sign-in redirects to the wrong host, `RUNNERHUB_PUBLIC_URL` does not match the URL you configured in the GitHub App.
 
-If a repo does not appear, use **Install / manage repositories** and verify that repository is selected in the GitHub App installation.
+If a repo does not appear, use **Add / manage accounts** and verify that repository is selected in the GitHub App installation.
 
 If a repo appears but connecting it fails, verify it is private and that the App still has Administration read/write, Actions read-only, and Metadata read-only on it.
 

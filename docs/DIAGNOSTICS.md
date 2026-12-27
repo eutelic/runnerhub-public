@@ -64,7 +64,7 @@ The log text is written inside the job's container, so a job can fake it, hide i
 
 Operators and administrators see **Runner diagnostics** on the worker's lifecycle timeline on this page, and as `jobDiagnostics` from the `runnerhub_get_worker` MCP tool. An MCP device needs operator access. Viewers see nothing. Captures are not in worker lists, history or the support bundle.
 
-Captures are cleared after 14 days, and only the newest 500 are kept. Change the age with `RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS` on the control plane.
+Captures are cleared after 14 days, and only the newest 500 are kept. After a break or a clock change, the 14 days [apply again 6 hours later](SELF_HOSTING.md#deletion-and-the-clock). Change the age with `RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS` on the control plane.
 
 ### When there is no capture
 
@@ -74,6 +74,32 @@ Captures are cleared after 14 days, and only the newest 500 are kept. Change the
 - The first delete attempt came before the agent knew that the control plane accepts captures.
 - The sidecar failed, and GitHub ended the job before the next inspection.
 - A custom runner image keeps the runner somewhere other than `/home/runner`.
+
+## Workers exit at once because the runner version is too old
+
+**What you see:** jobs stay queued. Workers register, then fail within seconds with "runner version 2.337.0 is deprecated". A critical alert says "GitHub refuses runner version 2.337.0". The runner's own log says `Runner version v2.337.0 is deprecated and cannot receive messages`.
+
+**Why:** GitHub gives no jobs to runner versions it no longer supports.
+
+**What to do:** [update the runner image](SELF_HOSTING.md#updating-the-runner-image). For the built-in image, upgrade RunnerHub: the control plane and the agents.
+
+**What RunnerHub does meanwhile:**
+
+- After three refusals in a row it stops creating workers for that image. Other images are not affected.
+- Where the host supplies the runner (native, Firecracker), it skips only that host. The pool's other hosts keep working.
+- It tries one worker again every 30 minutes. If GitHub accepts it, everything returns to normal.
+- Jobs stay queued on GitHub, for up to its limit of 24 hours. They start once the pool has an image that GitHub accepts, which takes effect at once.
+- Stuck-job detection leaves these jobs alone, and no host is woken for them.
+
+RunnerHub keeps only the reason and the version, not the log line. This works without the diagnostics settings above.
+
+**Limits:**
+
+- The agent recognizes the message, so the host's agent must be new enough. An older one reports a normal exit, and workers keep being replaced.
+- Hosts that use the same image share one record of refusals. If you update some agents before the control plane, they already use the newer built-in runner while the pool still names the old image. Refusals on the old hosts then also hold new workers on the updated ones, for up to 30 minutes at a time. Update the control plane first, or all of them together.
+- It works for Docker and native hosts, and for Firecracker if the VM writes the runner's output to its console. RunnerHub cannot see the runner's output on Proxmox or through the TrueNAS provider.
+- RunnerHub searches a worker's log only if the whole log is at most 256 KiB, so that a job's own text cannot pass for the message. The log of a refused runner is about 17 KiB.
+- The message was tested with lines from a real refused worker's log. The hold and the retry were tested only with a fake runner.
 
 ## Copy a support bundle
 
@@ -87,7 +113,13 @@ or use the **Diagnostics** button on the dashboard.
 
 The page gathers the authenticated RunnerHub API state needed for troubleshooting:
 
-- hosts;
+- placement domains: one row per machine budget with its effective domain ID,
+  whether that ID was configured, its capacity, which agents' heartbeats supplied
+  it, and the total reserved by all agents in the domain. `likelySameMachineAs`
+  names other domains whose agents report a matching machine fingerprint. Rows
+  hold host IDs, not host names or fingerprints. A configured domain ID appears
+  as typed;
+- hosts, including their names;
 - pools;
 - up to 100 most recent workers, including retained startup diagnostics;
 - 200 recent audit events;
@@ -297,12 +329,12 @@ automatically grant or widen GitHub App repository access.
 
 ## CI Efficiency compute and pipeline savings
 
-Runner time and wall-clock time are reported separately. A finding's
+Runner time and the execution critical path are reported separately. A finding's
 `estimatedSavings` is the runner time and resources its job used.
 `criticalPathSavingsSeconds` is how much shorter that run attempt's execution
 critical path would be without that execution alone, assuming its dependents
 still run. It describes a change in the execution critical path with queueing
-excluded, not a predicted wall-clock time. Zero means the execution is not on the
+excluded, not a prediction of when the run would finish. Zero means the execution is not on the
 execution critical path; queue effects are not measured, and a freed runner can
 still let a queued job start sooner. A matrix job lasts as long as its slowest
 remaining leg.
@@ -330,13 +362,91 @@ and `partlyAvoidableJobIds` (matrix jobs with some avoidable legs).
 
 Queue and waiting time are excluded, as are effects from freed runner capacity.
 
+## Suggested workflow patches
+
+A `workflow-concurrency-missing` advisory can carry a `patch`: a unified diff for
+the workflow file that you can review and apply with `git apply`. RunnerHub never
+applies a patch and never opens a pull request. `blobSha` is the git blob ID of
+the exact file the diff was made from, at the advisory's `headSha`, and
+`startLine` and `endLine` are the lines of that file it covers. A
+`superseded-validation` finding on a pull request run names the advisory with its
+patch in `patchAdvisoryId`.
+
+The patch adds one `concurrency` setting. A newer run of the same workflow file
+and pull request cancels the older one. Runs for other events are never cancelled
+and never wait. GitHub goes by the time a run starts, not by its commit: when you
+re-run an older run of a pull request, it cancels a newer run that is still in
+progress, because both are in the same group. It is offered only when all of
+these hold:
+
+- the file's blob ID is the one GitHub reported;
+- the workflow and its jobs have no concurrency setting yet;
+- it runs only for `pull_request` (`opened`, `synchronize`, `reopened`), `push`,
+  `merge_group`, `schedule` and `workflow_dispatch`;
+- every job is classified as validation or build, so a cancelled run leaves
+  nothing half done;
+- every command is a compiler, linter, test runner or image build from a fixed
+  list. Commands whose work is written in a file that RunnerHub does not read,
+  such as `make`, `npm`, `yarn`, `pnpm`, `cargo` and `dotnet`, get no patch;
+- the patched file parses with actionlint and differs from the original in the
+  new setting only.
+
+Otherwise `patchUnavailable` gives the reason. The other finding types have no
+patch: whether to skip a job, reuse a result or turn on a cache depends on
+things the workflow file does not show, such as required status checks.
+
+## Realized savings
+
+When the newest analyzed workflow file no longer has the
+`workflow-concurrency-missing` advisory but earlier runs in the window did,
+`realizedSavings` compares the two groups. Each pull request run is placed by the
+workflow file at its own commit, so any equal change counts, not only the
+suggested patch, and a branch that still has the old file counts as before.
+
+The measure is obsolete runner time per run: the time a run's jobs kept a runner
+after a newer run of the same pull request had started. Only runs with recorded
+jobs that the `superseded-validation` detector could evaluate are counted. Both
+groups always show `runs`, `supersededRuns` and `obsoleteRunnerSeconds`.
+
+`savingsPerRunSeconds` appears only with at least 20 runs in each group, 5
+superseded runs before the change, and a fall that chance rarely explains.
+Otherwise `unavailable` says why. For the last check RunnerHub splits the same
+runs at random into two groups, 9,999 times or less often for very many runs,
+but at least 999 times. `chance` is the share of splits with at least the
+measured fall, and a claim needs 0.025 or less. So approximately 2.5% of
+comparisons without a real change would lead to a claim. This also holds for
+small and unequal groups and when superseded runs are rare. Runs of one branch
+stay together, because they are not independent. The comparison does not control
+for other changes made at the same time. A fix older than the window has no
+earlier runs to compare with, so it is not listed.
+
 ## Equivalent validation
 
 An `equivalent-validation` finding means a successful job with the same
-definition, input tree and context had already completed when this one started.
+definition, input tree and context had already completed when this one started,
+and this one succeeded too. If it failed or has no result, the two jobs may not
+have been equal, so it gets no finding.
 The input is the tree of the run's head commit, so only `push`, `merge_group`,
 `workflow_dispatch` and `schedule` runs are compared: their default checkout gets
 that commit.
+
+Only a result that GitHub stated counts as successful: `succeeded` from the runner
+or `success` from the API. A job without a result, which RunnerHub stores as
+`completed`, is never earlier proof, and gets no optimizer finding.
+
+A job whose start RunnerHub only [estimated](ARCHITECTURE.md) gets neither kind
+of finding, because the time saved would be too long. It can still be the earlier
+proof for a later job. Findings that an earlier release stored stay in the report
+until they are older than its window.
+
+Releases before this rule accepted only `success`, so they missed most jobs. The
+first analysis after an upgrade covers the whole lookback. These findings and the
+optimizer findings can then rise for days that you have already looked at. They
+only appear in the CI Efficiency report. RunnerHub does not skip a job, cancel a
+run or change a workflow because of them.
+
+Scheduled and manual runs count: one that repeats the same tree is reported as
+avoidable and adds to the totals, even when you want its fresh result.
 
 Pull request runs are not compared. A `pull_request` or `pull_request_review` run
 checks out a merge of the head with the base branch, and `pull_request_target`
@@ -347,23 +457,91 @@ finding or count as earlier proof for another job. `validationExclusions` counts
 them as `unverified-checkout-tree`, unless an earlier check already excluded the
 job, for example as `missing-workflow-metadata` or `workflow-not-classified`.
 
-Analyzer `ci-efficiency-v4` introduced this rule. Findings and cached identities
-from earlier analyzers are no longer used.
+A job is also not compared when an `actions/checkout` step names a `ref` or
+`repository` that can move, such as a branch or tag. Another job could then have
+tested different code under the same identity. `validationExclusions` counts these
+jobs as `movable-checkout-ref`. A full commit SHA, `${{ github.sha }}` and
+`${{ github.repository }}` are fixed and stay eligible.
 
-## Local composite actions
+`container-dind` jobs are not compared and count as `unsupported-isolation`. The
+agent reports the host's OS and architecture and its cgroup version and driver.
+It does not report the Docker-in-Docker image digest (`RUNNERHUB_DIND_IMAGE`) or
+the Docker Engine version, and no worker record keeps what applied when the job
+ran. Without these, two jobs with the same definition may have used different
+Docker engines.
+
+Analyzer `ci-efficiency-v5` introduced the checkout rule. Findings, cached
+identities and workflow classifications from earlier analyzers are no longer used
+and are recomputed after an upgrade.
+
+## Composite actions and reusable workflows
 
 RunnerHub expands local composite actions (`uses: ./path`) for push runs, after
 a pinned default checkout, up to four nested actions and 64 KiB per action file.
 It reads them from the optional evidence snapshot below when that snapshot's
 workflow matches GitHub's copy. Otherwise it reads them from GitHub at the run's
-head commit, spending at most 16 requests per classification, including probes
-for `action.yml` before `action.yaml`. Missing, unsupported, oversized, or
-over-budget composites leave the workflow purpose unknown. A rate limit, denied
-read, server error or network failure leaves the run unclassified until a later
-pass. Other
-events can check out a different commit and remain unresolved. A stored
-classification is not recomputed from GitHub, so runs already recorded as
-unknown before an upgrade stay unknown.
+head commit.
+
+A default checkout of a `pull_request` run gets a merge commit that GitHub does
+not report for the run. Local composites of these runs are expanded only when the
+job's first step is a pinned checkout with
+`ref: ${{ github.event.pull_request.head.sha }}`. Local composites of other events
+stay unresolved.
+
+For every event, RunnerHub also expands these files of other repositories when
+they are pinned to a full commit SHA:
+
+- composite actions (`uses: owner/repo/path@<sha>`);
+- reusable workflows (`uses: owner/repo/.github/workflows/file.yml@<sha>`), up to
+  512 KiB. A call that passes or inherits secrets, a nested call and a local
+  `./.github/workflows/` call stay unresolved.
+
+These reads use the token of the calling repository, which sees that repository
+and public ones. Private actions of other repositories stay unresolved. Expanding a
+file only decides a workflow's purpose: jobs that use it still receive no
+`equivalent-validation` identity. GitHub names the jobs of a called workflow
+`caller / job`. When a workflow calls any reusable workflow, RunnerHub refuses an
+identity to every job with ` / ` in its name (`workflow-parse`), because such a
+name could also match an ordinary job. The same applies to an ordinary job whose
+name a job with a computed name could also produce. For example, no ordinary job
+gets an identity in a workflow that also has a job named `${{ matrix.task }}`.
+
+One classification reads at most 16 files, including probes for `action.yml`
+before `action.yaml`. Missing, unsupported, oversized, or over-budget files leave
+the workflow purpose unknown. A rate limit, failed installation token (whatever
+its HTTP status), denied read of the calling repository, HTTP 408, server error or
+network failure leaves the run unclassified until a later pass. HTTP 404, 422 and
+other client errors for the file itself are permanent.
+
+A classification stored by the current analyzer version is not recomputed from
+GitHub, so a run recorded as unknown stays unknown until the analyzer version
+changes. None of this has been tried against live GitHub data yet.
+
+## GitHub request limits of the analyzer
+
+The analyzer shares each App installation's hourly request quota with runner
+registration and the scale-set listeners. To protect them, it:
+
+- sends at most 60 repository file requests per account and pass. The next pass
+  starts a minute after the previous one ends. Waiting jobs count as
+  `validationPendingJobs`, and waiting is not an analyzer error;
+- stops all its GitHub reads for an account when GitHub's rate-limit headers show
+  that a fifth or less of the hourly quota is left. It reports this as an analyzer
+  error and backs off like after a rate limit;
+- remembers a missing file (HTTP 404) for 6 hours, and a workflow file that does
+  not parse for as long as its run is in the lookback. A control plane restart
+  clears both;
+- does not read a workflow file again for a job whose exclusion follows from that
+  file: `workflow-parse`, `runtime-environment`, `mutable-action`,
+  `opaque-action`, `movable-checkout-ref` and `unresolved-context`. Other
+  exclusions, such as `missing-host-context`, are checked again on every pass.
+
+A run needs one request for its workflow file and up to 16 for the actions and
+reusable workflows it uses. The first analysis of 1,000 runs of one account thus
+takes at least 17 passes (about 17 minutes) without such files. If every run needs
+all 17 requests, it takes over 330 passes, or more than 5 hours. A job that
+finishes after its run was classified needs one more request. Reaching the quota
+reserve, a rate limit or another GitHub failure adds waiting time.
 
 ## CI Efficiency optimizer evidence
 
@@ -373,13 +551,17 @@ untrusted workflow into this directory without verification can corrupt
 savings estimates. The control plane reads evidence locally. It does not
 collect build receipts or dependency graphs from GitHub.
 
+[`runnerhub-ci-evidence`](CI_EVIDENCE.md) writes receipts for Go and Docker jobs
+from the job ledger and a local clone. The rest of this section is the format,
+for operators who write their own receipts.
+
 Use lowercase `owner/repo` directory names. Write complete, immutable files
 atomically using these paths relative to the evidence directory.
 
 - `owner/repo/commits/<head-sha>/<repository-relative-path>` holds files from
   the exact default checkout at a push workflow's head commit. Include the
   workflow YAML and any local composite metadata files. This is optional: see
-  [Local composite actions](#local-composite-actions).
+  [Composite actions and reusable workflows](#composite-actions-and-reusable-workflows).
 - `owner/repo/jobs/<run-id>/<attempt>/<github-job-id>.json` holds a receipt
   for a successful job. Use `version: 1`, `headSha` and `replaceable: true`.
   The latter attests that the job has no separate effects, outputs, or freshness
@@ -426,9 +608,10 @@ started.
 
 The CI Efficiency API reports observed jobs, covered jobs, and jobs with
 insufficient evidence per analyzer. Coverage counts include evaluated jobs
-for which the comparison found no savings. Existing optimizer receipts do
-not measure realized savings. RunnerHub does not ship an evidence producer, so
-dependency and duplicate-build coverage stays at zero until you provide one.
+for which the comparison found no savings. Receipts do not measure
+[realized savings](#realized-savings). Go and Docker coverage stays at zero until you run
+the [evidence producer](CI_EVIDENCE.md). Nx and duplicate-build coverage needs
+receipts from your own source.
 
 ## Scale-set job identities
 

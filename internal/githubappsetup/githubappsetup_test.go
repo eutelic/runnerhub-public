@@ -640,3 +640,14 @@ func TestPersonalAppBindsVerifiedAccountAndFailedSaveRemovesBinding(t *testing.T
 		t.Fatal("binding left behind after a failed save")
 	}
 }
+
+// The conversion body is the App's private key and client secret.
+func TestConversionErrorOmitsTheAppSecrets(t *testing.T) {
+	gh := newFakeGitHub(t)
+	gh.status = http.StatusOK
+	m, _ := newTestManager(t, gh, nil)
+	_, _, err := m.convert(t.Context(), "good-code")
+	if err == nil || !strings.Contains(err.Error(), "200") || strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "MIIB") {
+		t.Fatalf("err=%v", err)
+	}
+}

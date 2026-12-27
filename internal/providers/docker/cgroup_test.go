@@ -42,7 +42,7 @@ func TestCgroupFSParentFailureIsAdvertisedWithoutAggregateCapacity(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeRunner{fn: func(_ string, args ...string) (string, error) {
 				switch {
-				case args[0] == "ps":
+				case args[0] == "ps", args[0] == "network" && args[1] == "ls":
 					return "", nil
 				case args[0] == "version":
 					return "28.0.0", nil

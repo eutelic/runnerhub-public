@@ -67,3 +67,7 @@ test('shows provider OOM evidence only when reported by the workers API',()=>{
   ]);
   assert.deepEqual(evidenceFor(worker),[]);
 });
+
+test('timeline marks an estimated job start',()=>{
+  assert.ok(timeline({...base,startedAtEstimated:true}).some(x=>x.label==='Job started (estimated)'));
+});

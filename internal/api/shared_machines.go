@@ -33,6 +33,21 @@ func sharedMachineGroupsByHost(hosts []core.Host) map[string]*fleet.SharedMachin
 	return out
 }
 
+// separateMachineHostIDs lists the hosts that look like host's twin but whose
+// fingerprints prove another machine. Only equal CPU and memory under another
+// provider count, because the Compute page suspects no other pairs.
+func separateMachineHostIDs(host core.Host, hosts []core.Host) []string {
+	var ids []string
+	for _, other := range hosts {
+		if other.State != core.HostArchived && !strings.EqualFold(other.Provider, host.Provider) &&
+			other.Capacity.CPUMillis == host.Capacity.CPUMillis && other.Capacity.MemoryBytes == host.Capacity.MemoryBytes &&
+			fleet.SeparateMachines(host, other) {
+			ids = append(ids, other.ID)
+		}
+	}
+	return ids
+}
+
 // detectSharedMachineAlerts warns when agent identities on one machine use
 // different placement domains, which double-counts that machine's capacity.
 // The alert names the explicit fix; nothing is applied automatically.

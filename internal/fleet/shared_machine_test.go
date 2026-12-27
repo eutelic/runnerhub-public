@@ -71,6 +71,26 @@ func TestSharedMachineDetection(t *testing.T) {
 	}
 }
 
+func TestSeparateMachines(t *testing.T) {
+	mid, dmi := core.MachineFingerprintMachineID, core.MachineFingerprintDMIProductUUID
+	for _, tc := range []struct {
+		name string
+		a, b []core.MachineFingerprint
+		want bool
+	}{
+		{"different", []core.MachineFingerprint{fp(mid, "a")}, []core.MachineFingerprint{fp(mid, "b")}, true},
+		{"same", []core.MachineFingerprint{fp(mid, "a")}, []core.MachineFingerprint{fp(mid, "a")}, false},
+		{"cloned machine-id", []core.MachineFingerprint{fp(mid, "a"), fp(dmi, "1")}, []core.MachineFingerprint{fp(mid, "a"), fp(dmi, "2")}, true},
+		{"no common source", []core.MachineFingerprint{fp(mid, "a")}, []core.MachineFingerprint{fp(dmi, "1")}, false},
+		{"one reports nothing", []core.MachineFingerprint{fp(mid, "a")}, nil, false},
+	} {
+		a, b := sharedHost("a", core.HostOnline, "", tc.a...), sharedHost("b", core.HostOnline, "", tc.b...)
+		if SeparateMachines(a, b) != tc.want || SeparateMachines(b, a) != tc.want {
+			t.Errorf("%s: want %v", tc.name, tc.want)
+		}
+	}
+}
+
 func TestSharedMachineGroupDetails(t *testing.T) {
 	mid := core.MachineFingerprintMachineID
 	hosts := []core.Host{

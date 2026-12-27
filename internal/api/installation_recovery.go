@@ -107,7 +107,7 @@ func (s *Service) saveRecoveredInstallation(ctx context.Context, seen core.Runne
 	// Discovery must verify the repository again through the new installation.
 	s.forgetVisibility(current.Scope)
 	current.GitHubInstallationID = id
-	if err := s.Store.UpsertPool(ctx, current); err != nil {
+	if err := s.savePool(ctx, current); err != nil {
 		return err
 	}
 	_ = s.Store.AppendAudit(ctx, core.AuditEvent{

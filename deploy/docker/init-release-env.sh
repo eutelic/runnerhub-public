@@ -44,6 +44,7 @@ RUNNERHUB_PUBLIC_URL=http://localhost:8080
 
 # Dashboard listener on the Docker host. The default only accepts local
 # connections; put a TLS reverse proxy in front before exposing it further.
+# If you change the port, change it in RUNNERHUB_PUBLIC_URL too.
 RUNNERHUB_HTTP_BIND=127.0.0.1
 RUNNERHUB_HTTP_PORT=8080
 
@@ -67,11 +68,15 @@ RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=false
 EOF
 
 chmod 600 "$target"
+# The bundle renames the release Compose file to compose.yaml. In a checkout,
+# the compose.yaml beside this script is the build-from-source stack.
+compose=compose.yaml
+[ ! -f "$here/compose.release.yaml" ] || compose="$here/compose.release.yaml"
 printf 'Created %s with generated RunnerHub secrets.\n' "$target"
 printf 'Next: check RUNNERHUB_PUBLIC_URL in that file, then run:\n'
 printf '  sudo mkdir -p /var/lib/runnerhub\n'
-printf '  docker compose --env-file %s -f compose.yaml up -d\n' "$target"
+printf '  docker compose --env-file %s -f %s up -d\n' "$target" "$compose"
 printf 'Then print a one-time setup link and open it to connect GitHub:\n'
-printf '  docker compose --env-file %s -f compose.yaml exec control runnerhub-setup-link\n' "$target"
+printf '  docker compose --env-file %s -f %s exec control runnerhub-setup-link\n' "$target" "$compose"
 printf 'If your RunnerHub version does not have that command, open RUNNERHUB_PUBLIC_URL,\n'
 printf 'click "Connect GitHub" and enter the RUNNERHUB_ADMIN_KEY value from %s.\n' "$target"

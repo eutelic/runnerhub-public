@@ -662,7 +662,16 @@ func TestExhaustedAddressPoolsStopPlacement(t *testing.T) {
 	// A check proves the firewall, not free address space.
 	p.checkEgress(t.Context())
 	full(true)
-	now = now.Add(egressExhaustedRetry)
+	// Nor does time alone, but a network that can be created does.
+	now = now.Add(egressCheckInterval)
+	full(true)
+	p.egress.claimNetworkProbe()
+	p.probeNetwork(t.Context())
+	full(true)
+	d.networkAdd = nil
+	now = now.Add(networkProbeInterval)
+	p.egress.claimNetworkProbe()
+	p.probeNetwork(t.Context())
 	full(false)
 	exhaust("could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network")
 	full(true)

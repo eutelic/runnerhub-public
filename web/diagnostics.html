@@ -45,7 +45,7 @@
       <div class="section-head">
         <div>
           <h2>Investigate a workflow run</h2>
-          <div class="muted">Search recorded workers by repository, GitHub run URL or ID, runner label or name, workflow ref, or failure reason. Queued GitHub jobs without a created RunnerHub worker may not appear.</div>
+          <div class="muted">Search workers from the last 7 days by repository, GitHub run URL or ID, runner label or name, workflow ref, or failure reason. For older runs, use <a href="/#activity">worker history</a>. Queued GitHub jobs without a created RunnerHub worker may not appear.</div>
         </div>
       </div>
       <div class="repo-toolbar">
@@ -77,7 +77,7 @@
       <p class="muted">For clean pre-job container exits, set <code>RUNNERHUB_DIAGNOSTICS_ENABLED=true</code> on the agent service so the last 200 startup log lines are captured, redacted, and retained with the failed worker.</p>
       <p class="muted">Runner diagnostics for workers that fail during a job are kept separately and are not in this bundle. Operators can open them from a worker’s lifecycle timeline when <code>RUNNERHUB_JOB_DIAGNOSTICS_ENABLED=true</code> is set on the agent.</p>
       <pre id="diag-status"></pre>
-      <textarea id="support-bundle" class="support-bundle" spellcheck="false" aria-label="RunnerHub support bundle"></textarea>
+      <textarea id="support-bundle" autocomplete="off" class="support-bundle" spellcheck="false" aria-label="RunnerHub support bundle"></textarea>
     </section>
   </main>
   <script src="/queue-diagnostics.js" defer></script>

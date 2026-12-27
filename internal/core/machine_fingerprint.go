@@ -1,6 +1,9 @@
 package core
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Machine fingerprint sources. Agents only report a source when the value is
 // read from a location that identifies the physical (or virtual) machine and
@@ -28,10 +31,14 @@ func (f MachineFingerprint) Valid() bool {
 	if f.Source != MachineFingerprintMachineID && f.Source != MachineFingerprintDMIProductUUID {
 		return false
 	}
-	if len(f.Hash) != 64 {
+	return validDigest(f.Hash)
+}
+
+func validDigest(hash string) bool {
+	if len(hash) != 64 {
 		return false
 	}
-	for _, c := range f.Hash {
+	for _, c := range hash {
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
@@ -68,4 +75,48 @@ func SanitizeMachineFingerprints(in []MachineFingerprint) []MachineFingerprint {
 		out = append(out, MachineFingerprint{Source: source, Hash: bySource[source]})
 	}
 	return out
+}
+
+// ComparableMachines reports whether a and b share a source, so that SameMachine
+// can tell them apart.
+func ComparableMachines(a, b []MachineFingerprint) bool {
+	return slices.ContainsFunc(a, func(f MachineFingerprint) bool {
+		return slices.ContainsFunc(b, func(g MachineFingerprint) bool { return f.Source == g.Source })
+	})
+}
+
+// SameMachine reports whether a and b share at least one fingerprint and no
+// source they both report disagrees. A cloned OS image can share
+// /etc/machine-id across VMs whose DMI UUIDs differ; that contradiction means
+// different machines.
+func SameMachine(a, b []MachineFingerprint) bool {
+	bySource := map[string]string{}
+	for _, f := range a {
+		bySource[f.Source] = f.Hash
+	}
+	shared := false
+	for _, f := range b {
+		hash, ok := bySource[f.Source]
+		if !ok {
+			continue
+		}
+		if hash != f.Hash {
+			return false
+		}
+		shared = true
+	}
+	return shared
+}
+
+// SharedMachineID returns the source of a fingerprint that a and b have in
+// common, even if another source disagrees, or "". An agent in a container can
+// have the hardware ID of its host but a machine ID of its own. Use it where
+// taking two machines for one does less harm than the reverse.
+func SharedMachineID(a, b []MachineFingerprint) string {
+	for _, f := range a {
+		if slices.Contains(b, f) {
+			return f.Source
+		}
+	}
+	return ""
 }

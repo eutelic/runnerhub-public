@@ -52,6 +52,8 @@ sudo mkdir -p /var/lib/runnerhub
 docker compose --env-file .env -f compose.yaml up -d --wait
 ```
 
+RunnerHub listens on port 8080, so nothing else may be using it (or see [Use another port](#use-another-port)). If the start failed because the port was taken and you then free it, add `--force-recreate` to the command: without it, the containers can start with no port published.
+
 Then print a one-time setup link and open it:
 
 ```bash
@@ -82,12 +84,19 @@ Repository permissions:
 | Pull requests | Read-only |
 | Metadata | Read-only |
 
+Organization permissions, needed for organization runner pools (they don't exist on a personal App's installation, so they do no harm there):
+
+| Permission | Access |
+| --- | --- |
+| Self-hosted runners (`organization_self_hosted_runners`) | Read & write |
+
 After creating it:
 
 1. Note the numeric **App ID**, the **Client ID** and the App **slug** (the last part of the App's URL).
-2. Click **Generate a new client secret**, then save it to a file such as `/etc/runnerhub/github-client-secret`.
-3. Click **Generate a private key**, then save the downloaded `.pem` file, for example as `/etc/runnerhub/github-app.pem`.
-4. Restrict both files: `chmod 600 /etc/runnerhub/*`.
+2. Make a directory for the two secret files: `sudo mkdir -p /etc/runnerhub`.
+3. Click **Generate a new client secret**, then save it to a file such as `/etc/runnerhub/github-client-secret`.
+4. Click **Generate a private key**, then save the downloaded `.pem` file, for example as `/etc/runnerhub/github-app.pem`.
+5. Restrict both files: `sudo chmod 600 /etc/runnerhub/github-client-secret /etc/runnerhub/github-app.pem`.
 
 You don't need to install the App on any repository yet.
 
@@ -119,7 +128,7 @@ All three services should report `healthy` within a minute.
 ## 5. Sign in and connect a repository
 
 1. Open `RUNNERHUB_PUBLIC_URL` and click **Sign in with GitHub**. If you created the App by hand, the first account to sign in becomes the RunnerHub owner.
-2. Click **Install / manage repositories** and install the App on the private repositories you want.
+2. Click **Add / manage accounts** and install the App on the private repositories you want.
 3. Back in RunnerHub, click **Connect** next to a repository. It changes from **Starting** to **Ready** once its GitHub listener is up.
 
 ### Let other people sign in
@@ -138,13 +147,15 @@ Only the owner can sign in at first. To add someone, open **Repositories → Acc
 | Operator | Also start workers, drain hosts and change repository pools |
 | Admin | Also manage hosts, maintenance and redeployment |
 
-For an organization or team, you must be a member of it, and the GitHub App needs one more permission:
+For an organization or team, you must be a member of it, and the GitHub App needs one more permission. If you ticked **Let RunnerHub read the organization's members** when RunnerHub created the App, it has it already. Otherwise:
 
 1. In the App's settings on GitHub, open **Permissions & events → Organization permissions** and set **Members** to **Read-only**.
 2. Install the App on that organization. If it's already installed, an organization owner must approve the new permission.
 3. Add the grant. If RunnerHub still reports the permission as missing, sign out, sign in and try again.
 
-People who lose their membership lose access within 15 minutes. Removing a grant applies immediately: everyone who used it is signed out, unless another grant admits them. Removing an admin does not undo the hosts or settings they added; see [After removing an admin](SECURITY.md#after-removing-an-admin). If GitHub is unreachable when RunnerHub re-checks someone, they can't use the dashboard until it's back; the owner isn't affected.
+If the App loses this permission later, **Access** says so next to your grants, and nobody can sign in through them until it's back.
+
+People who lose their membership lose access within 15 minutes. Removing a grant applies immediately: everyone who used it is signed out, unless another grant admits them. Admins can add hosts unless you set `RUNNERHUB_HOST_ENROLLMENT=owner` in `.env`. Removing an admin does not undo the hosts or settings they added; see [After removing an admin](SECURITY.md#after-removing-an-admin). If GitHub is unreachable when RunnerHub re-checks someone, they can't use the dashboard until it's back; the owner isn't affected.
 
 If a grant shows as **inactive**, it isn't tied to the current owner's GitHub account: another account added it, the grants file was unreadable when the owner's ID was recorded, or it was restored from an older version afterwards. Add it again to restore access. A grant survives the owner renaming their GitHub account (see [The owner's identity](SECURITY.md#the-owners-identity)). Also add an organization grant again after the organization is renamed.
 
@@ -169,7 +180,60 @@ Run it from the **Actions** tab. RunnerHub starts a fresh runner container, runs
 
 ## Reaching the dashboard from other machines
 
-By default, the dashboard only accepts connections from the machine itself (`RUNNERHUB_HTTP_BIND=127.0.0.1`). To use it from elsewhere, put a TLS reverse proxy (Caddy, nginx, Traefik) in front of `127.0.0.1:8080` and set `RUNNERHUB_PUBLIC_URL` to the proxy's HTTPS URL. If you change the URL, update the GitHub App's URLs to match. Only set `RUNNERHUB_HTTP_BIND=0.0.0.0` on a network you fully trust: without a proxy, sign-in cookies travel over plain HTTP. Behind a proxy, also set `RUNNERHUB_TRUSTED_PROXY_CIDRS` to the proxy's address (for example `127.0.0.1`) so rate limits on unauthenticated MCP pairing apply per client rather than to the proxy as a whole (this applies to TCP proxy peers and also enables `X-Forwarded-For` parsing on `RUNNERHUB_OIDC_PROXY_UNIX_SOCKET` when set); see [MCP](MCP.md#pairing-rate-limits-and-reverse-proxies).
+By default, the dashboard only accepts connections from the machine itself (`RUNNERHUB_HTTP_BIND=127.0.0.1`), on port `8080` (`RUNNERHUB_HTTP_PORT` changes the published port). To use it from elsewhere, put a TLS reverse proxy (Caddy, nginx, Traefik) in front of `127.0.0.1:8080` and set `RUNNERHUB_PUBLIC_URL` to the proxy's HTTPS URL. If you change the URL, update the GitHub App's URLs to match. Only set `RUNNERHUB_HTTP_BIND=0.0.0.0` on a network you fully trust: without a proxy, sign-in cookies travel over plain HTTP. Behind a proxy, also set `RUNNERHUB_TRUSTED_PROXY_CIDRS` to the proxy's address (for example `127.0.0.1`) so rate limits on unauthenticated MCP pairing apply per client rather than to the proxy as a whole (this applies to TCP proxy peers and also enables `X-Forwarded-For` parsing on `RUNNERHUB_OIDC_PROXY_UNIX_SOCKET` when set); see [MCP](MCP.md#pairing-rate-limits-and-reverse-proxies).
+
+If the dashboard loads but changes fail with "the browser sent it from another web address", RunnerHub can't tell that the request came from its own dashboard. Have the proxy pass on the original host name and port (nginx: `proxy_set_header Host $http_host;`, Apache: `ProxyPreserveHost On`), or set `RUNNERHUB_PUBLIC_URL` to exactly the address you open, without wildcards and with non-ASCII names in their `xn--` form. This happens mainly over plain `http://`, where browsers send less information. The approval buttons on the MCP connections page (`/mcp/connections`) always need the original host name; `RUNNERHUB_PUBLIC_URL` doesn't help there.
+
+If you set up no way to sign in, set `RUNNERHUB_API_KEYS` before you use a proxy. `RUNNERHUB_PUBLIC_URL` is not the fix then, and without a GitHub App it can stop RunnerHub from starting.
+
+### Use another port
+
+Set `RUNNERHUB_HTTP_PORT` in `.env` **and** change the port in `RUNNERHUB_PUBLIC_URL` to match, then run `docker compose ... up -d`. The setup link and GitHub sign-in use `RUNNERHUB_PUBLIC_URL`, so changing only the port leaves them pointing at the old one. If you already created the GitHub App, update its URLs too.
+
+## Add another machine
+
+The bundle runs one agent, on the control plane's machine. Every further Linux machine with Docker runs its own agent, which only makes outbound connections to RunnerHub.
+
+First make RunnerHub reachable from the other machine. Either use an HTTPS reverse proxy as described above, or, **only on a network you fully trust**, set these in `.env` and run `docker compose ... up -d`:
+
+```dotenv
+RUNNERHUB_HTTP_BIND=0.0.0.0
+RUNNERHUB_PUBLIC_URL=http://192.168.1.10:8080
+```
+
+Use your control plane machine's address, and update the GitHub App's URLs to match. Over plain `http://`, agent credentials, the dashboard's sign-in cookies and the runner registrations cross the network unencrypted.
+
+Then add the machine in one of two ways.
+
+**From the dashboard, over SSH.** As an admin, open **Hosts → Add machine**, enter the address, SSH user and name, check the host key, and give a password or private key. The control plane must be able to reach the machine's SSH port. RunnerHub installs Docker if it's missing and starts the agent, pointed at `RUNNERHUB_PUBLIC_URL`. It installs the agent of the version in `RUNNERHUB_IMAGE_TAG`; `RUNNERHUB_MACHINE_AGENT_IMAGE` in `.env` overrides the image.
+
+**By hand.** On the new machine, with the version from `RUNNERHUB_IMAGE_TAG` and the `RUNNERHUB_ENROLLMENT_TOKEN` value from `.env`:
+
+```bash
+sudo mkdir -p /var/lib/runnerhub
+```
+
+Run the next line by itself, and paste the token when it asks. Anything pasted with it could be read as the token:
+
+```bash
+read -rsp 'Enrollment token: ' RUNNERHUB_ENROLLMENT_TOKEN && export RUNNERHUB_ENROLLMENT_TOKEN
+```
+
+Then start the agent:
+
+```bash
+docker run -d --name runnerhub-agent --restart unless-stopped \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /var/lib/runnerhub:/var/lib/runnerhub \
+  -e RUNNERHUB_CONTROL_PLANE_URL=https://runnerhub.example.com \
+  -e RUNNERHUB_ENROLLMENT_TOKEN \
+  -e RUNNERHUB_HOST_NAME=second-machine \
+  ghcr.io/eutelic/runnerhub-agent:vX.Y.Z
+```
+
+For an `http://` URL, also pass `-e RUNNERHUB_ALLOW_INSECURE_HTTP=true`. For [jobs that need Docker](#jobs-that-need-docker), also pass `-e RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true`. The machine appears on the **Hosts** page within a minute.
+
+The token stays visible to anyone who can use Docker on that machine, and lets them enroll further machines. Upgrade these agents together with the control plane: drain the host, `docker rm -f runnerhub-agent`, and run the command again with the new version. The token isn't needed again, because the credential is kept in `/var/lib/runnerhub`.
 
 ## Jobs that need Docker
 
@@ -216,13 +280,32 @@ The default is `off`, and any value other than `off`, `dry-run` or `retry` stops
 
 If a host goes offline or a worker disappears in the middle of a job, GitHub marks the job as failed. RunnerHub can re-run it once, in repositories you list. This is off by default, because a re-run repeats anything the job had already deployed or published. To report such jobs without re-running them, set `RUNNERHUB_INFRA_RETRY=dry-run` in `.env`, then run `docker compose ... up -d`. See [Infrastructure retries](INFRASTRUCTURE_RETRIES.md).
 
+## Run setup again on a Docker host
+
+Use **Repair / re-enroll** on the host to replace its agent container or its settings. Keep the same name: the host then keeps its identity, tags, priority and scheduling setting. For Android hosts, see [Dedicated KVM-backed Android emulator workers](ANDROID_EMULATOR_RUNNERS.md#run-setup-again-on-the-same-host).
+
+- Setup pulls the new image first, while the old agent keeps running. It then renames the old container to `runnerhub-agent-previous`, stops it and starts the new one. The two never run at the same time. Job containers keep running, but nobody manages them until an agent is back, usually after a few seconds.
+- The old container is deleted only after the new agent has checked in and restarted without its one-time token.
+- If anything fails before that, setup removes its own container, gives the old one its name back and starts it again if it was running before. This also happens if you run setup with the name of another host: the machine stays the host it was.
+- If setup is killed halfway and RunnerHub can't reach the machine to clean up, the old container stays there, stopped. Run setup again: it recognizes the container and restores it if the new attempt fails too. You can also run `docker start runnerhub-agent-previous` yourself. The name ends in `-stopped` if the old agent was not running before.
+- If the old agent can't be started again, the operation says so.
+- If the host's credential had expired, setup succeeds only after the agent has used the new one. If the operation says that the agent has not used it, run setup again.
+- Don't run two setups on one machine at the same time. They wait for each other only if the machine has `flock` (part of util-linux) and the SSH user can read its home directory. Otherwise they can undo each other's work and leave no agent running. Run setup again to fix that.
+- Setup doesn't watch the agent after its last restart. If the host goes offline soon after a setup that succeeded, run `docker ps -a --filter name=runnerhub-agent` on the machine. If the agent keeps restarting, `docker logs runnerhub-agent` says why, for example a full disk that kept it from saving its credential. Fix that, then run setup again.
+
+If a setup of an already enrolled host fails, see [the reasons and what to do](ANDROID_EMULATOR_RUNNERS.md#run-setup-again-on-the-same-host); the credential rules are the same for Docker.
+
 ## Sharing machines fairly between pools
 
 When several pools compete for the same machines, a busy pool can keep the others waiting. Set `RUNNERHUB_ADMISSION_FAIRNESS=true` in `.env`, then run `docker compose ... up -d`, to start waiting jobs in the order their pools began waiting. The default is `false`. See [Admission fairness](ADMISSION_FAIRNESS.md).
 
+## Sharing one pool between an organization's repositories
+
+Instead of one pool for each repository, selected private repositories of a GitHub organization can share a pool and its concurrency limit. You can move repositories to a shared pool and back. See [Shared organization pools](SHARED_POOLS.md).
+
 ## Waking a sleeping host
 
-RunnerHub can wake an offline host with Wake-on-LAN, when someone asks for it or [automatically for queued jobs](#waking-a-host-automatically). It does not put idle hosts to sleep.
+RunnerHub can wake an offline host with Wake-on-LAN, when someone asks for it or [automatically for queued jobs](#waking-a-host-automatically). It can also [put idle hosts to sleep](#putting-idle-hosts-to-sleep), which is a separate, experimental setting.
 
 1. Enable Wake-on-LAN in the host's firmware and operating system, and note the MAC address of its wired network adapter.
 2. On the Hosts page, open the host's **Capacity and scheduling settings**. As an admin, enter the MAC address, choose the host that sends the packet under **Wake via host**, and save.
@@ -260,6 +343,52 @@ A runner that was waiting for a job when its host went to sleep still counts tow
 The number of waiting jobs comes from the pool's listener, which gets it from GitHub along with its messages. This needs no extra GitHub requests or permissions. Upgrade the listener together with the control plane: an older one doesn't report the number, and then no host is woken for its pools. To see what GitHub reported, look at `jobs.available` in `GET /api/v1/scalesets/status`; if `jobs` is missing, the number is unknown.
 
 **Anyone who can queue a workflow that GitHub routes to the pool can power on a host with automatic wake.** Turn it on only where that is acceptable, and limit the pool's repositories and who can trigger their workflows.
+
+### Putting idle hosts to sleep
+
+**This is experimental and has never been tried on real hardware.** Its tests use fakes in place of a machine. Whether your machine suspends, keeps Wake-on-LAN armed while it sleeps, and comes back is up to its firmware, network adapter and operating system. Try it on a machine you can reach by hand.
+
+RunnerHub can suspend a host that has had nothing to do for a while. This suspends the **whole machine**, with everything that runs on it. It is off by default, and nobody can turn it on from the control plane alone:
+
+1. Set up [automatic wake](#waking-a-host-automatically) for the host. The host that sends the packet must stay awake, so it can't use idle sleep itself. RunnerHub must also know which machine it runs on itself. In a container, mount `/etc/machine-id` of that machine read-only and name it in the control plane's `RUNNERHUB_MACHINE_ID_FILE`:
+
+   ```yaml
+   environment:
+     RUNNERHUB_MACHINE_ID_FILE: /run/runnerhub-host/machine-id
+   volumes:
+     - /etc/machine-id:/run/runnerhub-host/machine-id:ro
+   ```
+
+2. On the machine, start the agent with `RUNNERHUB_ALLOW_IDLE_SLEEP=true`. Without it, the agent refuses to suspend the machine, whatever the control plane asks.
+3. Verify the wake. Suspend the machine yourself, wait until the host is offline, then click **Wake**. If it reports in within the timeout, its settings show **Wake verified** with the time and the sender. The agent also reports how long its machine has been suspended, and that time must have grown. So stopping the agent or the network is not enough, a shutdown or restart doesn't count, and an agent from an older release can't be verified. RunnerHub can't tell the wake packet from someone pressing the power button, or from any other cause that wakes the machine at that moment. Keep your hands off it during the test.
+4. As an admin, enter **Sleep after idle minutes** (10 to 10080) in the host's **Capacity and scheduling settings** and save.
+5. Let it sleep and wake once while you can still reach the machine.
+
+If you change the MAC address or the sender, or the agent reports another machine, the wake is no longer verified and the host stays awake until you verify it again. A host that enrolls as a new one starts unverified, with idle sleep off.
+
+A host goes to sleep only if all of this has been true for the whole idle time. RunnerHub checks once a minute. If it can't get the answer to one of these, or the answer is out of date or dated in the future, the host stays awake.
+
+- The host is online, enabled for scheduling, not in a maintenance window, and automatic wake isn't paused for it. Being outside its availability schedule doesn't keep it awake.
+- It has no workers in any state, no lost workers waiting for clean-up, no unanswered agent commands, and no agent update or enrollment in progress. RunnerHub isn't paused for maintenance.
+- For every enabled pool the host could serve, the listener is ready and reported GitHub's job count in the last 3 minutes, no job is waiting, and no warm runner is missing. A pool with warm runners keeps awake any host that would have to run them. With the [adaptive policy](ADAPTIVE_WARM_RUNNERS.md#hosts-that-sleep) that is so only while its target is above zero. A warm runner isn't missing while GitHub refuses the pool's runner version, but the runner that tests the version again every 30 minutes restarts the idle time. A host with an idle time of 30 minutes or more may therefore never sleep while such a pool wants a warm runner. A pool without a listener keeps its hosts awake until you disable it. So does a pool that RunnerHub stopped because of a [restricted network profile](SECURITY.md#network-access-of-docker-jobs), until an admin settles it.
+- The host that wakes it is online, isn't draining or in maintenance, and doesn't use idle sleep. The host doesn't send the wake packet for another host.
+- As far as RunnerHub can tell, the control plane runs on another machine, and so does every other online agent, even an idle one. RunnerHub goes by [machine fingerprints](ARCHITECTURE.md#placement-domains-and-shared-machines) and placement domains. It can only compare fingerprints from the same source, so the control plane and every online host must share one with this host. That is usually the machine ID; for agents in a container, set `RUNNERHUB_MACHINE_ID_FILE` there too. One matching fingerprint is enough to keep the host awake, even if another differs: a container on the machine can have its hardware ID (the DMI product UUID) and a machine ID of its own. Some separate machines also share an ID, because their firmware has no unique one or because one is a copy of the other. The host's card then says which ID matches.
+
+RunnerHub then stops placing work on the host, checks everything again, and asks its agent. The agent looks for RunnerHub workers on the machine itself and asks back. RunnerHub checks everything once more before it agrees, and the agent looks for workers a last time before it suspends. If an answer is missing or late, the machine stays awake and takes work again within about two minutes. However a request ends, the idle time starts over. After repeated failures it doubles each time, up to 24 hours, until the host has slept or you save the setting again.
+
+The host's card shows **Going to sleep…** and then **Sleeping**, which raises no offline alert. Otherwise it says what keeps the host awake. Queued jobs wake it again, as described above; you can also click **Wake**. If it doesn't wake, it counts as offline, the `host_wake_failed` alert fires, and RunnerHub turns idle sleep off for that host. Its card and the audit log say why, for example that the packet could not be sent. Verify the wake again, then turn it on again. The audit log records each step.
+
+**A host can sleep for up to 30 days.** An agent's credential normally expires after 24 hours without contact. If RunnerHub let the host sleep, its last credential can still be used once to come back within 30 days. After that, [run setup again](#run-setup-again-on-a-docker-host); the host keeps its identity. Revoking the credential or archiving the host ends this at once. See [Security](SECURITY.md#idle-sleep).
+
+Limits:
+
+- **Only Linux with systemd 248 or later**, and only an agent that runs directly on the machine with the `docker`, `process` or `firecracker` provider. An agent in a container, which is how the Compose file and machine enrollment run it, reports that it can't. So do agents on other systems and with the Proxmox or TrueNAS provider. The agent's user must be allowed to suspend the machine; the agent asks systemd-logind.
+- **Don't use it on the machine that runs RunnerHub.** RunnerHub refuses when both report the same machine fingerprint or when the two can't be compared, and the agent refuses when the control plane's address is one of the machine's own. A control plane in a virtual machine has that machine's ID, so RunnerHub doesn't notice if the physical machine under it goes to sleep. The same goes for a wrong file in `RUNNERHUB_MACHINE_ID_FILE`.
+- **Don't use it on a machine that also has an agent in a virtual machine, or in a container, unless both that agent and the machine's own agent can read the hardware ID** (`/sys/class/dmi/id/product_uuid`, readable only by root). An agent that runs as a normal user on the machine can't read it either. Without that ID on both sides, or with an agent in a virtual machine, RunnerHub sees different IDs, takes the two for separate machines and can suspend running jobs. If you give all agents on the machine the same [placement domain](ARCHITECTURE.md#placement-domains-and-shared-machines), RunnerHub treats them as one machine and the host stays awake while another of them is online.
+- RunnerHub sees only its own workers. Other services, containers, virtual machines, file shares and people on the machine don't keep it awake, unless they hold a systemd sleep inhibitor.
+- If a host was woken automatically and no job started on it, the 15 minutes of [`RUNNERHUB_AUTO_WAKE_COOLDOWN`](ENVIRONMENT_VARIABLES.md) apply before it is woken automatically again.
+- A job that arrives while the machine is going to sleep waits until the host counts as offline, about a minute, before it wakes the host.
+- Some machines need Wake-on-LAN enabled again after each resume. Check that a second sleep and wake works too.
 
 ## Health and readiness
 
@@ -339,6 +468,9 @@ Each destination has its own queue, retries and record of what it was sent, kept
 | `shared_machine_placement_domain` | Two hosts may be the same machine, counted twice. |
 | `egress_isolation_lost` | A host cannot restore the firewall rules of its internet-only workers, or stopped them for that reason. |
 | `host_wake_failed` | A host did not come online after a [wake request](#waking-a-sleeping-host), or the packet could not be sent. |
+| `runner_version_refused`, `runner_version_support` | GitHub refuses the [runner version](#updating-the-runner-image) of some pools, or its support ends within 21 days, may end soon or has ended. |
+| `runners_exposed` | GitHub reports that a pool's repository is public, or that its runner group allows more than the pool. It is only a warning for the first 15 minutes if the extra access is limited to private repositories. See [what RunnerHub does then](PUBLIC_REPOSITORY_SECURITY_GATE.md#when-a-connected-repository-becomes-public). |
+| `pool_repository_not_found` | An organization pool allows a repository that the GitHub App cannot see, so RunnerHub cannot tell whether it is public. Remove or correct it. |
 
 A problem can change between the two kinds in one row, so list both. A destination that was told about a problem is always told when it is over, even if its kind has changed.
 
@@ -346,7 +478,8 @@ A problem can change between the two kinds in one row, so list both. A destinati
 
 - One `open` notification once a problem has lasted for the delay, and one `resolve` after it has been gone for five minutes. A problem that clears before its `open` is sent sends nothing. If an attempt to send the `open` may have arrived, such as one that timed out, only the `resolve` is sent once the problem clears.
 - A second `open` for the same incident if its severity rises from warning to critical and stays there for the delay. If the severity keeps going up and down, a critical notification repeats at most every four hours.
-- Nothing new for an acknowledged alert, unless its severity rises later. If the `open` was already sent, its `resolve` still is.
+- Another `open` for a `runners_exposed` incident when a further repository becomes public, also if the alert was acknowledged.
+- Otherwise nothing new for an acknowledged alert, unless its severity rises later. If the `open` was already sent, its `resolve` still is.
 - Nothing while an alert is muted. If the alert is still active when the mute ends, it is sent then. A resolve waits for the mute to end.
 - One incident when three or more listeners fail together, or when none is ready, instead of one alert per pool. It lists the affected pools. A pool that already had its own active alert keeps it. If one pool is still failing when the others recover, it continues as its own alert and keeps the acknowledgement and mute.
 
@@ -404,6 +537,13 @@ Notifications contain host, pool and repository names, so send them only to a se
 
 ## Audit and retention
 
+Viewers can read the audit log, worker failures and listener states. RunnerHub therefore gives a fixed reason there and in API responses when the network, the disk, the database, GitHub, Docker or a script fails. The full error, which can name addresses and server paths, goes to the control plane's log with known secret formats removed. To find it, look for the worker, pool or app that the reason is about at the same time. An agent's error is shown only when it is one of RunnerHub's own fixed messages. A pool whose security check keeps failing for the same reason is logged at most once every 10 minutes. Two things aren't covered:
+
+- A runner container's own output, shown with a worker that fails before its job starts, has secrets removed but can name addresses and paths. MCP clients get it with those masked.
+- Setup steps that an admin starts (installing or repairing the deployer, reading an SSH host key) show that admin the error with only secrets removed. It isn't logged.
+
+**After an upgrade from a version without this**, audit entries and worker records written earlier keep their old text until retention removes them. To remove old audit entries sooner, lower `RUNNERHUB_AUDIT_RETENTION_DAYS` for a while.
+
 The reconciler periodically prunes historical `audit_events` and `provider_delete_results` rows in bounded batches (preserving rolled-up totals in `provider_delete_summary`). Defaults are conservative and can be tuned or disabled (`0`) via environment variables on the control plane:
 
 - `RUNNERHUB_AUDIT_RETENTION_DAYS`: days to retain general `audit_events` rows (default `90`, `0` disables).
@@ -414,28 +554,93 @@ The reconciler periodically prunes historical `audit_events` and `provider_delet
 
 Both delete-result limits preserve deduplication records for unacknowledged commands. These records can temporarily exceed the row cap so retries cannot count the same deletion twice.
 
+The day limits only apply once the control plane has run for a while without a break of more than 5 minutes or a clock change: 20 hours for `RUNNERHUB_AUDIT_RETENTION_DAYS`, 6 hours for `RUNNERHUB_DELETE_RESULT_RETENTION_DAYS` and `RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS`. A clock that is suddenly far ahead would otherwise make every record look old. The log says once when they have to wait. The row limits always apply. See [Deletion and the clock](#deletion-and-the-clock).
+
+**If the control plane never runs for 20 hours without a break**, for example because its machine is off every night, `RUNNERHUB_AUDIT_RETENTION_DAYS` has no effect. The newest `RUNNERHUB_AUDIT_MAX_ROWS` entries are then kept, however old they are. With `RUNNERHUB_AUDIT_MAX_ROWS=0` the audit log grows without end.
+
+### Delete old history
+
+By default RunnerHub keeps finished workers, operations, alerts and CI records forever, so the database grows with every job. To delete old ones, set `RUNNERHUB_HISTORY_RETENTION_DAYS` on the control plane to the number of days to keep them, at least `150`. With a smaller value the control plane refuses to start, because its own reports read that far back. `0`, the default, keeps everything. The Compose files pass the setting on. The TrueNAS catalog app has no field for it.
+
+**Deleting can't be undone.** [Make a backup](#backups) first, and keep a copy outside the backup folder, because old snapshots are removed. Setting the value back to `0` stops further deletion but restores nothing. The age is measured with the control plane's clock, so [keep that clock right](#deletion-and-the-clock).
+
+These are deleted once they, and every time recorded in them, are older than the limit:
+
+- workers whose clean-up is confirmed, with their job, usage and failure details
+- operations that succeeded or failed
+- resolved alerts
+- completed CI runs, CI findings, closed pull requests and recorded CI read failures
+
+These are kept at any age:
+
+- anything still running or unresolved: workers with a pending or unconfirmed clean-up, lost workers, and operations that ended as blocked or unknown
+- workers on a host that is offline, draining, enrolling or in error; archive a host that won't return
+- each pool's newest 50 workers
+- for every host that supplies its own runner, the latest worker in each pool that names the runner's version, separately for native, microVM and VM workers. The [warning before support ends](#updating-the-runner-image) needs it. This includes pools that are turned off, because they can be turned on again; a pool can't be deleted
+- alerts that are open, acknowledged or muted, and those with a stored notification
+- workers and alerts that an audit entry or a retry refers to, so a long `RUNNERHUB_AUDIT_RETENTION_DAYS`, or `0`, delays their deletion
+- CI validation certificates, hosts and pools
+- workers from versions that didn't record how the clean-up ended, if their container or VM is still noted
+- records with an unreadable time, or without a time that every record of their kind has, such as when it was created. A time before 2020 counts as missing. Times that can rightly be empty, such as the start of a job that never started, don't matter
+
+RunnerHub deletes once a day, and not in the first hour after a start. It checks about 10,000 old rows an hour, so a large backlog takes several hours. The control plane's log and an audit entry (`prune_history`) show how many records of each kind were deleted. The database file doesn't shrink; RunnerHub reuses the free space.
+
+After a rollback, an earlier RunnerHub version can use the same database and ignores the setting.
+
+#### Deletion and the clock
+
+If the control plane's clock is far ahead, recent records look old. So RunnerHub deletes old history only after it has run for 20 hours without a break of more than 5 minutes. A clock that changes by more than 5 minutes counts as a break too. When a deletion has to wait, the log says "deleting nothing yet", and the dashboard says so above the worker history. The day limit for audit entries waits just as long. The day limits for provider delete results and job diagnostics, and the automatic retries' own records, wait only 6 hours, so that they also work on a machine that is off every night. That leaves these cases:
+
+- **A clock that stays wrong for longer than that** still deletes records that are too new. Use time synchronization (NTP) on the control plane's machine.
+- **Records written while the clock was behind** look older than they are once it is corrected, and can be deleted too early.
+- **The automatic retries' own records** get a corrected date if theirs is in the future. RunnerHub also keeps the date from before, and deletes a record only once both are older than 35 days. So a record written while the clock was far ahead can stay that much longer. An earlier RunnerHub version ignores the second date, and drops it from records it changes.
+- **A control plane that never runs for 20 hours without a break** never deletes old history. One short stop every night is fine. The same goes for the day limit for audit entries. The other day limits need 6 hours.
+
 ## Monitoring with Prometheus
 
 RunnerHub serves Prometheus metrics to API keys with the viewer role. See [Prometheus metrics](METRICS.md) for the key, a scrape configuration, a Grafana dashboard and alert rules.
 
 ## Upgrading
 
-Releases are tagged `vX.Y.Z`. To upgrade, change `RUNNERHUB_IMAGE_TAG` in `.env`, then:
+**Stricter checks.** Look at these before you upgrade from a release without `RUNNERHUB_HOST_ENROLLMENT`. A refused start leaves the database as it was.
 
-```bash
-docker compose --env-file .env -f compose.yaml pull
-docker compose --env-file .env -f compose.yaml up -d
-```
+- **API keys need at least 16 characters.** Older releases accepted shorter ones. The control plane no longer starts with a shorter admin, scaler or other API key, and its log names the setting. Keys generated by `init-env.sh` are long enough. If you chose your own, check `RUNNERHUB_ADMIN_KEY`, `RUNNERHUB_SCALESET_KEY` and `RUNNERHUB_API_KEYS`, and make new keys with `openssl rand -hex 32`.
+- **`RUNNERHUB_API_KEYS` must contain a usable key if it is set.** Each entry is `key:role` or `key:role:name`, separated by commas, and the role is `admin`, `operator`, `viewer` or `scaler`. The control plane no longer starts if no entry is usable, for example with `my-secret` (no role), `my-secret:admni` (misspelled role), `:admin:local-admin` (empty key), `,` or only spaces. An empty or unset variable is still fine, and so is a list where at least one entry is usable. `RUNNERHUB_ADMIN_KEY` and `RUNNERHUB_SCALESET_KEY` must not hold only spaces either.
+- **Without any API key, GitHub sign-in or proxy sign-in**, RunnerHub accepts only requests made on its own machine to `localhost` or a loopback IP such as `127.0.0.1`. Requests that show they came through a reverse proxy get `401`, and so do requests to any other name, even one that leads back to the same machine, such as its own host name. The log says why. Open `http://localhost:8080` instead, or set an API key.
+- **With proxy sign-in (`RUNNERHUB_TRUST_OIDC_HEADERS=true`)**, changes made in the dashboard can fail with `403` if you open it over plain `http://`, the proxy replaces the host name or drops the port, and `RUNNERHUB_PUBLIC_URL` isn't the address you open. See [Reaching the dashboard from other machines](#reaching-the-dashboard-from-other-machines). You can now set `RUNNERHUB_PUBLIC_URL` without `RUNNERHUB_GITHUB_CLIENT_SECRET` when proxy sign-in is on.
+- **If `RUNNERHUB_PUBLIC_URL` ends in `:443` with `https://` or `:80` with `http://`**, RunnerHub now leaves that port out, as browsers do, also in the callback URL it sends to GitHub. If your GitHub App's callback URL has the port, remove it there. This was not tried against GitHub. Other addresses are used as written.
+
+Releases are tagged `vX.Y.Z`. Each release has its own `compose.yaml`, and a setting in `.env` reaches a container only if `compose.yaml` passes it on. With an old `compose.yaml`, newer settings are ignored without any warning. So to upgrade:
+
+1. Download and unpack the new release bundle, as in [step 1](#1-download-the-release-bundle).
+2. Replace your `compose.yaml` with the new one, but keep a copy of the old one, for example as `compose.yaml.previous`, in case you go back. Keep your `.env`, and don't run `init-env.sh` again. If you edited `compose.yaml`, for example to mount a disk for snapshots, make the same edits in the new one.
+3. Set `RUNNERHUB_IMAGE_TAG` in `.env` to the new version.
+4. In the folder with your `.env` and the new `compose.yaml`:
+
+   ```bash
+   docker compose --env-file .env -f compose.yaml pull
+   docker compose --env-file .env -f compose.yaml up -d
+   ```
+
+   If this fails because the port is taken, free it and run the second command with `--force-recreate`. Without it, the containers can start with no port published.
 
 Read the release notes first. While v0.x, minor versions may contain breaking changes.
 
 Upgrade the control plane, listener and agent images together. An older listener for an organization pool is refused by a newer control plane. If you set `RUNNERHUB_TRUST_OIDC_HEADERS=true`, the control plane now also needs `RUNNERHUB_OIDC_PROXY_UNIX_SOCKET` or `RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE` to start; see [Security](SECURITY.md).
 
+If you use restricted network profiles and have renamed or transferred repositories, some open pools can stop after an upgrade until an admin reconnects or restricts them, and their jobs wait. See [Network access of Docker jobs](SECURITY.md#network-access-of-docker-jobs) under "After the upgrade, some open pools can stop".
+
 Releases from before December 2026 gave agents an older credential format. The control plane accepts it and replaces it the first time each agent checks in, so agents don't need to re-enroll. An agent that has been offline for more than 24 hours does.
 
-RunnerHub saves a database snapshot before the first start of a new version. To go back, see [Restore a snapshot](#restore-a-snapshot).
+RunnerHub tries to save a database snapshot before the first start of a new version. Check that it succeeded before relying on it. See [Restore a snapshot](#restore-a-snapshot).
+
+**Keep the runner image current when rolling back RunnerHub.** At startup, the control plane changes pools that use a retired built-in runner image to the current pin. It leaves custom images alone. If you roll back the service images and keep the upgraded database, those pools still use the newer pin. An older control plane and agent may reject it even when the host shows as online.
+
+Before taking jobs, include the full runner image reference and digest used by the pools in the older control plane's `RUNNERHUB_ALLOWED_IMAGES`. Keep the other required images in that list. Set `RUNNERHUB_RUNNER_IMAGE` on each affected container agent to the same pin and restart the affected services. If you restored an older database, check the stored pool images too. [Update any unsupported image](#updating-the-runner-image) before testing a job on each affected host. Confirm that GitHub assigned the job and that RunnerHub removed the worker afterward.
 
 **Rolling back is not symmetrical.** The older control plane doesn't understand the replaced credential. After going back to one of those releases, every agent that had checked in needs a new enrollment token.
+
+A release without `RUNNERHUB_HOST_ENROLLMENT` ignores it: after going back, every admin with an access grant can enroll hosts again.
 
 To go back to a release without [Wake-on-LAN](#waking-a-sleeping-host):
 
@@ -454,6 +659,48 @@ If a wake command is still queued, the older control plane keeps delivering it, 
 Upgrading the control plane again withdraws the command. The older version also removes the saved wake settings, unless you restore a snapshot; set them again after you upgrade.
 
 To go back to a release that has Wake-on-LAN but only by hand, steps 1 and 2 are enough. That version drops the automatic wake setting and the count of attempts, so set it again after you upgrade.
+
+To go back to a release without [idle sleep](#putting-idle-hosts-to-sleep), first turn it off for every host and wake the hosts that are sleeping. The older version drops the setting and the verification, and shows a host that is still asleep as offline.
+
+To go back to a release without the runner version check, first remove `runner_version_refused` and `runner_version_support` from your lists of alert kinds, for the same reason as in step 3 above.
+
+### Updating the runner image
+
+Each worker runs GitHub's Actions runner from the pool's runner image. GitHub supports a runner version for a limited time. RunnerHub turns the runner's automatic updates off, because every job gets a fresh container. GitHub then asks you to update [within 63 days](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners) of a newer version becoming available, or sooner after a critical security update. After that it gives the runner no jobs.
+
+**Runner versions** under Hosts on the dashboard shows each pool's version, its age, the latest version and the end of support. RunnerHub opens a warning 21 days before the end. The alert becomes critical once a date that GitHub gave has passed, or when GitHub refuses a worker. If you upgrade RunnerHub regularly and use its built-in image, you usually have nothing else to do.
+
+The warning stays open while RunnerHub can't tell which version is in use, for example because the last 50 workers of each pool with a custom image named none. It closes once a worker names a version that isn't about to lose support, or no pool uses the image any more.
+
+If you chose your own image:
+
+1. Build or pick an image with the latest [runner release](https://github.com/actions/runner/releases). Note its full reference, including the digest: `ghcr.io/you/runner:2.339.1@sha256:...`.
+2. Add it to `RUNNERHUB_ALLOWED_IMAGES` on the control plane, next to the old one. Set `RUNNERHUB_RUNNER_IMAGE` to it on each host, then restart both. A host runs only this one image, so it refuses workers of pools that still use the old one.
+3. Set it on each pool with an admin key. The dashboard cannot change the image of an existing pool:
+
+   ```bash
+   curl -X PUT "$RUNNERHUB_URL/api/v1/pools/$POOL_ID/image" \
+     -H "Authorization: Bearer $RUNNERHUB_ADMIN_KEY" -H "Content-Type: application/json" \
+     -d '{"image":"ghcr.io/you/runner:2.339.1@sha256:...","requireDigest":true}'
+   ```
+
+4. Run a job, then remove the old image from `RUNNERHUB_ALLOWED_IMAGES`.
+
+Where the host supplies the runner (native, Firecracker, Proxmox), update it there: in the runner folder, the root filesystem or the VM template. The list has one row for each such host, once a worker ran there.
+
+If GitHub already refuses the version, see [Workers exit at once](DIAGNOSTICS.md#workers-exit-at-once-because-the-runner-version-is-too-old).
+
+#### How the check works
+
+Once a day the control plane reads the public list of [actions/runner releases](https://github.com/actions/runner/releases), without credentials. It also asks GitHub, with the App's token, for the end date of each version in use. If a request fails, RunnerHub tries again up to three times, about an hour apart, and then once a day.
+
+If GitHub gives no answer about a version, RunnerHub estimates the date: 63 days after the release that followed it. For 2.336.0, 2.337.0 and 2.338.0, GitHub's real date was one to two and a half weeks later than that. An estimate therefore only gives a warning, never a critical alert.
+
+**GitHub Enterprise Server:** RunnerHub makes no estimate if `RUNNERHUB_GITHUB_API_URL` points to your own server, because the limit there is different. The [documentation for 3.19](https://docs.github.com/en/enterprise-server@3.19/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners), for example, says 30 days. The latest version still comes from github.com, so check which version your server supports before you update. You get a warning ahead only if your server gives an end date, which has not been tested. RunnerHub still notices when a version is refused.
+
+Without internet access nothing fails and no alert opens; the last answer is kept. The answers are saved in `runner-versions.json` next to the database. Set `RUNNERHUB_RUNNER_VERSION_CHECK=false` to turn the check off. RunnerHub still notices when GitHub refuses a version.
+
+Asking for the end date with a GitHub App token has not been tried against the real GitHub.
 
 ## Backups
 
@@ -492,10 +739,12 @@ sudo install -d -m 0700 -o 10001 -g 10001 /mnt/backup-disk/runnerhub
 
 Restoring replaces the whole database. Everything recorded since the snapshot is lost, including pool changes and job history.
 
+The commands use `--pull never`, so they use the images already on this machine and work when the registry can't be reached.
+
 1. List the snapshots:
 
    ```bash
-   docker compose --env-file .env -f compose.yaml run --rm --no-deps --entrypoint runnerhub-restore control
+   docker compose --env-file .env -f compose.yaml run --rm --no-deps --pull never --entrypoint runnerhub-restore control
    ```
 
 2. Stop RunnerHub. The restore refuses to run while the control plane is using the database.
@@ -507,15 +756,17 @@ Restoring replaces the whole database. Everything recorded since the snapshot is
 3. Restore one by name:
 
    ```bash
-   docker compose --env-file .env -f compose.yaml run --rm --no-deps --entrypoint runnerhub-restore control runnerhub-20261222T030000.000Z-scheduled.db
+   docker compose --env-file .env -f compose.yaml run --rm --no-deps --pull never --entrypoint runnerhub-restore control runnerhub-20261222T030000.000Z-scheduled.db
    ```
 
-4. To undo an upgrade, set `RUNNERHUB_IMAGE_TAG` to the old version now. Otherwise the new version upgrades the restored database again. Do this after step 3, because versions from before this feature don't have the restore command.
+4. To undo an upgrade, set `RUNNERHUB_IMAGE_TAG` to the old version now and put the old `compose.yaml` back. Otherwise the new version upgrades the restored database again. Do this after step 3, because versions from before this feature don't have the restore command.
 5. Start RunnerHub:
 
    ```bash
-   docker compose --env-file .env -f compose.yaml up -d
+   docker compose --env-file .env -f compose.yaml up -d --force-recreate --pull never
    ```
+
+   If you went back to an older version and its images are no longer on this machine, leave out `--pull never`.
 
 The snapshot is checked first. RunnerHub refuses one that is damaged, or that has a `-wal`, `-shm` or `-journal` file beside it, because that means something opened it. The check finds structural damage, but can't notice every changed byte inside a record.
 
@@ -551,16 +802,78 @@ It does **not** contain any of the following. RunnerHub doesn't copy credentials
 | An App's private key and client secret, if you created it by hand | The two files you set in `.env` | Generate new ones on GitHub |
 | `.env` (enrollment token, agent secret, admin key) | Beside `compose.yaml` | Every agent enrolls again |
 | The agent's credential and state | `RUNNERHUB_STATE_DIR` on the host | That agent enrolls again |
+| The listener's unfinished runner registrations | `runnerhub_scaleset-state` volume | A runner can stay listed on GitHub |
 
 To recover on a new machine, you need both volumes, `.env` and any App secret files. Restore the data and GitHub App volumes as a pair, because the owner record is in the data volume.
 
 Stop RunnerHub before copying the data volume. A copy taken while it's running can catch the database halfway through a change. If you can't stop it, include the `backups` directory in the copy and restore the newest snapshot from it.
 
-## Uninstalling
+#### Copy both volumes
+
+The backup recreates the containers, so their logs so far are gone. To keep them, run `docker compose ... logs >runnerhub.log` first.
+
+In the folder with `compose.yaml`:
 
 ```bash
-docker compose --env-file .env -f compose.yaml down        # stop RunnerHub
-docker compose --env-file .env -f compose.yaml down -v     # also delete its data
+backup=runnerhub-volumes-$(date -u +%Y%m%dT%H%M%SZ).tar.gz
+docker compose --env-file .env -f compose.yaml stop &&
+  (umask 077; docker compose --env-file .env -f compose.yaml run --rm --no-deps --pull never -T --entrypoint tar control -C / -czf - data github-app </dev/null >"$backup.partial") &&
+  gzip -t "$backup.partial" &&
+  mv "$backup.partial" "$backup"
+docker compose --env-file .env -f compose.yaml up -d --force-recreate --pull never; up=$?
+if [ -f "$backup" ]; then echo "Backup written to $backup"; else rm -f "$backup.partial"; echo "BACKUP FAILED, see the errors above. Earlier backups are unchanged."; fi
+[ $up = 0 ] || echo "RunnerHub is NOT RUNNING. Fix the error above, then start it with: docker compose --env-file .env -f compose.yaml up -d --force-recreate --pull never"
+[ $up = 0 ] && [ -f "$backup" ]
+```
+
+Each run writes a new file, and only a complete one gets that name. Keep it, `.env` and any App secret files on another machine. Together they give full control of this RunnerHub and its GitHub App.
+
+The `scaleset-state` volume isn't copied. It only lists runner registrations that the listener hadn't finished setting up or removing, and it starts empty on a new machine. A runner that was in that state can stay listed on GitHub: remove any offline one under **Settings → Actions → Runners**.
+
+#### Recover on a new machine
+
+**Keep RunnerHub on the old machine off.** Two installs with the same data would compete for the same GitHub listeners and runners. If you can still reach it, run `docker compose ... down` there, so that it doesn't start again at the next boot.
+
+Use a machine where RunnerHub has never run, so that the volumes are empty. Unpack the release bundle of the same version, then put your saved `.env` and backup file in that folder and any App secret files at the paths `.env` names. If the new machine has another address, change `RUNNERHUB_PUBLIC_URL` and the GitHub App's URLs.
+
+Put the name of your backup file in the first line. The block checks that the file can be read, then stops RunnerHub, which must not run while you recover:
+
+```bash
+backup=runnerhub-volumes-20261222T030000Z.tar.gz
+gzip -t "$backup" &&
+  docker compose --env-file .env -f compose.yaml stop &&
+  docker compose --env-file .env -f compose.yaml pull &&
+  docker compose --env-file .env -f compose.yaml run --rm --no-deps -T --entrypoint sh control -c '
+    for f in /data/runnerhub.db*; do
+      [ ! -e "$f" ] || { echo "NOT RECOVERED: $f already exists. Recover only into empty volumes." >&2; exit 1; }
+    done
+    tar -C / --numeric-owner -xzpf - || exit 1
+    [ -e /data/runnerhub.db ] || { echo "NOT RECOVERED: that backup file holds no database. Check its name and run the block again." >&2; exit 1; }' <"$backup" &&
+  sudo mkdir -p /var/lib/runnerhub &&
+  docker compose --env-file .env -f compose.yaml up -d --force-recreate ||
+  { echo "RECOVERY DID NOT FINISH, see the errors above. If tar reported an error, delete the partly unpacked data with 'docker compose --env-file .env -f compose.yaml down -v' and run the block again. Otherwise fix the error and run it again, or start RunnerHub as it was with 'docker compose --env-file .env -f compose.yaml up -d --force-recreate'."; false; }
+```
+
+If it says `NOT RECOVERED` because a file already exists, nothing was changed, but this machine already has RunnerHub data. To go on using that data, start RunnerHub again with `docker compose ... up -d --force-recreate`. To replace it, first delete it with `docker compose ... down -v`, which can't be undone, and run the block again.
+
+The files in both volumes must belong to user and group ID `10001`, which the commands above keep. If you copied them another way, fix it before starting:
+
+```bash
+docker compose --env-file .env -f compose.yaml run --rm --no-deps --entrypoint chown control -R 10001:10001 /data /github-app
+```
+
+## Uninstalling
+
+First disable your pools or disconnect the repositories, and let running jobs finish. Then stop RunnerHub and remove its containers. The data stays:
+
+```bash
+docker compose --env-file .env -f compose.yaml down
+```
+
+**Deleting the data can't be undone.** The next command also deletes the volumes: the database and the snapshots beside it, the owner record, access grants and sign-ins, the GitHub App credentials created from the dashboard, and the listener's state. [Copy what you want to keep](#what-a-full-recovery-needs) first.
+
+```bash
+docker compose --env-file .env -f compose.yaml down -v
 ```
 
 If you turned on the local image cache, set `RUNNERHUB_DOCKER_REGISTRY_MIRROR=false` and run `docker compose ... up -d` a minute or two before `down`, so the agent removes it. To remove it by hand instead:
@@ -570,11 +883,38 @@ docker rm -f $(docker ps -aq --filter label=io.runnerhub.role=registry-mirror)
 docker volume rm $(docker volume ls -q --filter label=io.runnerhub.role=registry-mirror)
 ```
 
-Then uninstall the GitHub App from your account or organization.
+`down -v` removes only what Compose created. Depending on what you used, these are left:
+
+| Left over | Remove it with |
+| --- | --- |
+| Job containers that were still running (this also matches those of another RunnerHub install on the machine) | `docker rm -f -v $(docker ps -aq --filter label=io.runnerhub.worker)`. `-v` also deletes their anonymous volumes, including everything in a job's Docker-in-Docker daemon |
+| Networks of `internet-only` workers | `docker network rm $(docker network ls -q --filter label=io.runnerhub.egress)` |
+| Their `RH-EGRESS-…` chains in the host's `raw` iptables table | A reboot, unless you save iptables rules across reboots |
+| The agent's credential and state | `sudo rm -rf /var/lib/runnerhub` (or your `RUNNERHUB_STATE_DIR`) |
+| Downloaded images | `docker image rm` (see `docker image ls`) |
+| `.env`, App secret files and any snapshot disk | Delete them; they hold credentials |
+| Agents on [other machines](#add-another-machine) | On each: `docker rm -f runnerhub-agent`, then the rows above |
+
+On GitHub:
+
+- Uninstall the GitHub App, then delete it under **Developer settings → GitHub Apps** of the account that owns it.
+- RunnerHub doesn't delete the runner scale sets it created. Remove any still listed under **Settings → Actions → Runners** of each repository or organization.
+- Change `runs-on: runnerhub` in your workflows, or their jobs wait for a runner that never comes.
 
 ## Security model in one paragraph
 
 The Docker host agent mounts the host's Docker socket, so it has root-level access to that machine. Job containers never receive that socket. Long-lived GitHub credentials stay with the control plane and scale-set listener. Each runner receives only a short-lived, single-use registration. RunnerHub is built for **your own trusted private code**: it is not a sandbox for untrusted pull requests.
+
+## Troubleshooting
+
+Start with what the control plane says:
+
+```bash
+docker compose --env-file .env -f compose.yaml ps
+docker compose --env-file .env -f compose.yaml logs --tail=100 control
+```
+
+If `control` keeps restarting, its last log line says why, for example a setting with an invalid value. If `up` reports that port 8080 is already allocated, see [Use another port](#use-another-port). If you free the port instead, run `up -d --force-recreate`: after such a failure a plain `up -d` can start the containers without publishing the port. If a machine doesn't appear under **Hosts**, check `logs agent`. If a repository stays on **Starting**, check `logs scaleset`.
 
 ## Getting help
 

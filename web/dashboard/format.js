@@ -118,9 +118,16 @@ function githubRunLink(worker,pool,progress){
     '/actions/runs/'+id+(specific?'/job/'+jobID:'')+
     '" target="_blank" rel="noopener noreferrer">'+(specific?'View job':'View run')+'</a>';
 }
+// Free-text columns wrap, so one long name cannot push the others out of view.
+const WRAPPED_COLUMNS=new Set(['Repository','Job','Current step','Failure','Detail']);
 function tab(rows,cols){
   if(!Array.isArray(rows)||!rows.length)return '<span class="muted">None</span>';
-  return '<div class="table-wrap"><table><tr>'+cols.map(c=>'<th>'+esc(c[0])+'</th>').join('')+'</tr>'+
-    rows.map(r=>'<tr>'+cols.map(c=>'<td>'+(c[2]===true?c[1](r):esc(c[1](r)))+'</td>').join('')+'</tr>').join('')+'</table></div>';
+  // Focusable so a keyboard can scroll a wide table.
+  const names=cols.map(c=>c[0]).filter(Boolean).join(', ');
+  return '<div class="table-wrap" tabindex="0" role="region" aria-label="'+esc('Table: '+names)+'" data-focus-key="'+esc('table:'+names)+'"><table><tr>'+cols.map(c=>'<th>'+esc(c[0])+'</th>').join('')+'</tr>'+
+    rows.map(r=>'<tr>'+cols.map(c=>{
+      const value=c[2]===true?c[1](r):esc(c[1](r));
+      return '<td>'+(WRAPPED_COLUMNS.has(c[0])?'<div class="cell-wrap">'+value+'</div>':value)+'</td>';
+    }).join('')+'</tr>').join('')+'</table></div>';
 }
 

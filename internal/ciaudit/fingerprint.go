@@ -9,7 +9,7 @@ import (
 )
 
 // Bump when persisted validation identities or exclusions must be recomputed.
-const AnalyzerVersion = "ci-efficiency-v4"
+const AnalyzerVersion = "ci-efficiency-v5"
 
 type FreshnessClass string
 

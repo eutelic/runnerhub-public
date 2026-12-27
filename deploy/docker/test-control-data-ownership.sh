@@ -68,8 +68,8 @@ run_chown 12345:12345 "$tmp/data/runnerhub.db"
 common_env=(
   -e RUNNERHUB_ENROLLMENT_TOKEN=test-enrollment
   -e RUNNERHUB_AGENT_SECRET=test-agent-secret-012345678901234567890123456789
-  -e RUNNERHUB_ADMIN_KEY=test-admin
-  -e RUNNERHUB_SCALESET_KEY=test-scaler
+  -e RUNNERHUB_ADMIN_KEY=test-admin-key-0123
+  -e RUNNERHUB_SCALESET_KEY=test-scaler-key-0123
   -e RUNNERHUB_DB=/data/runnerhub.db
 )
 

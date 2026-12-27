@@ -521,7 +521,7 @@ func TestEveryAlertCauseIsARoutableKind(t *testing.T) {
 		if !strings.Contains(string(src), "fleetAlertCandidate") {
 			continue
 		}
-		for _, m := range regexp.MustCompile(`(?:\bCause:|\bcause :?=|\.Cause =|causeHost\w+\s*=)\s*"([a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
+		for _, m := range regexp.MustCompile(`(?:\bCause:|\bcause :?=|\.Cause =|cause(?:Host|Runner)\w+\s*=)\s*"([a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
 			found[m[1]] = true
 			if !slices.Contains(alertwebhook.Kinds, m[1]) {
 				t.Errorf("%s: cause %q is not in alertwebhook.Kinds", file, m[1])

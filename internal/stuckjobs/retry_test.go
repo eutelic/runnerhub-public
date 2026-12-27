@@ -18,6 +18,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 const plainWorkflow = "on: push\njobs:\n  build:\n    runs-on: linux-small\n    steps:\n      - run: make\n"
@@ -60,7 +61,7 @@ func reply(code int, headers ...string) func(http.ResponseWriter) {
 			w.Header().Set(headers[i], headers[i+1])
 		}
 		w.WriteHeader(code)
-		fmt.Fprint(w, `{"message":"no"}`)
+		fmt.Fprint(w, `{"message":"from 10.9.8.7 at /run/private"}`)
 	}
 }
 
@@ -269,6 +270,18 @@ func (r *retryRig) wantState(kind, state string) store.StuckJobAction {
 		r.Fatalf("want last %s action %s, got %+v; audit %+v", kind, state, got, r.st.audit)
 	}
 	return got[len(got)-1]
+}
+
+// wantPrivate checks that GitHub's raw answers stay out of the audit log and
+// the saved actions, which viewers can read.
+func (r *retryRig) wantPrivate() {
+	r.Helper()
+	text := fmt.Sprintf("%+v %+v", r.st.audit, r.actions(store.StuckJobRerun))
+	for _, private := range []string{"10.9.8.7", "/run/private", "127.0.0.1", "http://"} {
+		if strings.Contains(text, private) {
+			r.Errorf("%q leaked: %s", private, text)
+		}
+	}
 }
 
 func (r *retryRig) wantPosts(want ...string) {
@@ -529,6 +542,7 @@ func TestRetryCancelResponses(t *testing.T) {
 				r.mustTick(30 * time.Minute)
 			}
 			r.wantPosts("cancel") // Never repeated.
+			r.wantPrivate()
 		})
 	}
 }
@@ -564,6 +578,7 @@ func TestRetryRerunResponses(t *testing.T) {
 			}
 			r.wantState(store.StuckJobRerun, tc.state)
 			r.wantPosts(tc.posts...)
+			r.wantPrivate()
 		})
 	}
 }
@@ -737,6 +752,17 @@ func TestRetryBreaker(t *testing.T) {
 		}
 		r.wantState(store.StuckJobRefresh, statePending)
 	})
+	t.Run("failures past the retention do not count", func(t *testing.T) {
+		r := newRig(t) // It never listened for long, so nothing was dropped.
+		for i, age := range []time.Duration{41 * 24 * time.Hour, 40 * 24 * time.Hour, time.Hour} {
+			r.seed(store.StuckJobRerun, stateUnhelpful, "o/other", int64(100+i), r.now.Add(-age))
+		}
+		r.mustTick(0)
+		if got := r.actions(store.StuckJobBreaker); len(got) != 0 {
+			t.Fatalf("old failures opened the breaker: %+v", got)
+		}
+		r.wantState(store.StuckJobRefresh, statePending)
+	})
 	t.Run("a success resets the count", func(t *testing.T) {
 		r := newRig(t)
 		for i, state := range []string{stateUnhelpful, stateHelped, stateUnhelpful, stateSuperseded, stateUnhelpful} {
@@ -745,6 +771,97 @@ func TestRetryBreaker(t *testing.T) {
 		r.mustTick(0)
 		r.wantState(store.StuckJobRefresh, statePending)
 	})
+}
+
+// Records from a time when the clock was a year ahead count as written when it
+// was corrected, so they don't block new actions for a year.
+func TestRetryFutureRecordsBlockOnlyForAWhile(t *testing.T) {
+	for name, tc := range map[string]struct {
+		kind, state, pool string
+		reason            string
+		wait              time.Duration
+	}{
+		"rerun":   {store.StuckJobRerun, stateHelped, "seed", "retried recently", rerunCooldown},
+		"breaker": {store.StuckJobBreaker, stateOpen, "", "circuit breaker is open", breakerHold},
+		"refresh": {store.StuckJobRefresh, stateHelped, "p1", "refreshed less than an hour ago", refreshCooldown},
+	} {
+		for _, over := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, " over=", over), func(t *testing.T) {
+				r := newRig(t)
+				if tc.kind == store.StuckJobRerun {
+					r.refreshed()
+				}
+				at := r.now.AddDate(1, 0, 0)
+				a := store.StuckJobAction{ID: "future", Kind: tc.kind, State: tc.state, Repo: "o/r", PoolID: tc.pool, RunID: 101, Attempt: 1, JobID: 101, CreatedAt: at, UpdatedAt: at}
+				if tc.kind == store.StuckJobBreaker {
+					a.ExpiresAt = at.Add(breakerHold)
+				}
+				if ok, err := r.db.ClaimStuckJobAction(t.Context(), a); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				listened := tc.wait - time.Minute
+				if over {
+					listened = tc.wait + time.Minute
+				}
+				const step = 2 * time.Minute
+				storetest.Listened(t, r.db, r.now.Add(step), listened)
+				r.mustTick(step)
+				if acted := len(r.gh.posts) > 0 || len(r.actions(store.StuckJobRefresh)) > 1 || (tc.kind == store.StuckJobBreaker && len(r.actions(store.StuckJobRefresh)) > 0); acted != over {
+					t.Fatalf("acted=%v; audit %+v", acted, r.st.audit)
+				}
+				if !over {
+					r.wantReason(tc.reason)
+				}
+			})
+		}
+	}
+}
+
+// The clock was 10 hours ahead when the breaker opened. It doesn't hold a second
+// time when the real time gets there, also not after a restart.
+func TestRetryFutureBreakerHoldsOnce(t *testing.T) {
+	r := newRig(t)
+	at := r.now.Add(10 * time.Hour)
+	a := store.StuckJobAction{ID: "future", Kind: store.StuckJobBreaker, State: stateOpen, CreatedAt: at, UpdatedAt: at, ExpiresAt: at.Add(breakerHold)}
+	if ok, err := r.db.ClaimStuckJobAction(t.Context(), a); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	const step = 4 * time.Minute
+	r.mustTick(0)
+	for r.now.Before(t0.Add(17 * time.Hour)) {
+		r.restart()
+		if err := r.db.NoteListening(t.Context(), r.now.Add(step)); err != nil {
+			t.Fatal(err)
+		}
+		r.st.audit = nil
+		r.mustTick(step)
+		open := false
+		for _, e := range r.st.audit {
+			open = open || strings.Contains(e.SafeDetail, "circuit breaker is open")
+		}
+		if passed := r.now.Sub(t0); open != (passed < breakerHold) && (passed < breakerHold-step || passed > breakerHold+2*step) {
+			t.Fatalf("open = %v after %s; audit %+v", open, passed, r.st.audit)
+		}
+	}
+}
+
+// The clock is set back a year and then right again. The refresh before that is
+// still recent, although its date was corrected in between.
+func TestRetrySecondClockJumpKeepsLimits(t *testing.T) {
+	r := newRig(t)
+	a := store.StuckJobAction{ID: "refresh/p1/1", Kind: store.StuckJobRefresh, State: stateHelped, PoolID: "p1", JobID: 99, CreatedAt: t0, UpdatedAt: t0}
+	if ok, err := r.db.ClaimStuckJobAction(t.Context(), a); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	r.now = t0.AddDate(-1, 0, 0)
+	r.mustTick(0)
+	r.restart()
+	r.now = t0
+	r.mustTick(2 * time.Minute)
+	r.wantReason("refreshed less than an hour ago")
+	if got := r.actions(store.StuckJobRefresh); len(got) != 1 {
+		t.Fatalf("refreshed again: %+v", got)
+	}
 }
 
 func TestRetryDoesNotActWithoutAudit(t *testing.T) {
@@ -777,6 +894,7 @@ func TestRetryRechecksImmediatelyBeforeActing(t *testing.T) {
 		"worker is created": func(r *retryRig) {
 			r.st.workers = []core.Worker{{ID: "w", PoolID: "p1", State: core.WorkerRequested, CreatedAt: r.now}}
 		},
+		"runner is refused": func(r *retryRig) { r.st.workers = []core.Worker{refusedWorker(r.st.pools[0])} },
 		"job starts":        func(r *retryRig) { r.gh.jobs[1][0].Status, r.gh.jobs[1][0].RunnerName = "in_progress", "runner" },
 		"runner takes job":  func(r *retryRig) { r.gh.jobs[1][0].RunnerName = "runner" },
 		"run is cancelled":  func(r *retryRig) { r.gh.cancelJobs() },
@@ -1043,12 +1161,39 @@ func TestRetryPruneKeepsNewestRefreshOfAPool(t *testing.T) {
 	r.seed(store.StuckJobRefresh, stateHelped, "o/r", 1, t0.Add(-90*24*time.Hour))
 	r.seed(store.StuckJobRefresh, stateHelped, "o/r", 2, t0.Add(-80*24*time.Hour))
 	r.seed(store.StuckJobRerun, stateHelped, "o/r", 3, t0.Add(-80*24*time.Hour))
+	// Right after a break or a clock change, the clock is not trusted.
+	storetest.Listened(t, r.db, r.now, store.CleanupListening-time.Minute)
 	r.mustTick(0)
+	if got := r.actions(store.StuckJobRerun); len(got) != 1 {
+		t.Fatalf("rerun dropped too early: %+v", got)
+	}
+	storetest.Listened(t, r.db, r.now.Add(time.Minute), time.Minute)
+	r.mustTick(time.Minute)
 	if got := r.actions(store.StuckJobRefresh); len(got) != 1 || got[0].RunID != 2 {
 		t.Fatalf("refreshes after prune: %+v", got)
 	}
 	if got := r.actions(store.StuckJobRerun); len(got) != 0 {
 		t.Fatalf("old rerun kept: %+v", got)
+	}
+}
+
+// As for the records of lost hosts: a right date that was corrected while the
+// clock was behind still counts.
+func TestClockBehindDoesNotPruneActions(t *testing.T) {
+	r := newRig(t)
+	r.gh.jobs[1][0].Status = "completed"
+	written := r.now
+	r.seed(store.StuckJobRerun, stateHelped, "o/r", 3, written)
+	for _, step := range []struct {
+		at   time.Time
+		left int
+	}{{written.AddDate(-1, 0, 0), 1}, {written.Add(24 * time.Hour), 1}, {written.Add(actionRetention + time.Hour), 0}} {
+		r.now = step.at
+		storetest.Listened(t, r.db, r.now, store.CleanupListening)
+		r.mustTick(0)
+		if got := r.actions(store.StuckJobRerun); len(got) != step.left {
+			t.Fatalf("at %s: want %d actions, got %+v", step.at, step.left, got)
+		}
 	}
 }
 

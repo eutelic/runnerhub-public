@@ -24,6 +24,8 @@ type WakeAttempt struct {
 	RequestedBy string    `json:"requestedBy"`
 	Deadline    time.Time `json:"deadline"`
 	CommandID   string    `json:"commandId"`
+	// SentAt is when the sending agent confirmed the packet.
+	SentAt time.Time `json:"sentAt,omitzero"`
 	// Error is set when the packet is known or presumed not to have been sent.
 	Error string `json:"error,omitempty"`
 	// Reason is set only for an automatic wake.
@@ -146,6 +148,20 @@ func (h Host) WakeState(now time.Time) string {
 		return WakeFailed
 	}
 	return WakeWaking
+}
+
+// WakeTimedOut is the failure of a wake that nothing reported an error for.
+const WakeTimedOut = "the host did not wake in time"
+
+// WakeFailure says how the latest wake failed, or returns "" if it did not.
+func (h Host) WakeFailure(now time.Time) string {
+	switch {
+	case h.WakeState(now) != WakeFailed:
+		return ""
+	case h.WakeAttempt.Error != "":
+		return "the wake request failed: " + h.WakeAttempt.Error
+	}
+	return WakeTimedOut
 }
 
 // NormalizeMAC returns a network adapter's address in lower-case colon form.

@@ -18,7 +18,7 @@ const brokerID = "11111111-2222-3333-4444-555555555555"
 func testPool() core.RunnerPool {
 	return core.RunnerPool{
 		ID: "p1", Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: "o", Repository: "r"},
-		ScaleSetName: "linux-small", Labels: []string{"linux-small"}, MaxConcurrency: 2,
+		ScaleSetName: "linux-small", Labels: []string{"linux-small"}, MaxConcurrency: 2, Image: "runner:test",
 		Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30},
 	}
 }
@@ -83,6 +83,9 @@ type fakeStore struct {
 func (f *fakeStore) ListPools(context.Context) ([]core.RunnerPool, error) { return f.pools, nil }
 func (f *fakeStore) PlacementSnapshot(context.Context) ([]core.Host, []core.Worker, error) {
 	return f.hosts, f.workers, nil
+}
+func (f *fakeStore) ListWorkersForWindow(context.Context, time.Time) ([]core.Worker, error) {
+	return f.workers, nil
 }
 func (f *fakeStore) GetMaintenance(context.Context) (store.MaintenanceState, error) {
 	return store.MaintenanceState{Paused: f.paused}, nil
@@ -152,6 +155,7 @@ func TestWatchdogDoesNotFlagJobsItShouldNot(t *testing.T) {
 		"maintenance":         func(st *fakeStore, _ *fakeGitHub) { st.paused = true },
 		"pool disabled":       func(st *fakeStore, _ *fakeGitHub) { st.pools[0].ScaleSetDisabled = true },
 		"workflow restricted": func(st *fakeStore, _ *fakeGitHub) { st.pools[0].AllowedWorkflows = []string{"x"} },
+		"runner refused":      func(st *fakeStore, _ *fakeGitHub) { st.workers = []core.Worker{refusedWorker(st.pools[0])} },
 		"worker created during GitHub read": func(st *fakeStore, gh *fakeGitHub) {
 			gh.during = func() {
 				st.workers = []core.Worker{{ID: "w", PoolID: "p1", State: core.WorkerRequested, CreatedAt: t0}}
@@ -167,6 +171,37 @@ func TestWatchdogDoesNotFlagJobsItShouldNot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Where the host supplies the runner, only that host's room does not count.
+func TestWatchdogSkipsOnlyHostsWithRefusedRunner(t *testing.T) {
+	w, st, _ := newWatchdog()
+	st.pools[0].Isolation, st.pools[0].Image = core.IsolationHostPersistent, ""
+	st.hosts[0].Provider, st.hosts[0].Tags = "process", map[string]string{"isolation.host-persistent": "true"}
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 1 {
+		t.Fatalf("before the refusal: found=%+v err=%v, want one", found, err)
+	}
+	refused := refusedWorker(st.pools[0])
+	refused.HostID = "h1"
+	st.workers = []core.Worker{refused}
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 0 {
+		t.Fatalf("only host refused: found=%+v err=%v, want none", found, err)
+	}
+	good := st.hosts[0]
+	good.ID, good.Name = "h2", "h2"
+	st.hosts = append(st.hosts, good)
+	if found, err := w.Once(t.Context()); err != nil || len(found) != 1 {
+		t.Fatalf("another host has room: found=%+v err=%v, want one", found, err)
+	}
+	if st.hosts[0].HeldRunners != nil {
+		t.Fatal("changed the store's hosts")
+	}
+}
+
+// refusedWorker ran a runner that GitHub refuses, and was cleaned up.
+func refusedWorker(pool core.RunnerPool) core.Worker {
+	return core.Worker{ID: "refused", PoolID: pool.ID, Image: pool.Image, Isolation: pool.Isolation, State: core.WorkerDeleted,
+		CreatedAt: t0.Add(-time.Minute), FailedAt: t0.Add(-50 * time.Second), RefusedRunnerVersion: "2.337.0"}
 }
 
 // The job is over the threshold when its host comes online, but nothing has had

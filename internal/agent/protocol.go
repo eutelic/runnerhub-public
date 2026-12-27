@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/provider"
 	"time"
@@ -12,11 +15,33 @@ type EnrollRequest struct {
 	Capabilities      provider.Capabilities `json:"capabilities"`
 	AgentVersion      string                `json:"agentVersion"`
 	PlacementDomainID string                `json:"placementDomainId,omitempty"`
+	// StoredHostID and StoredToken are the credential this machine held until
+	// the control plane rejected it. They travel in StoredCredentialHeader,
+	// because older controllers reject unknown fields.
+	StoredHostID string `json:"-"`
+	StoredToken  string `json:"-"`
 }
 type EnrollResponse struct {
 	HostID              string `json:"hostId"`
 	AgentToken          string `json:"agentToken"`
 	PollIntervalSeconds int    `json:"pollIntervalSeconds"`
+}
+
+// StoredCredentialHeader carries "<host ID>:<token>" on an enrollment request.
+// #nosec G101 -- HTTP header name, not a credential.
+const StoredCredentialHeader = "X-RunnerHub-Stored-Credential"
+
+// RejoinProofHeader carries RejoinProof on heartbeats. A controller answers it
+// with "1" once a machine setup has accepted the proof.
+const RejoinProofHeader = "X-RunnerHub-Rejoin-Proof"
+
+// RejoinProof shows that the agent using hostID's stored credential was also
+// given enrollmentToken, without spending or revealing the token. Machine setup
+// uses it to recognize an enrolled host that it has just restarted.
+func RejoinProof(enrollmentToken, hostID string) string {
+	m := hmac.New(sha256.New, []byte(enrollmentToken))
+	_, _ = m.Write([]byte("runnerhub/rejoin/v1\x00" + hostID))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
 const ResourceAuditHeader = "X-RunnerHub-Host-Resource-Audit"
@@ -38,6 +63,10 @@ const CommandConcurrencyHeader = "X-RunnerHub-Command-Concurrency"
 // HostCPUHeader is set on heartbeat responses by controllers that accept
 // Heartbeat.HostCPUBusyPercent. Older controllers reject unknown fields.
 const HostCPUHeader = "X-RunnerHub-Host-CPU"
+
+// MachineClockHeader is set on heartbeat responses by controllers that accept
+// Heartbeat.MachineClock. Older controllers reject unknown fields.
+const MachineClockHeader = "X-RunnerHub-Machine-Clock"
 
 // EgressCheckHeader is set on heartbeat responses while a pool that this host
 // could serve needs internet-only egress. The agent then verifies in the
@@ -69,6 +98,9 @@ type Heartbeat struct {
 	// HostCPUBusyPercent is whole-machine CPU use over about the last minute.
 	// It is absent until enough samples exist and on unsupported platforms.
 	HostCPUBusyPercent *int `json:"hostCpuBusyPercent,omitempty"`
+	// MachineClock shows whether the machine slept or restarted since the last
+	// heartbeat. It is absent on unsupported platforms.
+	MachineClock *core.MachineClock `json:"machineClock,omitempty"`
 }
 type CommandType string
 
@@ -81,6 +113,10 @@ const (
 	CommandHostPortProbe   CommandType = "host-port-probe"
 	CommandHostDiagnostics CommandType = "host-diagnostics"
 	CommandWakeHost        CommandType = "wake-host"
+	// CommandSleepHost asks the agent whether the machine can be suspended. An OK
+	// result asks the control plane for permission: only a 2xx answer to it lets
+	// the agent suspend the machine.
+	CommandSleepHost CommandType = "sleep-host"
 )
 
 // UnsupportedCommandError is what an agent answers to a command type it does

@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-const defaultAPIVersion = "2026-03-10"
-
 type TokenSource interface {
 	Token(context.Context, core.GitHubScope) (string, error)
 }
@@ -26,6 +24,7 @@ type HTTPBackend struct {
 	httpClient *http.Client
 	tokens     TokenSource
 	apiVersion string
+	quotas     quotaTracker
 }
 
 func NewHTTPBackend(c *http.Client, t TokenSource) (*HTTPBackend, error) {
@@ -42,7 +41,7 @@ func NewHTTPBackendWithBaseURL(c *http.Client, t TokenSource, raw string) (*HTTP
 	if err != nil {
 		return nil, err
 	}
-	return &HTTPBackend{baseURL: u, httpClient: c, tokens: t, apiVersion: defaultAPIVersion}, nil
+	return &HTTPBackend{baseURL: u, httpClient: withAPIVersions(c, u), tokens: t, apiVersion: defaultAPIVersion}, nil
 }
 func (b *HTTPBackend) GenerateJITConfig(ctx context.Context, r JITConfigRequest) (JITConfig, error) {
 	if err := ValidateJITConfigRequest(r); err != nil {
@@ -180,16 +179,25 @@ func (b *HTTPBackend) listWorkflowJobs(ctx context.Context, scope core.GitHubSco
 
 var errTokenUnavailable = errors.New("get github token")
 
+// TokenUnavailable reports a read that never reached its endpoint because no
+// installation token could be obtained.
+func TokenUnavailable(err error) bool { return errors.Is(err, errTokenUnavailable) }
+
 // TransientReadError reports a failed GitHub read that may succeed later: no
-// usable credentials or access, a rate limit, a server, network or context
-// error, or a truncated response. Anything else, such as a path that is not a
-// file, will fail the same way again.
+// usable credentials or access, a rate limit, a request timeout, a server,
+// network or context error, or a truncated response. Anything else, such as a
+// path that is not a file, will fail the same way again.
 func TransientReadError(err error) bool {
+	// The status of a failed token request, such as 404 or 422 while an
+	// installation changes, says nothing about the requested resource.
+	if TokenUnavailable(err) {
+		return true
+	}
 	var status *appHTTPError
 	if errors.As(err, &status) {
 		switch {
 		case status.status == http.StatusUnauthorized, status.status == http.StatusTooManyRequests,
-			status.status >= http.StatusInternalServerError:
+			status.status == http.StatusRequestTimeout, status.status >= http.StatusInternalServerError:
 			return true
 		case status.status == http.StatusForbidden:
 			// GitHub also answers 403 for content too large to serve.
@@ -198,17 +206,17 @@ func TransientReadError(err error) bool {
 		return false
 	}
 	var network net.Error
-	return errors.As(err, &network) || errors.Is(err, errTokenUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) ||
+	return errors.As(err, &network) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 func (b *HTTPBackend) doJSON(ctx context.Context, scope core.GitHubScope, method, path string, body any, want int, out any) error {
 	token, err := b.tokens.Token(ctx, scope)
 	if err != nil {
-		return fmt.Errorf("%w: %w", errTokenUnavailable, err)
+		return &tokenError{err}
 	}
 	if strings.TrimSpace(token) == "" {
-		return errors.New("github token source returned an empty token")
+		return fmt.Errorf("%w: github token source returned an empty token", errTokenUnavailable)
 	}
 	var rd io.Reader
 	if body != nil {
@@ -237,6 +245,7 @@ func (b *HTTPBackend) doJSON(ctx context.Context, scope core.GitHubScope, method
 		return fmt.Errorf("github request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	b.quotas.observe(scope, resp.Header, time.Now())
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrNotFound
 	}
@@ -244,7 +253,7 @@ func (b *HTTPBackend) doJSON(ctx context.Context, scope core.GitHubScope, method
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		return &appHTTPError{
 			status: resp.StatusCode, headers: resp.Header,
-			message: fmt.Sprintf("github api %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeErrorBody(raw, token)),
+			message: fmt.Sprintf("github api %s %s returned %d: %s", method, path, resp.StatusCode, errorBody(resp.StatusCode, raw, token)),
 		}
 	}
 	if out == nil {
@@ -268,6 +277,16 @@ func (b *HTTPBackend) jitPath(s core.GitHubScope) string {
 }
 func (b *HTTPBackend) runnerPath(s core.GitHubScope, id int64) string {
 	return b.scopeBasePath(s) + "/actions/runners/" + strconv.FormatInt(id, 10)
+}
+
+// errorBody is the part of an unexpected response that may go into an error.
+// A success body is the resource itself, which can be a token or a JIT
+// configuration, so only the status of an unexpected one is reported.
+func errorBody(status int, raw []byte, secrets ...string) string {
+	if status >= 200 && status < 300 {
+		return "unexpected success status, response body omitted"
+	}
+	return sanitizeErrorBody(raw, secrets...)
 }
 func sanitizeErrorBody(raw []byte, secrets ...string) string {
 	text := strings.TrimSpace(string(raw))

@@ -55,6 +55,9 @@ SCENARIOS = {
     "host-lost": Scenario("agent", "kill the agent and the runner in the middle of a job, start the agent again; "
                                    "the job must fail and nothing may be left", 1, 600, 1800, 1200),
 }
+HISTORY_OFFSET_LIMIT = 100000  # the largest offset the history API accepts
+LIST_PAGE_LIMIT = 100  # 10,000 items, GitHub's limit of runners for one repository
+say = dev_ci.say  # a closed terminal must not stop the drill from starting the container again
 ERRORS = (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError)
 
 
@@ -62,16 +65,12 @@ class TimedOut(ValueError):
     pass
 
 
+class Refused(ValueError):
+    pass
+
+
 class Untested(Exception):
     """The jobs never reached the state that the scenario is about."""
-
-
-def say(*text):
-    """Print, but never let a closed terminal stop the drill from starting the container again."""
-    try:
-        print(*text, flush=True)
-    except OSError:
-        pass
 
 
 def describe(error):
@@ -79,11 +78,11 @@ def describe(error):
         return f"{error.cmd[0]} failed with exit status {error.returncode}"
     if isinstance(error, subprocess.TimeoutExpired):
         return f"{error.cmd[0]} did not finish in {error.timeout} seconds"
-    return f"{type(error).__name__}: {error}" if isinstance(error, (KeyError, TypeError)) else str(error) or type(error).__name__
+    return f"{type(error).__name__}: {error}" if isinstance(error, (KeyError, TypeError, AttributeError)) else str(error) or type(error).__name__
 
 
-def docker(*args):
-    return subprocess.run(["docker", *args], text=True, stdout=subprocess.PIPE, check=True, timeout=90).stdout.strip()
+def docker(*args, **options):
+    return subprocess.run(["docker", *args], text=True, stdout=subprocess.PIPE, check=True, timeout=90, **options).stdout.strip()
 
 
 def verified_daemon():
@@ -150,20 +149,25 @@ def cancel_quietly(repo, run):
 
 
 def start_again(outer, target, command):
-    """Start the container, retrying once. Return the problem instead of raising
-    it, so that it cannot hide the error that ended the drill."""
-    interrupt = None
+    """Restart the container, retrying once. Return the problem instead of raising
+    it, so that it cannot hide the error that ended the drill.
+
+    restart, unlike start, waits for a stop that is still under way. docker gets
+    its own session so that Ctrl+C does not reach it.
+    """
     for _ in range(2):
         try:
-            docker("exec", outer, "docker", "start", target)
+            docker("exec", outer, "docker", "restart", target, start_new_session=True)
+            found = json.loads(docker("exec", outer, "docker", "inspect", "--type", "container", target,
+                                      start_new_session=True))[0]
+            if not found["State"]["Running"]:
+                raise ValueError("it is not running")
             say(f"started {target[:12]}")
-            return interrupt
-        except (OSError, subprocess.SubprocessError) as error:
-            say(f"Could not start {target[:12]}: {error}")
-        except KeyboardInterrupt as error:
-            interrupt = error
+            return None
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError) as error:
+            say(f"Could not start {target[:12]}: {describe(error)}")
     say(f"{target[:12]} IS STILL STOPPED. Start it with: {command}")
-    return ValueError(f"The container is still stopped. Start it with: {command}")
+    return f"The container is still stopped. Start it with: {command}"
 
 
 def control_get(outer, control, path):
@@ -174,32 +178,40 @@ def control_get(outer, control, path):
         """, "get", path))
 
 
+def timeless(worker):
+    created = worker["createdAt"]
+    return not created or created.startswith("0001-")  # Go's zero time
+
+
 def workers_since(outer, control, started):
     """Every worker created since started, including those that never got a job."""
     found = []
-    for offset in range(0, 1000, 100):
+    for offset in range(0, HISTORY_OFFSET_LIMIT + 1, 100):
         page = control_get(outer, control, f"/api/v1/workers/history?limit=100&offset={offset}&excludeDiagnostics=true")
-        found += [worker for worker in page["items"] or [] if worker["createdAt"][:19] >= started]
+        found += [worker for worker in page["items"] or [] if timeless(worker) or worker["createdAt"][:19] >= started]
         if not page["hasMore"]:
-            break
-    return found
+            return found
+    raise ValueError("The worker history has more records than its API can page through.")
 
 
-def leftovers(workers):
+def leftovers(workers, repository):
     """What RunnerHub has not confirmed as removed."""
     bad = []
     for worker in workers:
         outcome = worker.get("cleanupOutcome")
         # A worker that was given up before it had a container or a job has nothing to confirm.
         never_created = not outcome and not worker.get("jobId") and not worker.get("unconfirmedCreate")
+        if timeless(worker):
+            bad.append(f"{worker.get('id')} has no creation time, so it may be this drill's")
         if worker.get("state") != "deleted" or worker.get("hostLostAt"):
-            bad.append(f"{worker['id']} is {worker.get('state')}{', host lost' if worker.get('hostLostAt') else ''}")
+            bad.append(f"{worker.get('id')} is {worker.get('state')}{', host lost' if worker.get('hostLostAt') else ''}")
         elif outcome not in ("removed", "already-gone") and not never_created:
-            bad.append(f"{worker['id']} has cleanup outcome {outcome or 'none'}")
+            bad.append(f"{worker.get('id')} has cleanup outcome {outcome or 'none'}")
         if worker.get("githubRunnerId") and not worker.get("githubDeregistered"):
-            bad.append(f"{worker['id']} may still be registered on GitHub")
-        if not (worker.get("scope") or {}).get("repository"):
-            bad.append(f"{worker['id']} is not registered with the repository, so its runner cannot be checked on GitHub")
+            bad.append(f"{worker.get('id')} may still be registered on GitHub")
+        scope = worker.get("scope") or {}
+        if f"{scope.get('owner')}/{scope.get('repository')}".lower() != repository.lower():
+            bad.append(f"{worker.get('id')} is not registered with the repository, so its runner cannot be checked on GitHub")
     return bad
 
 
@@ -242,12 +254,17 @@ def queue_to_start(jobs):
 
 def list_all(path, key):
     found = []
-    for page in range(1, 11):
+    for page in range(1, LIST_PAGE_LIMIT + 1):
         data = dev_ci.read(f"{path}?per_page=100&page={page}")
+        if not data[key] and len(found) < data["total_count"]:
+            time.sleep(5)
+            data = dev_ci.read(f"{path}?per_page=100&page={page}")
+            if not data[key] and len(found) < data["total_count"]:
+                raise ValueError(f"GitHub listed {len(found)} of {data['total_count']} {key}.")
         found += data[key]
         if not data[key] or len(found) >= data["total_count"]:
-            break
-    return found
+            return found
+    raise ValueError(f"GitHub lists more {key} than the drill reads.")
 
 
 def registrations(repo):
@@ -256,15 +273,19 @@ def registrations(repo):
 
 
 def drill(scenario, repository, outer, target, control, branch, args):
-    """Run one scenario. Return its result and the records behind it.
+    """Run one scenario. Return its result, the records behind it and whether
+    it was interrupted.
 
-    Once something has changed, an error becomes a problem in the result. Only
-    an interrupt ends the drill early.
+    After the first refusal check, an error or an interrupt becomes a problem in
+    the result, so that there is always a verdict to write.
     """
     repo, plan = f"repos/{repository}", SCENARIOS[scenario]
     workflow = Path(DRILL_WORKFLOW if plan.jobs else dev_ci.WORKFLOW).name
     began, started = time.monotonic(), dt.datetime.now(dt.timezone.utc).isoformat()[:19]
     run, active, problems, untested = None, [], [], []
+    found, workers, unread = [], [], "not read"
+    registered, works, cancelled, judging, stopped_by_signal = None, True, False, False, False
+    ended, queued_with_runner = None, set()
     before = scenario.endswith("-queued")
     want = {"cancel": "cancelled", "host-lost": "lost"}.get(scenario, "success")
 
@@ -279,8 +300,15 @@ def drill(scenario, repository, outer, target, control, branch, args):
             raise ValueError("GitHub returned no run ID. Check Actions before trying again.")
         say(f"Dispatched https://github.com/{repository}/actions/runs/{run}")
 
+    def queued(job):
+        """Whether the job still waits for a runner. GitHub can name one before the job starts."""
+        return job["status"] not in ("in_progress", "completed") and not job["runner_name"]
+
     def jobs():
-        return list_all(f"{repo}/actions/runs/{run}/jobs", "jobs")
+        listed = list_all(f"{repo}/actions/runs/{run}/jobs", "jobs")
+        queued_with_runner.update(str(job.get("name")) for job in listed
+                                  if job.get("status") == "queued" and job.get("runner_name"))
+        return listed
 
     def completed():
         return dev_ci.read(f"{repo}/actions/runs/{run}")["status"] == "completed"
@@ -290,16 +318,18 @@ def drill(scenario, repository, outer, target, control, branch, args):
         nonlocal active
         found = jobs()
         active = [job for job in found if job["status"] == "in_progress" and job["runner_name"]]
-        waiting = [job for job in found if job["status"] not in ("in_progress", "completed")]
-        if len(found) == args.jobs and not waiting and (args.jobs > 1 or not active):
-            raise Untested("The jobs finished before the drill could act." if not active else
-                           "No job was left waiting for a runner. Use more --jobs than the pool can hold.")
+        waiting = [job for job in found if queued(job)]
+        if len(found) == args.jobs:
+            if all(job["status"] == "completed" for job in found):
+                raise Untested("The jobs finished before the drill could act.")
+            if args.jobs > 1 and not waiting:
+                raise Untested("No job was left waiting for a runner. Use more --jobs than the pool can hold.")
         return active and (args.jobs == 1 or waiting)
 
     def outage():
         """Stop the target, wait and start it again. Return whether it runs again."""
         victim = verified_runner(outer, active[0]["runner_name"]) if scenario == "host-lost" else None
-        restore = f"docker exec {outer} docker start {target}"
+        restore = f"docker exec {outer} docker restart {target}"
         say(f"If this script is killed, start the container again with: {restore}")
         try:
             docker("exec", outer, "docker", "stop" if before or plan.service == "control" else "kill", target)
@@ -312,65 +342,32 @@ def drill(scenario, repository, outer, target, control, branch, args):
             time.sleep(args.hold)
             if before and completed():
                 raise ValueError("The job finished while the dev instance could not run it. Another runner serves this repository.")
-            if scenario == "control-running" and not any(job["status"] not in ("in_progress", "completed") for job in jobs()):
+            if scenario == "control-running" and not any(queued(job) for job in jobs()):
                 # Runners that existed before the outage may have taken every job.
                 untested.append("No job was still queued while the control plane was down. Use more --jobs.")
             if scenario == "agent-running" and completed():
                 untested.append("The job ended while the agent was down. Use a longer --job-seconds.")
-        except ERRORS as error:
+        except Exception as error:
             problems.append(describe(error))
         finally:
-            stuck = start_again(outer, target, restore)
-        if isinstance(stuck, KeyboardInterrupt):
-            raise stuck
-        if stuck:
-            problems.append(str(stuck))
+            try:
+                stuck, cut_short = start_again(outer, target, restore), False
+            except KeyboardInterrupt:
+                # Only the first signal raises, so nothing can cut this one short.
+                stuck, cut_short = start_again(outer, target, restore), True
+            if stuck:
+                problems.append(stuck)  # recorded even if an interrupt is on its way
+        if cut_short:
+            raise KeyboardInterrupt
         return not stuck
 
-    # Check ownership again right before the first change.
-    if (verified_daemon() != outer or verified_target(outer, "control") != control
-            or target and verified_target(outer, plan.service) != target):
-        raise ValueError("The dev instance changed since it was checked. Refusing.")
-    registered = registrations(repo)
-    works, cancelled = True, False
-    try:
+    def judged(what, check, default):
+        """A record that cannot be read is a problem, never a reason to lose the result."""
         try:
-            if not before:
-                dispatch()
-            if scenario == "listener-running":
-                wait("a runner container", 180, lambda: runners(outer))
-            elif scenario != "burst" and not before:
-                wait("jobs to run" + (" and others to queue" if args.jobs > 1 else ""), 300, in_position, 5)
-            if scenario == "cancel":
-                dev_ci.api(f"{repo}/actions/runs/{run}/cancel", {})
-                cancelled = True
-                say("cancel: requested")
-            if target:
-                works = outage()
-        except Untested as reason:
-            untested.append(str(reason))  # Nothing was stopped or cancelled. Let the jobs finish.
-            want = "success"
-        if not problems and plan.jobs:
-            wait("the run to complete", args.timeout, completed, 5)
-        elif not problems and dev_ci.watch(repo, run, args.timeout, outer):
-            problems.append("The job did not succeed.")
-    except ERRORS as error:
-        problems.append(describe(error))
-    except KeyboardInterrupt:
-        if run and plan.jobs:
-            cancel_quietly(repo, run)
-        raise
-    if problems and run and plan.jobs:
-        cancel_quietly(repo, run)
-    ended = time.monotonic()
-
-    found, workers, unread = [], [], "not read"
-    if run:
-        try:
-            found = jobs()
-        except ERRORS as error:
-            problems.append(f"Could not list the jobs: {describe(error)}")
-    broken = bool(problems)
+            return check()
+        except Exception as error:
+            problems.append(f"Could not judge {what}: {describe(error)}")
+            return default
 
     def settled():
         """Read RunnerHub's and GitHub's records. True once nothing is left and every outcome is recorded."""
@@ -380,55 +377,140 @@ def drill(scenario, repository, outer, target, control, branch, args):
         except ERRORS as error:
             unread = describe(error)
             return False
-        if leftovers(workers) or not broken and job_problems(found, workers, want):
+        if leftovers(workers, repository) or not broken and job_problems(found, workers, want):
             return False
         try:
             return not registrations(repo).keys() - registered.keys()
         except ERRORS:
             return False  # Reported by the last reading below.
 
-    # A stopped container cannot clean up, so do not wait for it. What is still
-    # wrong after the wait is judged below.
-    for what, seconds, ready in (("runner containers to be removed", 180, lambda: not runners(outer)),
-                                 ("workers to be cleaned up", plan.settle, settled)):
+    try:
         try:
-            wait(what, seconds if works else 0, ready, 5)
-        except TimedOut as error:
-            say(str(error))
-        except ERRORS as error:
-            problems.append(f"{what}: {describe(error)}")
-    try:
-        problems += [f"runner container {each[:12]} is left" for each in runners(outer)]
-    except ERRORS as error:
-        problems.append(f"Could not list runner containers: {describe(error)}")
-    try:
-        left = registrations(repo)
-        problems += [f"GitHub still lists runner {left[each]}" for each in sorted(left.keys() - registered.keys())]
-    except ERRORS as error:
-        problems.append(f"Could not list the repository's runners: {describe(error)}")
-    if unread:
-        problems.append(f"Could not read RunnerHub's worker history: {unread}")
-    problems += job_problems(found, workers, want) + leftovers(workers)
-    if len(found) != max(args.jobs, 1):
-        problems.append(f"GitHub lists {len(found)} of {max(args.jobs, 1)} jobs")
-    if cancelled and all(job["conclusion"] == "success" for job in found):
-        problems.append("no job was cancelled")
-    if cancelled and len(workers) >= len(found):
-        untested.append("Every job already had a runner when the run was cancelled. Use more --jobs than the pool can hold.")
+            # Check ownership again right before the first change.
+            try:
+                same = (verified_daemon() == outer and verified_target(outer, "control") == control
+                        and (not target or verified_target(outer, plan.service) == target))
+            except ERRORS as error:
+                raise Refused(describe(error)) from None
+            if not same:
+                raise Refused("The dev instance changed since it was checked. Refusing.")
+            registered = registrations(repo)
+            try:
+                try:
+                    if not before:
+                        dispatch()
+                    if scenario == "listener-running":
+                        wait("a runner container", 180, lambda: runners(outer))
+                    elif scenario != "burst" and not before:
+                        wait("jobs to run" + (" and others to queue" if args.jobs > 1 else ""), 300, in_position, 5)
+                    if scenario == "cancel":
+                        dev_ci.api(f"{repo}/actions/runs/{run}/cancel", {})
+                        cancelled = True
+                        say("cancel: requested")
+                    if target:
+                        works = outage()
+                except Untested as reason:
+                    untested.append(str(reason))  # Nothing was stopped or cancelled. Let the jobs finish.
+                    want = "success"
+                if not problems and plan.jobs:
+                    wait("the run to complete", args.timeout, completed, 5)
+                elif not problems and dev_ci.watch(repo, run, args.timeout, outer):
+                    problems.append("The job did not succeed.")
+            except Exception as error:
+                problems.append(describe(error))
+            if problems and run and plan.jobs:
+                cancel_quietly(repo, run)
+            ended = time.monotonic()
+
+            if run:
+                try:
+                    found = jobs()
+                except Exception as error:
+                    problems.append(f"Could not list the jobs: {describe(error)}")
+            broken = bool(problems)
+
+            # A stopped container cannot clean up, so do not wait for it. What is still
+            # wrong after the wait is judged below.
+            for what, seconds, ready in (("runner containers to be removed", 180, lambda: not runners(outer)),
+                                         ("workers to be cleaned up", plan.settle, settled)):
+                try:
+                    wait(what, seconds if works else 0, ready, 5)
+                except TimedOut as error:
+                    say(str(error))
+                except Exception as error:
+                    problems.append(f"{what}: {describe(error)}")
+            try:
+                problems += [f"runner container {each[:12]} is left" for each in runners(outer)]
+            except Exception as error:
+                problems.append(f"Could not list runner containers: {describe(error)}")
+            try:
+                left = registrations(repo)
+                problems += [f"GitHub still lists runner {left[each]}" for each in sorted(left.keys() - registered.keys())]
+            except Exception as error:
+                problems.append(f"Could not list the repository's runners: {describe(error)}")
+            judging = True
+            ignore_signals()  # Nothing slow is left, so nothing may stop the result from being written.
+        except Refused:
+            raise
+        except Exception as error:
+            problems.append(f"The drill could not finish: {describe(error)}")
+            if run and plan.jobs:
+                cancel_quietly(repo, run)
+            ignore_signals()
+    except KeyboardInterrupt:
+        ignore_signals()
+        stopped_by_signal = True
+        problems.append("The drill was interrupted before it could judge the jobs and the cleanup.")
+        if run and plan.jobs:
+            cancel_quietly(repo, run)
+
+    if judging:
+        if unread:
+            problems.append(f"Could not read RunnerHub's worker history: {unread}")
+        problems += judged("the jobs", lambda: job_problems(found, workers, want), [])
+        problems += judged("the workers", lambda: leftovers(workers, repository), [])
+        if len(found) != max(args.jobs, 1):
+            problems.append(f"GitHub lists {len(found)} of {max(args.jobs, 1)} jobs")
+        if cancelled and judged("the cancel", lambda: all(job["conclusion"] == "success" for job in found), False):
+            problems.append("no job was cancelled")
+        if cancelled and len(workers) >= len(found):
+            untested.append("Every job already had a runner when the run was cancelled. Use more --jobs than the pool can hold.")
+    conclusions = judged("the conclusions", lambda: {
+        each: sum(str(job["conclusion"]) == each for job in found)
+        for each in sorted({str(job["conclusion"]) for job in found})}, {})
+    waits = judged("the queue-to-start times", lambda: queue_to_start(found), {})
+    finished = time.monotonic()
     result = {
         "scenario": scenario, "verdict": "fail" if problems else "incomplete" if untested else "pass",
         "problems": problems, "untested": untested, "run": run,
         "startedAt": started + "Z", "jobs": len(found), "workers": len(workers),
-        "conclusions": {each: sum(str(job["conclusion"]) == each for job in found)
-                        for each in sorted({str(job["conclusion"]) for job in found})},
-        "queueToStartSeconds": queue_to_start(found),
-        "runSeconds": round(ended - began), "cleanupSeconds": round(time.monotonic() - ended),
+        "conclusions": conclusions, "queueToStartSeconds": waits,
+        "queuedWithRunner": sorted(queued_with_runner),
+        "runSeconds": round((ended or finished) - began), "cleanupSeconds": round(finished - (ended or finished)),
     }
-    return result, found, workers
+    return result, found, workers, stopped_by_signal
+
+
+signalled = False
 
 
 def interrupted(*_):
-    raise KeyboardInterrupt  # so these signals also start the stopped container again
+    """Start the stopped container again and write the result, for the first
+    signal only: a second one must not cut either short."""
+    global signalled
+    if not signalled:
+        signalled = True
+        raise KeyboardInterrupt
+
+
+def ignore_signals():
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, signal.SIG_IGN)
+
+
+def save(path, result, jobs=(), workers=()):
+    with open(path, "w", encoding="utf-8") as output:
+        json.dump({"result": result, "jobs": list(jobs), "items": list(workers)}, output, indent=2)
 
 
 def main(argv=None):
@@ -488,18 +570,31 @@ def main(argv=None):
         if not args.apply:
             say("Dry run: nothing was dispatched or stopped. Add --apply to run it.")
             return 0
+        global signalled
+        signalled = False
         signal.signal(signal.SIGTERM, interrupted)
-        if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup keeps the drill running
-            signal.signal(signal.SIGHUP, interrupted)
-        result, jobs, workers = drill(args.scenario, args.repository, outer, target, control, branch, args)
+        for number in (signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(number) != signal.SIG_IGN:  # nohup keeps the drill running
+                signal.signal(number, interrupted)
+        if args.out:
+            # Fails before any change if the file cannot be written, and replaces
+            # an earlier drill's verdict in case this one is killed.
+            save(args.out, {"scenario": args.scenario, "verdict": "fail", "problems": ["The drill did not finish."]})
+        result, jobs, workers, stopped_by_signal = drill(
+            args.scenario, args.repository, outer, target, control, branch, args)
+    if args.out:
+        try:
+            save(args.out, result, jobs, workers)
+        except (OSError, TypeError, ValueError) as error:
+            result["verdict"] = "fail"
+            result["problems"].append(f"Could not write {args.out}: {error}")
     # One line, so results can be collected from saved output.
     say("DRILL_RESULT " + json.dumps(result, separators=(",", ":")))
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as output:
-            json.dump({"result": result, "jobs": jobs, "items": workers}, output, indent=2)
     say(f"{args.scenario}: {result['verdict'].upper()}")
     for reason in result["problems"] + result["untested"]:
         say(f"- {reason}")
+    if stopped_by_signal:
+        raise KeyboardInterrupt
     return {"pass": 0, "fail": 1, "incomplete": 3}[result["verdict"]]
 
 

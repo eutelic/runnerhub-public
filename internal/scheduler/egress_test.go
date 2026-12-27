@@ -17,19 +17,23 @@ func TestInternetOnlyPoolNeedsVerifiedHost(t *testing.T) {
 	pool := core.RunnerPool{ID: "p", Isolation: core.IsolationContainerTrusted, MaxConcurrency: 4,
 		Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30}}
 	verified := map[string]string{core.EgressInternetOnlyTag: "true"}
+	noNetwork := map[string]string{core.EgressInternetOnlyTag: "true", core.WorkerNetworkUnavailableTag: "pools_full"}
 	for name, tc := range map[string]struct {
 		policy string
 		host   core.Host
 		want   string
 	}{
-		"open pool on an old agent":      {"", host("docker", nil), ""},
-		"explicitly open pool":           {core.EgressOpen, host("docker", nil), ""},
-		"verified host":                  {core.EgressInternetOnly, host("docker", verified), ""},
-		"old agent with an operator tag": {core.EgressInternetOnly, host("docker", nil), "update the agent"},
-		"unsupported host":               {core.EgressInternetOnly, host("docker", map[string]string{core.EgressUnavailableReasonTag: "iptables_not_found_on_host"}), "iptables_not_found_on_host"},
-		"not checked yet":                {core.EgressInternetOnly, host("docker", map[string]string{core.EgressUnavailableReasonTag: core.EgressNotChecked}), "not verified the internet-only egress policy yet"},
-		"other provider":                 {core.EgressInternetOnly, host("truenas", verified), "requires a Docker host"},
-		"unknown policy":                 {"future", host("docker", verified), "cannot enforce the future"},
+		"open pool on an old agent":       {"", host("docker", nil), ""},
+		"explicitly open pool":            {core.EgressOpen, host("docker", nil), ""},
+		"verified host":                   {core.EgressInternetOnly, host("docker", verified), ""},
+		"old agent with an operator tag":  {core.EgressInternetOnly, host("docker", nil), "update the agent"},
+		"unsupported host":                {core.EgressInternetOnly, host("docker", map[string]string{core.EgressUnavailableReasonTag: "iptables_not_found_on_host"}), "iptables_not_found_on_host"},
+		"not checked yet":                 {core.EgressInternetOnly, host("docker", map[string]string{core.EgressUnavailableReasonTag: core.EgressNotChecked}), "not verified the internet-only egress policy yet"},
+		"other provider":                  {core.EgressInternetOnly, host("truenas", verified), "requires a Docker host"},
+		"open pool, no free network":      {"", host("docker", noNetwork), "cannot give an isolated worker its own Docker network (pools_full)"},
+		"restricted pool has its own tag": {core.EgressInternetOnly, host("docker", noNetwork), ""},
+		"no free network, not Docker":     {"", host("truenas", noNetwork), ""},
+		"unknown policy":                  {"future", host("docker", verified), "cannot enforce the future"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := pool

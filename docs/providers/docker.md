@@ -65,7 +65,7 @@ RUNNERHUB_DOCKER_REGISTRY_MIRROR_MAX_GIB=20      # default
 **Who benefits.** Docker Hub images pulled by a DinD worker's private daemon: `services:`, `container:`, Docker actions, `docker pull` and `docker build` base images. Nothing else can use it:
 
 - `container-trusted` workers have no Docker daemon, so they pull no images.
-- Workers with the [`internet-only`](#network-profiles) profile do not use it, because their firewall rules block the mirror's address. They use `mirror.gcr.io`, then Docker Hub.
+- Workers with a bridge of their own cannot reach it: those with the [`internet-only`](#network-profiles) profile, and all workers when [jobs are isolated from each other](#isolating-jobs-from-each-other). They use `mirror.gcr.io`, then Docker Hub.
 - The agent's own pulls go through the host's Docker daemon, whose mirrors are set in the host's `daemon.json`. RunnerHub does not change that file. The default runner image is on `ghcr.io`, which Docker's mirror setting does not cover, and it is pinned by digest, so it is downloaded once per host anyway.
 - Images from `ghcr.io`, `quay.io` and other registries are pulled directly, as before.
 
@@ -171,7 +171,7 @@ Each Docker pool has a network profile. An admin sets it as **Network access** o
 
 | `egressPolicy` | A job can reach |
 | --- | --- |
-| `open` (default) | Everything the Docker host can reach, including the LAN |
+| `open` (default) | Everything the Docker host can reach, including the LAN, and [other jobs' containers](#isolating-jobs-from-each-other) on that host |
 | `internet-only` | Public IPv4 addresses, plus the pool's `egressAllow` list |
 
 ```json
@@ -182,9 +182,52 @@ Send this to `PATCH /api/v1/pools/{id}/resources`. An entry is an IPv4 address o
 
 Only an exact `address:port` entry can open the Docker host itself, including ports published on it. A broader entry such as `192.168.1.0/24`, or an address without a port, does not include the host's own addresses. If the control plane or another service on the host must be reachable, list it as `192.168.1.10:8080`.
 
+An operator cannot create a pool that gives a repository more access than one of its restricted pools; RunnerHub answers `403` and names that pool. Ask an admin to create it.
+
 A changed profile applies to newly created runners. When it becomes stricter, the listener also replaces the pool's idle runners that have the looser one. It first removes them from GitHub, which refuses if a runner has a job. Busy runners keep their profile until the job ends. This needs a `runnerhub-scaleset` image of the same release as the control plane: an older listener leaves the idle runners in place, and the pool's row in the dashboard keeps showing how many there are.
 
 There is no "no network" profile, because a runner has to reach GitHub to receive its job. [Network access of Docker jobs](../SECURITY.md#network-access-of-docker-jobs) lists what `internet-only` blocks and what it cannot protect against.
+
+### Isolating jobs from each other
+
+Workers with the `open` profile share Docker's default bridge, so a job can connect to ports that other jobs open on the same host. To prevent that, set this in the agent's environment and restart the agent:
+
+```yaml
+RUNNERHUB_DOCKER_ISOLATE_WORKERS: "true"
+```
+
+Every new worker then gets a bridge network of its own, named `runnerhub-worker-*`. Docker's own rules block traffic between bridges; RunnerHub adds none. The internet, the LAN and the host stay reachable. Workers that are already running stay on the shared bridge until their job ends, so drain the host first if that matters. `internet-only` workers always have their own bridge.
+
+It is off by default because it changes how jobs are connected:
+
+- **Number of workers:** each worker needs a network from Docker's address pools. The default pools have room for about 29 isolated workers per host, minus one for every other network on it, such as those of Compose projects and `internet-only` workers. When none is left, creating a worker fails; it never falls back to the shared bridge. From its next heartbeat on, the host gets no more jobs that need a network, and its card says why. While that lasts, the agent tries to create a network and removes it again at once, first after 30 seconds and then less and less often, up to every four minutes. The host takes jobs again as soon as that works. For a moment, such a try can take the last free network from other software on the host. Running workers are not affected. Several jobs can still arrive together for the last free network; those that find none fail and their runners are replaced. [Make the pools larger](#larger-address-pools) if the host can run that many workers.
+- **Overlapping subnets:** Docker picks each subnet from its address pools and avoids only networks that the host has a route for. If your LAN has private subnets that the host reaches through its default gateway, [use a range that you do not use elsewhere](#larger-address-pools). Otherwise a worker's bridge can hide such a subnet while it exists.
+- **Registry mirror:** workers cannot reach the [local image cache](#local-registry-mirror), which is on the default bridge.
+- **IPv6:** the bridges are IPv4 only.
+- **Host firewall:** rules on the host that name `docker0` do not match these bridges.
+- **Docker must manage iptables**, which is its default. With `"iptables": false` nothing blocks traffic between bridges.
+
+The network is removed with its worker, also after you turn the setting off. The agent also looks every ten minutes for networks of its own whose worker is gone, whatever the setting, and removes them. That covers a network that Docker created late. If several agents use one Docker daemon, give each a different `RUNNERHUB_HOST_NAME`, because agents with the same name can remove each other's new networks.
+
+**Drain the host before you roll back** to an agent version without this setting. An older agent deletes a worker but leaves its network, which keeps using an address pool. A newer agent removes those leftovers when you upgrade again. To remove them by hand, run this on the drained host. It also matches unused networks of other RunnerHub agents on the same Docker daemon, so drain those hosts too:
+
+```bash
+docker network prune --filter label=io.runnerhub.worker-network
+```
+
+It can only remove networks with that label, which RunnerHub gives only to these networks, and only those without a running container.
+
+This has been tested with real workers on a disposable Docker 29 daemon, not on TrueNAS and not with real GitHub jobs.
+
+#### Larger address pools
+
+Add this to the Docker daemon's configuration, usually `/etc/docker/daemon.json`, and restart Docker. That can stop running containers, so drain the host first. Choose a range that is free in your network:
+
+```json
+{"default-address-pools": [{"base": "10.201.0.0/16", "size": 24}]}
+```
+
+This example gives 256 networks and replaces Docker's default pools. Networks that already exist keep their subnets. On TrueNAS, set **Address Pools** in the Apps settings instead.
 
 ### How `internet-only` is enforced
 
@@ -223,7 +266,8 @@ Until a check succeeds, restricted pools are not placed on that host. The host's
 | `iptables_rules_rejected`, `ip6tables_rules_rejected` | The host's iptables refused the rules. |
 | `no_pinned_helper_image` | Neither the runner image nor the DinD image is pinned by digest. |
 | `firewall_helper_failed` | The helper container did not run. See the agent log. |
-| `docker_address_pools_exhausted` | Docker has no free network for another restricted worker. The host is tried again after five minutes, or as soon as a restricted worker on it is removed. |
+| `docker_address_pools_exhausted` | Docker has no free network for another restricted worker. The agent tries to create a network every 30 seconds to four minutes and removes it again at once. The host is used again as soon as that works, or when one of the agent's own worker networks is removed. The agent log has Docker's error. |
+| `docker_test_network_name_taken` | A Docker network that is not RunnerHub's has the name of the agent's test network, so the agent can't tell whether a network is free. The agent log names it. Remove it. |
 | `worker_records_unreadable` | The agent cannot tell which restricted workers exist, because it can read neither their state directory nor Docker's network list. |
 
 ### DNS and other limits
@@ -231,7 +275,7 @@ Until a check succeeds, restricted pools are not placed on that host. The host's
 - **DNS:** restricted workers use `1.1.1.1` and `8.8.8.8`, because the host's resolver is usually on the LAN. Set `RUNNERHUB_EGRESS_DNS` on the agent to a comma-separated list of IPv4 addresses to change this. A resolver on a private address also needs an exact exception on each pool, such as `192.168.1.1:53`. A broader one such as `192.168.1.0/24` is not enough, because it leaves out the Docker host, which may be the resolver. Without the exact entry, the pool's runners are not created. The agent refuses to start with a loopback, link-local or multicast resolver.
 - **Search domains:** restricted workers do not get the host's DNS search domains, so use full names.
 - **Timeouts:** blocked connections are dropped, so a job sees a timeout, not a refusal.
-- **Number of workers:** each restricted worker uses one of Docker's address pools. Docker's defaults allow about 30 networks per host, including those of your other containers. Add `default-address-pools` to the Docker daemon configuration for more.
+- **Number of workers:** each restricted worker needs a network from Docker's address pools. The default pools allow about 30 networks per host, including those of your other containers. For more, [make them larger](#larger-address-pools).
 
 ## Publisher runners
 
@@ -245,12 +289,13 @@ The publisher pool is always created with `container-dind`, a private Docker dae
 
 A registered idle publisher still occupies its full host reservation while it waits for an assignment. The scale-set listener queues excess idle runners for cleanup when GitHub demand and the pool's warm target allow it. It first removes the runner from GitHub, which refuses if the runner has a job, and only then stops the worker. On job completion or provider exit, a terminal worker leaves the pool concurrency count. Its host reservation lasts until the agent confirms provider deletion, including DinD sidecar cleanup. A failed GitHub deregistration is recorded by reconciliation and the provider cleanup can still proceed.
 
-Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support:
+Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support. With Docker Compose, set this in `deploy/docker/.env`:
 
-```yaml
-x-runnerhub-config:
-  allow-privileged-workers: "true"
+```dotenv
+RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true
 ```
+
+In the TrueNAS template (`deploy/truenas/compose.yaml`), set `allow-privileged-workers: "true"` under `x-runnerhub-config` instead.
 
 This setting permits creation of publisher pools; it does not make ordinary `runnerhub` workers privileged. Disabling a publisher pool removes it from dynamic scale-set configuration, stops its listener, and leaves the standard repository runner unchanged.
 
@@ -291,7 +336,7 @@ From the repository root:
 bash scripts/init-docker-env.sh
 ```
 
-Fill in the GitHub App client ID, installation ID, absolute PEM path, and repository URL in `deploy/docker/.env`, then run:
+Fill in the GitHub App ID, client ID, App slug, installation ID, absolute PEM path, and repository URL in `deploy/docker/.env`, then run:
 
 ```bash
 bash scripts/start-docker.sh
@@ -299,7 +344,7 @@ bash scripts/start-docker.sh
 
 The bootstrap starts control + agent, waits for the Docker host to become online, creates the repository-scoped pool, and then starts the scale-set listener. The control plane listens only on host loopback (`127.0.0.1:8080`) in this single-machine profile, so GitHub does not need inbound access to RunnerHub.
 
-The agent container mounts `/var/run/docker.sock` because the agent is trusted infrastructure that creates and deletes ephemeral worker containers. **The workflow worker containers do not receive the host Docker socket.** The agent also bind-mounts `/var/lib/runnerhub` at the same absolute path inside and outside the container; this is required because the host Docker daemon must resolve JIT/DinD bind paths created by the agent.
+The agent container mounts `/var/run/docker.sock` (in `deploy/docker/compose.yaml`, `RUNNERHUB_DOCKER_SOCKET_PATH` changes the host path) because the agent is trusted infrastructure that creates and deletes ephemeral worker containers. **The workflow worker containers do not receive the host Docker socket.** The agent also bind-mounts `/var/lib/runnerhub` at the same absolute path inside and outside the container; this is required because the host Docker daemon must resolve JIT/DinD bind paths created by the agent.
 
 Check the complete stack:
 

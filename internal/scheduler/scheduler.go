@@ -217,7 +217,7 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 	}
 	domains := map[string]*eligibleDomain{}
 	for _, h := range hosts {
-		if !schedulableHost(h) || !matchTags(h.Tags, pool.HostSelector) || !supportsIsolation(h, pool.Isolation) || specializedHostRejectionReason(h, pool) != "" {
+		if !schedulableHost(h) || heldRunnerReason(h, pool) != "" || !matchTags(h.Tags, pool.HostSelector) || !supportsIsolation(h, pool.Isolation) || specializedHostRejectionReason(h, pool) != "" {
 			continue
 		}
 		key := placementDomainKey(h)
@@ -443,6 +443,14 @@ func schedulableHost(h core.Host) bool {
 	return enabledHost(h) && h.Unavailable == nil
 }
 
+// heldRunnerReason applies only where the host supplies the runner.
+func heldRunnerReason(h core.Host, pool core.RunnerPool) string {
+	if core.RunnerImage(pool.Isolation, pool.Image) != "" {
+		return ""
+	}
+	return h.HeldRunners[pool.Isolation]
+}
+
 // enabledHost ignores the host's schedule and maintenance window.
 func enabledHost(h core.Host) bool {
 	return h.State == core.HostOnline && !h.SchedulingDisabled && !h.LostCleanupFull()
@@ -457,6 +465,9 @@ func hostRejectionReasonWithCapacity(h core.Host, pool core.RunnerPool, used, ca
 	}
 	if h.Unavailable != nil {
 		return h.Unavailable.Reason
+	}
+	if reason := heldRunnerReason(h, pool); reason != "" {
+		return reason
 	}
 	// A disk-only reservation becomes zero on trusted tmpfs workers. Such a
 	// worker would consume no accounted resources and permit unbounded admission.
@@ -536,6 +547,11 @@ func specializedHostRejectionReason(h core.Host, pool core.RunnerPool) string {
 	}
 	if reason := egressRejectionReason(h, pool); reason != "" {
 		return reason
+	}
+	// An agent sets this only while it isolates workers, so every open worker
+	// needs a network. Restricted ones have their own reason above.
+	if reason := h.SystemTags[core.WorkerNetworkUnavailableTag]; reason != "" && h.Provider == "docker" && !pool.RestrictsEgress() {
+		return "host cannot give an isolated worker its own Docker network (" + reason + ")"
 	}
 	if !core.IsAndroidEmulatorPool(pool) {
 		return ""

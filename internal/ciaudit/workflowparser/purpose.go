@@ -3,6 +3,7 @@ package workflowparser
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -10,6 +11,10 @@ import (
 )
 
 type WorkflowPurpose string
+
+// ErrUnclassifiable means that the workflow source itself is not usable, so the
+// same source fails again.
+var ErrUnclassifiable = errors.New("workflow source is not usable")
 
 const (
 	PurposeUnknown    WorkflowPurpose = "unknown"
@@ -60,19 +65,30 @@ func ClassifyWorkflow(source []byte) (WorkflowClassification, error) {
 // ClassifyWorkflowWithLocalActions resolves composites from a verified snapshot
 // of the default checkout used by the workflow.
 func ClassifyWorkflowWithLocalActions(source []byte, read LocalActionReader) (WorkflowClassification, error) {
+	return ClassifyWorkflowWithActions(source, ActionSources{Local: read})
+}
+
+// ClassifyWorkflowWithActions also resolves pinned composites and reusable
+// workflows of other repositories. It keeps failing closed: anything that
+// sources cannot resolve leaves the purpose unknown.
+func ClassifyWorkflowWithActions(source []byte, sources ActionSources) (WorkflowClassification, error) {
 	workflow, parseErrors := actionlint.Parse(source)
 	if len(parseErrors) > 0 || workflow == nil {
 		if len(parseErrors) > 0 {
-			return WorkflowClassification{}, fmt.Errorf("parse workflow for purpose: %s", parseErrors[0])
+			return WorkflowClassification{}, fmt.Errorf("parse workflow for purpose: %s: %w", parseErrors[0], ErrUnclassifiable)
 		}
-		return WorkflowClassification{}, errors.New("parse workflow for purpose: no syntax tree")
+		return WorkflowClassification{}, fmt.Errorf("parse workflow for purpose: no syntax tree: %w", ErrUnclassifiable)
 	}
 	if len(workflow.Jobs) == 0 {
-		return WorkflowClassification{}, errors.New("classify workflow purpose: no jobs")
+		return WorkflowClassification{}, fmt.Errorf("classify workflow purpose: no jobs: %w", ErrUnclassifiable)
 	}
 
-	resolver := compositeResolver{read: read}
+	resolver := compositeResolver{ActionSources: sources}
 	observed, evidence := workflowContext(workflow, source)
+	if observed.unknown {
+		// The workflow cannot be certified, so do not spend reads on it.
+		resolver.Pinned = nil
+	}
 	for _, job := range workflow.Jobs {
 		part, facts := resolver.classifyJob(job)
 		observed.merge(part)
@@ -154,7 +170,7 @@ func classifyPinnedWorkflowAction(exec *actionlint.ExecAction) (shellClassificat
 		result.unknown = true
 		return result, nil
 	}
-	uses := strings.ToLower(strings.TrimSpace(exec.Uses.Value))
+	uses := strings.ToLower(actionUses(exec))
 	at := strings.LastIndexByte(uses, '@')
 	if at < 0 || !isFullGitSHA(uses[at+1:]) {
 		result.unknown = true
@@ -210,6 +226,7 @@ func classifyPinnedWorkflowAction(exec *actionlint.ExecAction) (shellClassificat
 		// registry grants publish credentials to every later step, so a
 		// workflow using it stays unknown rather than ordinary validation.
 		result.unknown = true
+		result.unmodeled = true
 	}
 	return result, facts
 }
@@ -222,6 +239,10 @@ type shellClassification struct {
 	mutableSnapshot     bool
 	unknown             bool
 	compositeUnresolved bool
+	// checkedOut means a checkout ran, so the workspace may hold another commit.
+	checkedOut bool
+	// unmodeled marks one pinned action whose metadata may still explain it.
+	unmodeled bool
 }
 
 func (s *shellClassification) merge(other shellClassification) {
@@ -232,6 +253,7 @@ func (s *shellClassification) merge(other shellClassification) {
 	s.mutableSnapshot = s.mutableSnapshot || other.mutableSnapshot
 	s.unknown = s.unknown || other.unknown
 	s.compositeUnresolved = s.compositeUnresolved || other.compositeUnresolved
+	s.checkedOut = s.checkedOut || other.checkedOut
 }
 
 // classifyShellScript only trusts simple, single shell commands from a small
@@ -388,5 +410,19 @@ func ambiguousBuild(line string) bool {
 	if strings.HasPrefix(line, "make build") {
 		return line != "make build"
 	}
-	return strings.HasPrefix(line, "docker ") && (strings.ContainsAny(line, "'\"\t") || containsCommand(line, []string{"--push", "--output", " -o", "--cache-to"}))
+	return strings.HasPrefix(line, "docker ") && (strings.ContainsAny(line, "'\"\t") ||
+		containsCommand(line, []string{"--push", "--output", "--cache-to"}) || slices.ContainsFunc(strings.Fields(line), shortOutputOption))
+}
+
+// shortOutputOption finds -o, also behind other short options, as in -qo. The
+// options -f and -t take the rest of the word as their value.
+func shortOutputOption(word string) bool {
+	options, ok := strings.CutPrefix(word, "-")
+	if !ok || strings.HasPrefix(options, "-") {
+		return false
+	}
+	if value := strings.IndexAny(options, "ft"); value >= 0 {
+		options = options[:value]
+	}
+	return strings.Contains(options, "o")
 }

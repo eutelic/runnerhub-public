@@ -4,8 +4,13 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/eutelic/runnerhub/internal/core"
 )
@@ -184,6 +189,141 @@ func TestBrokerAndRESTJobHistory(t *testing.T) {
 		rows, err := st.ListWorkersByJobID(t.Context(), id, 10)
 		if err != nil || len(rows) != 1 || rows[0].ID != w.ID {
 			t.Fatalf("timeline for %q: %+v %v", id, rows, err)
+		}
+	}
+}
+
+// The search first compares the raw record text. That must never hide a worker
+// that the comparison of the single values would find.
+func TestHistoryFiltersFindEveryValue(t *testing.T) {
+	s, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	w := core.Worker{ID: "Worker-A1", RunnerName: "hub-Pool_7", Repository: "Acme/app.js", JobName: `Test "x" <b> & \d 100% é`,
+		FailureReason: "exit\tcode 1; it's done", JobID: "8842", GitHubJobID: "991177", WorkflowRunID: 555555555555, State: core.WorkerDeleted}
+	scoped := core.Worker{ID: "w2", Scope: core.GitHubScope{Owner: "Contoso", Repository: "Site"}, State: core.WorkerBusy}
+	for _, worker := range []core.Worker{w, scoped} {
+		if err := s.UpsertWorker(ctx, worker); err != nil {
+			t.Fatal(err)
+		}
+	}
+	find := func(q WorkerHistoryQuery, id string) {
+		t.Helper()
+		q.Limit = 10
+		page, err := s.QueryWorkerHistory(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != len(page.Items) || !slices.ContainsFunc(page.Items, func(w core.Worker) bool { return w.ID == id }) {
+			t.Errorf("%+v did not find %s: total %d", q, id, page.Total)
+		}
+	}
+	substrings := func(id string, values ...string) {
+		t.Helper()
+		for _, value := range values {
+			for i := range value {
+				for j := i + 1; j <= len(value); j++ {
+					if part := value[i:j]; utf8.ValidString(part) && strings.TrimSpace(part) != "" {
+						find(WorkerHistoryQuery{Search: part}, id)
+					}
+				}
+			}
+		}
+	}
+	substrings(w.ID, w.ID, w.RunnerName, w.Repository, w.JobName, w.FailureReason, w.JobID, w.GitHubJobID, "555555555555")
+	substrings(scoped.ID, "Contoso/Site")
+
+	for i, tc := range []struct {
+		worker  core.Worker
+		filters []string
+	}{
+		{core.Worker{State: core.WorkerDeleted, JobResult: "Success"}, []string{"succeeded", "completed", "success", "deleted", "DELETED"}},
+		{core.Worker{State: core.WorkerDeleted, JobResult: "succeeded"}, []string{"succeeded", "completed"}},
+		{core.Worker{State: core.WorkerDeleted, JobResult: "cancelled"}, []string{"canceled", "cancelled"}},
+		{core.Worker{State: core.WorkerDeleted, JobResult: "failure"}, []string{"failed", "failure"}},
+		{core.Worker{State: core.WorkerDeleted, FailureReason: "no space"}, []string{"failed"}},
+		{core.Worker{State: core.WorkerFailed}, []string{"failed"}},
+		{core.Worker{State: core.WorkerCleanupPending, JobResult: "idle-removed"}, []string{"cleanup_pending", "idle-removed"}},
+	} {
+		tc.worker.ID = fmt.Sprintf("state-%d", i)
+		if err := s.UpsertWorker(ctx, tc.worker); err != nil {
+			t.Fatal(err)
+		}
+		for _, state := range tc.filters {
+			find(WorkerHistoryQuery{State: state}, tc.worker.ID)
+		}
+	}
+}
+
+func TestHistorySearchPagesAndCounts(t *testing.T) {
+	s, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	for i := range 25 {
+		if err := s.UpsertWorker(ctx, core.Worker{ID: fmt.Sprintf("w-%02d", i), JobName: []string{"build", "test"}[i%2], State: core.WorkerDeleted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for offset := 0; offset < 20; offset += 5 {
+		page, err := s.QueryWorkerHistory(ctx, WorkerHistoryQuery{Limit: 5, Offset: offset, Search: "build"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 13 || page.HasMore != (offset+5 < 13) || page.Items == nil {
+			t.Fatalf("offset %d: %+v", offset, page)
+		}
+		for _, w := range page.Items {
+			got = append(got, w.ID)
+		}
+	}
+	var want []string
+	for i := 24; i >= 0; i -= 2 {
+		want = append(want, fmt.Sprintf("w-%02d", i))
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func TestWorkerPagesAndHostHistoryUseIndexes(t *testing.T) {
+	s, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for query, want := range map[string]struct {
+		index string
+		args  []any
+	}{
+		workersPageQuery:       {"SEARCH workers USING INDEX sqlite_autoindex_workers_1 (id>?)", []any{"", 10}},
+		poolWorkersPageQuery:   {"idx_workers_pool_history", []any{"", "p", 10}},
+		recentHostWorkersQuery: {"idx_workers_host_history", []any{"h", 10}},
+	} {
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+query, want.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(plan.String(), want.index) {
+			t.Errorf("%s\nplan: %s", query, plan.String())
 		}
 	}
 }

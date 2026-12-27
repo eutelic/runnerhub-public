@@ -11,13 +11,16 @@ import (
 // reports and dashboard agree without each evaluating schedules.
 func (s *SQLite) withAvailability(h core.Host) core.Host {
 	h.Unavailable = nil
-	if h.State == core.HostArchived || (h.AvailabilitySchedule == nil && h.MaintenanceWindow == nil) {
+	if h.State == core.HostArchived || (h.AvailabilitySchedule == nil && h.MaintenanceWindow == nil && h.Sleep == nil) {
 		return h
 	}
-	now := time.Now
-	if s.Now != nil {
-		now = s.Now
-	}
-	h.Unavailable = h.UnavailableAt(now())
+	h.Unavailable = h.UnavailableAt(s.clock())
 	return h
+}
+
+func (s *SQLite) clock() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }

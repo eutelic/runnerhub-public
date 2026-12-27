@@ -135,6 +135,10 @@ func TestTransientInspectFailureKeepsBusyWorkerRunning(t *testing.T) {
 	if got.FailureReason != "" || !got.FailedAt.IsZero() {
 		t.Fatalf("transient inspect failure recorded as worker failure: %+v", got)
 	}
+	// The agent is alive, but nobody saw the worker.
+	if got.AgentHeardAt.IsZero() || !got.ProviderSeenAt.IsZero() {
+		t.Fatalf("heard %v, seen %v; want only heard", got.AgentHeardAt, got.ProviderSeenAt)
+	}
 	if n := f.deletesQueued(); n != 0 {
 		t.Fatalf("queued %d delete commands for a running job", n)
 	}
@@ -166,7 +170,7 @@ func TestPersistentInspectFailureEventuallyFailsWorker(t *testing.T) {
 	if got.State != core.WorkerCleanupPending {
 		t.Fatalf("state=%s, want cleanup_pending after %d consecutive inspect failures", got.State, maxConsecutiveInspectFailures)
 	}
-	if !strings.Contains(got.FailureReason, "consecutive") || !strings.Contains(got.FailureReason, "Docker daemon") {
+	if !strings.Contains(got.FailureReason, "consecutive") || !strings.Contains(got.FailureReason, "could not reach Docker") {
 		t.Fatalf("failureReason=%q, want streak count and provider error", got.FailureReason)
 	}
 	if n := f.deletesQueued(); n != 1 {

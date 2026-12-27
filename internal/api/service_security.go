@@ -11,6 +11,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 // Discovery polls every ten seconds. Cache positive repository visibility
@@ -83,15 +84,64 @@ func (s *Service) inspectSecurity(ctx context.Context, p core.RunnerPool) (githu
 // rejects a nil catalog rather than treating the pool as unverified-but-safe.
 
 func (s *Service) checkAssignment(ctx context.Context, p core.RunnerPool, discovery bool) (githubrunner.PoolSecurityPosture, error) {
+	posture, err := s.inspectAssignment(ctx, p, discovery)
+	if err != nil || posture.Repository == nil {
+		return posture, err
+	}
+	other, err := s.restrictedByOther(ctx, p, posture.Repository.ID)
+	if other != "" {
+		posture.Safe = false
+		posture.Reasons = append(posture.Reasons, takenNameReason(other))
+	}
+	return posture, err
+}
+
+// inspectAssignment leaves out restricted pools of the repository, which
+// checkRepositoryPool compares itself.
+func (s *Service) inspectAssignment(ctx context.Context, p core.RunnerPool, discovery bool) (githubrunner.PoolSecurityPosture, error) {
 	catalog := s.Catalog
 	if catalog != nil && p.Scope.Kind == core.ScopeRepository {
 		catalog = visibilityCatalog{Catalog: catalog, s: s, discovery: discovery}
 	}
 	posture, err := githubrunner.InspectPoolSecurity(ctx, catalog, p)
 	if err != nil && p.Scope.Kind == core.ScopeOrganization {
-		return posture, orgRunnerAccessError(err)
+		err = orgRunnerAccessError(err)
 	}
-	return posture, err
+	return posture, s.hideSecurityError(p.ID, err)
+}
+
+// securityLogInterval limits how often one unchanged failure is logged: scale-set
+// listeners repeat the check every few seconds.
+const securityLogInterval = 10 * time.Minute
+
+type securityFailure struct {
+	reason string
+	logged time.Time
+}
+
+// hideSecurityError is publicerr.Hide that logs a pool's failure when its reason
+// changes, and otherwise once per securityLogInterval. The reason is compared,
+// not the error, because the error can hold a new port or request ID each time.
+func (s *Service) hideSecurityError(poolID string, err error) error {
+	s.securityFailuresMu.Lock()
+	defer s.securityFailuresMu.Unlock()
+	if err == nil {
+		delete(s.securityFailures, poolID)
+		return nil
+	}
+	reason := publicerr.Describe(err)
+	if reason == err.Error() {
+		return err
+	}
+	now := time.Now()
+	if last := s.securityFailures[poolID]; last.reason != reason || now.Sub(last.logged) >= securityLogInterval {
+		if s.securityFailures == nil || len(s.securityFailures) >= 1024 {
+			s.securityFailures = make(map[string]securityFailure)
+		}
+		s.securityFailures[poolID] = securityFailure{reason, now}
+		publicerr.Log("security check of pool "+poolID, err)
+	}
+	return publicerr.New(reason, err)
 }
 
 // Apply after validating the requested profile, including any selector.
@@ -125,8 +175,7 @@ func checkPoolBinding(p core.RunnerPool, pools []core.RunnerPool) error {
 	return nil
 }
 
-func (s *Service) checkPoolWrite(w http.ResponseWriter, r *http.Request, p core.RunnerPool) bool {
-	posture, err := s.inspectSecurity(r.Context(), p)
+func checkPoolWrite(w http.ResponseWriter, posture githubrunner.PoolSecurityPosture, err error) bool {
 	if err != nil {
 		problem(w, http.StatusBadGateway, err)
 		return false
@@ -155,7 +204,7 @@ func (s *Service) requireSafeSecurity(ctx context.Context, p core.RunnerPool, re
 	if p.Scope.Kind == core.ScopeOrganization {
 		pools, err := s.Store.ListPools(ctx)
 		if err != nil {
-			return err
+			return publicerr.Hide("security check of pool "+p.ID, err)
 		}
 		if err := s.checkOrganizationPool(p, pools); err != nil {
 			return err
@@ -187,22 +236,41 @@ func (s *Service) requireSafeSecurity(ctx context.Context, p core.RunnerPool, re
 }
 
 // Check both directions of a migration, including the generic pool upsert.
-// Caller serializes pool mutations through poolMutationMu.
-func (s *Service) checkRepositoryPool(w http.ResponseWriter, r *http.Request, p core.RunnerPool, pools []core.RunnerPool) bool {
+// Caller serializes pool mutations through poolMutationMu. It records the ID of
+// the repository that GitHub reports for the pool. The notice tells an admin what
+// the save does to a network restriction.
+func (s *Service) checkRepositoryPool(w http.ResponseWriter, r *http.Request, p *core.RunnerPool, pools []core.RunnerPool) (notice string, ok bool) {
 	for _, other := range pools {
 		if other.Scope.Kind != core.ScopeOrganization {
 			continue
 		}
 		if other.ID == p.ID && (other.EffectiveTrust() != core.TrustUntrusted || p.EffectiveTrust() != core.TrustUntrusted) {
 			problem(w, http.StatusForbidden, errors.New("use organization-pools to update an organization pool"))
-			return false
+			return "", false
 		}
-		if !p.ScaleSetDisabled && !other.ScaleSetDisabled && poolsHaveRoutingConflict(other, p) {
+		if !p.ScaleSetDisabled && !other.ScaleSetDisabled && poolsHaveRoutingConflict(other, *p) {
 			problem(w, http.StatusConflict, fmt.Errorf("an enabled organization pool %q already routes this repository on the same label; disable it or choose a distinct label", other.Name))
-			return false
+			return "", false
 		}
 	}
-	return s.checkPoolWrite(w, r, p)
+	p.GitHubRepositoryIDs = nil // Not the caller's, nor those of the pool's previous repository.
+	posture, err := s.inspectAssignment(r.Context(), *p, false)
+	if !checkPoolWrite(w, posture, err) {
+		return "", false
+	}
+	if posture.Repository != nil {
+		p.SetRepositoryID(p.Repositories()[0], posture.Repository.ID)
+	}
+	pools = s.identifyRestrictedPools(r.Context(), *p, pools)
+	if err := s.checkEgressCoverage(r, *p, pools); err != nil {
+		problem(w, http.StatusForbidden, err)
+		return "", false
+	}
+	if _, tolerated := egressConflict(*p, pools); tolerated && !s.canEditWarmSettings(r) {
+		// The ID may be a restricted repository's. Recording it would accept that.
+		p.GitHubRepositoryIDs = nil
+	}
+	return s.egressNotice(r, *p, pools), true
 }
 
 // checkOrganizationIsolation is an explicit allowlist. Shared organization

@@ -1,3 +1,5 @@
+TZ: Europe/London
+
 runnerhub:
   enable_scaleset: true
   diagnostics_enabled: true
@@ -5,6 +7,9 @@ runnerhub:
   database_snapshots: true
   stuck_job_watchdog: dry-run
   metrics_key: catalog-ci-metrics-key-0123456789
+  additional_envs:
+    - name: RUNNERHUB_CATALOG_CI_EXTRA
+      value: extra
 
 github:
   enabled: true
@@ -57,6 +62,7 @@ alerts:
   allow_http: false
 
 network:
+  networks: []
   web_port:
     bind_mode: published
     port_number: 30551
@@ -94,6 +100,14 @@ storage:
       acl_enable: false
       create_host_path: true
       path: /opt/tests/mnt/runnerhub/github-app
+  additional_storage:
+    - type: host_path
+      mount_path: /mnt/extra
+      read_only: true
+      host_path_config:
+        acl_enable: false
+        create_host_path: true
+        path: /opt/tests/mnt/runnerhub/extra
 
 resources:
   limits:

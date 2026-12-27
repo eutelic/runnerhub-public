@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 var restrictedStageName = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
@@ -15,7 +16,7 @@ var restrictedStageName = regexp.MustCompile("^[a-z][a-z0-9_.-]*$")
 func ParseRestricted(source string) (Graph, error) {
 	stages := map[string]bool{}
 	for _, raw := range strings.Split(source, "\n") {
-		line := strings.TrimSpace(raw)
+		line := strings.Trim(raw, " \t\r")
 		if line == "" {
 			continue
 		}
@@ -30,7 +31,10 @@ func ParseRestricted(source string) (Graph, error) {
 }
 
 func plainInstruction(line string, stages map[string]bool) bool {
-	if strings.ContainsAny(line, "\\\r\t") || strings.Contains(line, "<<") {
+	// Docker separates words only at ASCII blanks. Any other space is part of a
+	// file name there and a separator for Parse.
+	if strings.ContainsFunc(line, func(r rune) bool { return r != ' ' && (unicode.IsSpace(r) || unicode.IsControl(r)) }) ||
+		strings.Contains(line, "\\") || strings.Contains(line, "<<") {
 		return false
 	}
 	fields := strings.Fields(line)
@@ -58,15 +62,21 @@ func plainCopy(fields []string, stages map[string]bool) bool {
 	if len(fields) < 3 {
 		return false
 	}
+	fromStage := false
 	for i, value := range fields[1 : len(fields)-1] {
 		if stage, ok := strings.CutPrefix(value, "--from="); ok {
 			if i != 0 || !stages[stage] {
 				return false
 			}
+			fromStage = true
 			continue
 		}
-		if strings.HasPrefix(value, "-") || strings.ContainsAny(value, "*?[]$\"'") ||
-			!fs.ValidPath(strings.TrimSuffix(strings.TrimPrefix(value, "./"), "/")) {
+		source := strings.TrimSuffix(strings.TrimPrefix(value, "./"), "/")
+		if fromStage {
+			// An absolute path here is inside the earlier stage.
+			source = strings.TrimPrefix(source, "/")
+		}
+		if strings.HasPrefix(value, "-") || strings.ContainsAny(value, "*?[]$\"'") || !fs.ValidPath(source) {
 			return false
 		}
 	}

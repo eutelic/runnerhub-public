@@ -4,6 +4,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,6 +24,36 @@ func TestProbeReadWriteKeepsOneRow(t *testing.T) {
 	var rows int
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM readiness_probe`).Scan(&rows); err != nil || rows != 1 {
 		t.Fatalf("rows=%d err=%v", rows, err)
+	}
+}
+
+func TestNewDatabaseIsPrivate(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		link    bool
+	}{{}, {options: "?_pragma=journal_mode(wal)"}, {link: true}} {
+		path := filepath.Join(t.TempDir(), "runnerhub.db")
+		opened := path
+		if tc.link {
+			opened = filepath.Join(t.TempDir(), "link.db")
+			if err := os.Symlink(path, opened); err != nil {
+				t.Skipf("no symlinks: %v", err)
+			}
+		}
+		st, err := OpenSQLite(opened + tc.options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		files, err := filepath.Glob(path + "*")
+		if err != nil || len(files) == 0 {
+			t.Fatalf("files=%v err=%v", files, err)
+		}
+		for _, file := range files {
+			if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0o600 {
+				t.Errorf("%s: mode=%v err=%v", file, info.Mode(), err)
+			}
+		}
 	}
 }
 

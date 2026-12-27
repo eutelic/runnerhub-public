@@ -73,7 +73,7 @@ func (s *Service) archiveHost(w http.ResponseWriter, r *http.Request) {
 // a different resource after the host came back. The admin cleans up by hand,
 // then confirms the exact provider and handle shown on the host.
 func (s *Service) resolveLostCleanup(w http.ResponseWriter, r *http.Request) {
-	if auth.PrincipalFrom(r.Context()).Role < auth.RoleAdmin {
+	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
 		problem(w, http.StatusForbidden, errors.New("resolving lost-host cleanup requires admin access"))
 		return
 	}

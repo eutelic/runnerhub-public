@@ -18,6 +18,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 	"github.com/eutelic/runnerhub/internal/telemetry"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -33,12 +34,15 @@ type failingCommandStore struct {
 
 func (s *failingCommandStore) EnqueueCommand(ctx context.Context, hostID string, c agent.Command) error {
 	if s.fail {
-		return errors.New("simulated command persistence failure")
+		return errors.New("write 10.9.8.6: /run/private/control.db is full")
 	}
 	return s.Store.EnqueueCommand(ctx, hostID, c)
 }
 
-type apiFakeGH struct{ deleted []int64 }
+type apiFakeGH struct {
+	deleted   []int64
+	deleteErr error
+}
 
 func (g *apiFakeGH) GenerateJITConfig(_ context.Context, r githubrunner.JITConfigRequest) (githubrunner.JITConfig, error) {
 	return githubrunner.JITConfig{RunnerID: 77, RunnerName: r.RunnerName, EncodedConfig: "jit-secret"}, nil
@@ -48,7 +52,7 @@ func (g *apiFakeGH) GetRunner(context.Context, core.GitHubScope, int64) (githubr
 }
 func (g *apiFakeGH) DeleteRunner(_ context.Context, _ core.GitHubScope, id int64) error {
 	g.deleted = append(g.deleted, id)
-	return nil
+	return g.deleteErr
 }
 
 type apiFakeCatalog struct{}
@@ -91,9 +95,13 @@ func TestCreateWorkerCleansGitHubRunnerWhenCommandPersistenceFails(t *testing.T)
 	if err := st.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	gh := &apiFakeGH{}
+	gh := &apiFakeGH{deleteErr: errors.New("dial tcp 10.9.8.7:443: open /run/private/app.pem")}
 	svc := &Service{Store: st, GitHub: gh, Catalog: apiFakeCatalog{}, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: map[string]struct{}{"img": {}}}}
 	st.fail = true
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/pools/pool/workers", bytes.NewBufferString(`{"repository":"acme/app"}`))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
@@ -110,6 +118,23 @@ func TestCreateWorkerCleansGitHubRunnerWhenCommandPersistenceFails(t *testing.T)
 	}
 	if len(workers) != 1 || workers[0].State != core.WorkerFailed {
 		t.Fatalf("worker state=%+v", workers)
+	}
+	for _, text := range []string{workers[0].FailureReason, rr.Body.String()} {
+		if !strings.Contains(text, "see the RunnerHub server log") || strings.Contains(text, "10.9.8.6") || strings.Contains(text, "/run/private") {
+			t.Errorf("no usable or private reason: %s", text)
+		}
+	}
+	events, err := st.ListAudit(ctx, 10)
+	if err != nil || len(events) != 2 || events[1].Action != "request_worker" || events[0].Action != "remove_refused_runner" || !strings.Contains(events[0].SafeDetail, "GitHub runner 77") || !strings.Contains(events[0].SafeDetail, "The GitHub lookup failed") {
+		t.Fatalf("audit=%+v err=%v", events, err)
+	}
+	for where, text := range map[string]string{"reply": rr.Body.String(), "removal audit": events[0].SafeDetail, "request audit": events[1].SafeDetail} {
+		if strings.Contains(text, "10.9.8.6") || strings.Contains(text, "10.9.8.7") || strings.Contains(text, "/run/private") {
+			t.Errorf("%s has a raw error, GitHub's or the store's: %s", where, text)
+		}
+	}
+	if !strings.Contains(logged.String(), gh.deleteErr.Error()) {
+		t.Errorf("server log lacks the raw error: %s", logged.String())
 	}
 }
 func TestCacheOversizeReturns413(t *testing.T) {

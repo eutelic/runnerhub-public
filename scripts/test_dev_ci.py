@@ -1,9 +1,11 @@
 import base64
 import importlib.util
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import json
+import os
 import unittest
 from unittest.mock import call, patch
 
@@ -67,6 +69,20 @@ class SmokeTest(unittest.TestCase):
                           (RUN, [dict(JOB, runner_name=None)]), (RUN, [dict(JOB, conclusion="skipped")])]:
             self.api.side_effect = [run, dict(jobs=jobs)]
             self.assertEqual(self.invoke("--watch", "42"), 1)
+
+    def test_closed_terminal_does_not_fail_a_pass(self):
+        self.api.side_effect = [ValueError("short outage"), dict(RUN, status="queued"), RUN, dict(jobs=[JOB])]
+        with patch("builtins.print", side_effect=OSError), patch.object(ci.time, "sleep"):
+            self.assertEqual(ci.watch(REPO, 42, 600), 0)
+
+    def test_closed_pipe_keeps_the_exit_status(self):
+        read, write = os.pipe()
+        os.close(read)
+        self.addCleanup(os.close, write)
+        script = "import sys, dev_ci; dev_ci.say('lost'); dev_ci.say('lost too'); sys.exit(3)"
+        done = subprocess.run([sys.executable, "-c", script], cwd=Path(ci.__file__).parent, stdout=write,
+                              stderr=subprocess.PIPE, text=True)
+        self.assertEqual((done.returncode, done.stderr), (3, ""))
 
     @patch("dev_ci.subprocess.run")
     def test_local_refuses_unmarked_or_stopped_daemon_before_dispatch(self, docker):

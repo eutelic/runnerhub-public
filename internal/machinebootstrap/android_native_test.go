@@ -10,7 +10,7 @@ import (
 func TestNativeAndroidBootstrapDoesNotTouchStandardDockerAgent(t *testing.T) {
 	req := Request{HostName: "builder-android", ControlPlaneURL: "http://truenas:8787", AgentImage: "ghcr.io/eutelic/runnerhub-agent:latest", AndroidEmulator: true}
 	start := startAndroidNativeScript(req, "short-lived-token", "/tmp/bootstrap-token")
-	for _, needle := range []string{"runnerhub-android-agent", "useradd --system", "/dev/kvm", "sha256sum -c", "2.338.2", "runnerhub-agent", "RUNNERHUB_PROVIDER=process", "ProtectSystem=strict", "docker_cmd cp", "RUNNERHUB_ENROLLMENT_TOKEN_FILE"} {
+	for _, needle := range []string{"runnerhub-android-agent", "useradd --system", "/dev/kvm", "sha256sum -c", "2.339.1", "runnerhub-agent", "RUNNERHUB_PROVIDER=process", "ProtectSystem=strict", "docker_cmd cp", "RUNNERHUB_ENROLLMENT_TOKEN_FILE"} {
 		if !strings.Contains(start, needle) {
 			t.Errorf("native installer missing %q", needle)
 		}
@@ -104,8 +104,9 @@ func TestNativeBootstrapRestrictsJITJobsToAndroidEmulator(t *testing.T) {
 func TestNativeAndroidRunnerTemplateIsRootManaged(t *testing.T) {
 	script := startAndroidNativeScript(Request{HostName: "builder-android", ControlPlaneURL: "https://runnerhub.example", AgentImage: "ghcr.io/eutelic/runnerhub-agent:latest"}, "token", "/tmp/token")
 	for _, want := range []string{
-		"RUNNER_DIR=/usr/local/share/runnerhub-android/actions-runner",
-		"install -d -m 0755 -o root -g root \"$RUNNER_DIR\"",
+		"RUNNER_BASE=/usr/local/share/runnerhub-android\nRUNNER_DIR=\"$RUNNER_BASE/actions-runner\"",
+		"install -d -m 0755 -o root -g root \"$RUNNER_BASE\"",
+		"chown -R root:root \"$staged_runner\"",
 		"chown -R root:root \"$RUNNER_DIR\"",
 		"install -m 0644 -o root -g root \"$tmp/runner-version\"",
 	} {

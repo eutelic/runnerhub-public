@@ -266,7 +266,7 @@ func TestOnboardingPreflightGitHubChecksAndSanitization(t *testing.T) {
 		if strings.Contains(raw, secretToken) {
 			t.Fatalf("sanitized error leaked secret token: %s", raw)
 		}
-		if !strings.Contains(raw, "[redacted]") {
+		if !strings.Contains(raw, "[REDACTED]") {
 			t.Fatalf("expected redaction marker in response: %s", raw)
 		}
 	})

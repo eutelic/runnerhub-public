@@ -7,11 +7,13 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/fleet"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -117,7 +119,7 @@ func (w *Watchdog) retryStuck(ctx context.Context, findings []Finding, scanCompl
 	if w.now().Before(w.pausedUntil) {
 		return nil
 	}
-	actions, err := w.Retry.Actions.ListStuckJobActions(ctx)
+	actions, err := w.actions(ctx)
 	if err != nil {
 		return err
 	}
@@ -167,6 +169,34 @@ func (w *Watchdog) pauseOnRateLimit(err error) error {
 		w.pausedUntil = at
 	}
 	return err
+}
+
+// actions returns the recorded actions in the order they were claimed. Dates in
+// the future would block new actions once more when the clock gets there, so they
+// are corrected and saved.
+func (w *Watchdog) actions(ctx context.Context) ([]store.StuckJobAction, error) {
+	actions, err := w.Retry.Actions.ListStuckJobActions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := w.now().UTC()
+	listened, err := store.ListenedFor(ctx, w.Retry.Actions, now)
+	if err != nil {
+		listened = 0 // They then count as written just now.
+	}
+	for i := range actions {
+		a := &actions[i]
+		if !store.CorrectDates(now, listened, &a.ClockCheckedAt, &a.UncorrectedAt, &a.CreatedAt, &a.UpdatedAt) {
+			continue
+		}
+		if a.Kind == store.StuckJobBreaker {
+			a.ExpiresAt = a.CreatedAt.Add(breakerHold)
+		}
+		if err := w.Retry.Actions.UpdateStuckJobAction(ctx, *a); err != nil {
+			return nil, fmt.Errorf("correct the dates of %s: %w", a.ID, err)
+		}
+	}
+	return actions, nil
 }
 
 // consider decides what to do about one stuck job and does it. When it does
@@ -343,9 +373,9 @@ func (w *Watchdog) cancel(ctx context.Context, scope core.GitHubScope, f Finding
 	case err == nil:
 		return true, "", w.finish(ctx, &a, stateCancelled, "GitHub accepted the cancellation; waiting for the run to stop")
 	case rejected(err):
-		return true, "", w.keepRateLimit(err, w.finish(ctx, &a, stateRejected, "GitHub refused to cancel the run: "+err.Error()))
+		return true, "", w.keepRateLimit(err, w.finish(ctx, &a, stateRejected, "GitHub refused to cancel the run: "+failure(a, err)))
 	default:
-		return true, "", w.finish(ctx, &a, stateUnknown, "the cancellation may have happened: "+err.Error()+". Check the run and re-run it yourself if it was cancelled")
+		return true, "", w.finish(ctx, &a, stateUnknown, "the cancellation may have happened: "+failure(a, err)+". Check the run and re-run it yourself if it was cancelled")
 	}
 }
 
@@ -356,7 +386,12 @@ func (w *Watchdog) resume(ctx context.Context, a *store.StuckJobAction) error {
 	if err == nil || ctx.Err() != nil || !githubrunner.RateLimitRetryAt(err).IsZero() || w.now().Sub(a.UpdatedAt) < followUpTimeout {
 		return err
 	}
-	return w.finish(ctx, a, stateUnknown, "gave up following this action: "+err.Error()+". If RunnerHub cancelled the run, re-run it yourself if needed")
+	return w.finish(ctx, a, stateUnknown, "gave up following this action: "+failure(*a, err)+". If RunnerHub cancelled the run, re-run it yourself if needed")
+}
+
+// failure is the reason for err inside a longer sentence.
+func failure(a store.StuckJobAction, err error) string {
+	return strings.TrimSuffix(publicerr.Reason("stuck-job action "+a.ID, err), ".")
 }
 
 // followUp never repeats a request whose outcome is unknown.
@@ -456,10 +491,10 @@ func (w *Watchdog) rerunCancelled(ctx context.Context, a *store.StuckJobAction) 
 		// Refused outright, so it is safe to send again later.
 		return w.keepRateLimit(err, w.finish(ctx, a, stateCancelled, "GitHub rate limited the re-run; trying again later"))
 	case rejected(err):
-		return w.finish(ctx, a, stateStopped, "GitHub refused the re-run: "+err.Error()+manual)
+		return w.finish(ctx, a, stateStopped, "GitHub refused the re-run: "+failure(*a, err)+manual)
 	default:
 		// Leave the state as rerunning: checkRerunSent looks for a new attempt.
-		return w.auditResult(ctx, *a, stateUnknown, "the re-run may have happened: "+err.Error())
+		return w.auditResult(ctx, *a, stateUnknown, "the re-run may have happened: "+failure(*a, err))
 	}
 }
 
@@ -507,7 +542,7 @@ func (w *Watchdog) checkRerun(ctx context.Context, a *store.StuckJobAction) erro
 // many jobs are stuck at once or recent actions did not help. Both suggest an
 // outage, which retries would only make worse.
 func (w *Watchdog) breakerOpen(ctx context.Context, actions []store.StuckJobAction) (bool, error) {
-	var since time.Time
+	since := w.now().Add(-actionRetention) // prune can be late.
 	for _, a := range actions {
 		if a.Kind != store.StuckJobBreaker {
 			continue
@@ -515,7 +550,9 @@ func (w *Watchdog) breakerOpen(ctx context.Context, actions []store.StuckJobActi
 		if w.now().Before(a.ExpiresAt) {
 			return true, nil
 		}
-		since = a.CreatedAt
+		if a.CreatedAt.After(since) {
+			since = a.CreatedAt
+		}
 	}
 	stuck := 0
 	for _, seen := range w.reported {
@@ -564,10 +601,15 @@ func failuresInARow(actions []store.StuckJobAction, since time.Time) int {
 }
 
 // prune drops old records. The newest refresh of each pool stays, because the
-// listener configuration still carries its ID.
+// listener configuration still carries its ID. Nothing is dropped while the clock
+// is not trusted, or a run could get more automatic retries than allowed.
 func (w *Watchdog) prune(ctx context.Context, actions []store.StuckJobAction) error {
+	now := w.now()
+	if listened, err := store.ListenedFor(ctx, w.Retry.Actions, now); err != nil || listened < store.CleanupListening {
+		return nil
+	}
 	for _, a := range actions {
-		if w.now().Sub(a.UpdatedAt) < actionRetention {
+		if now.Sub(a.UpdatedAt) < actionRetention || now.Sub(a.UncorrectedAt) < actionRetention {
 			continue
 		}
 		if last, ok := lastRefresh(actions, a.PoolID); ok && last.ID == a.ID {
@@ -680,7 +722,14 @@ func (w *Watchdog) localBlock(ctx context.Context, f Finding, jobs []Job) (strin
 	}
 	now := w.now()
 	candidates := poolsByRepo(pools)[f.Repo]
+	hosts, refused, err := w.withoutRefusedRunners(ctx, hosts, candidates, now)
+	if err != nil {
+		return "", err
+	}
 	for _, job := range jobs {
+		if servedByAny(job, refused) {
+			return "GitHub refuses the pool's runner version", nil
+		}
 		if _, stuck := evaluateJob(job, f.Repo, candidates, hosts, workers, now, w.Policy); !stuck {
 			return "a job in the run is being handled or is waiting normally", nil
 		}

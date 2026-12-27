@@ -25,8 +25,8 @@ keywords:
 - actions
 - ci
 - runners
-lib_version: 2.3.22
-lib_version_hash: 9e1c926d174eeac7c158a956a7aa3e2d87b01c2e99c733dd500f388468e95213
+lib_version: 2.3.24
+lib_version_hash: e7d267a3d06a268abd65e89f72f8b1d71bf4e958056a96bf69de145786bbdf06
 maintainers:
 - email: dev@truenas.com
   name: truenas
@@ -54,7 +54,7 @@ sources:
 - https://github.com/eutelic/runnerhub-public
 title: RunnerHub
 train: community
-version: 1.0.1
+version: 1.0.0
 risks:
 - key: docker_access
   label: Docker Socket Access

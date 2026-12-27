@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"time"
@@ -23,9 +24,15 @@ import (
 // never by removing it again: demand may have risen since. Once GitHub confirms
 // a removal, the record says so and the worker never counts as capacity again,
 // even if the control plane cannot be told yet.
+//
+// A runner that GitHub no longer has may instead have run a job, because its
+// registration ends with the job and messages about it can still be waiting. It
+// is not capacity either, but idleUntilGone decides when to call it idle.
 
 // removalSettles is how long GitHub may still carry out a request that failed
-// here. A runner found within that time can disappear a moment later.
+// here. A runner found within that time can disappear a moment later. The
+// control plane gives a worker whose runner is gone clearly longer than this
+// (runnerGoneGrace in internal/reconcile), so keep the two in step.
 const removalSettles = time.Minute
 
 // removalBudget is the time by which a pass must be done with idle removals, so
@@ -66,11 +73,29 @@ func (s *scaler) forgetEndedRemovals(removals []registration, workers []workerRe
 	for _, w := range workers {
 		known[w.GitHubRunnerID] = true
 	}
-	for id := range s.removalTried {
-		if !known[id] {
-			delete(s.removalTried, id)
-		}
+	ended := func(id int64) bool { return !known[id] }
+	maps.DeleteFunc(s.removalTried, func(id int64, _ int) bool { return ended(id) })
+	maps.DeleteFunc(s.goneSince, func(id int64, _ time.Time) bool { return ended(id) })
+}
+
+func (s *scaler) noteGone(id int64) {
+	if s.goneSince == nil {
+		s.goneSince = map[int64]time.Time{}
 	}
+	if _, noted := s.goneSince[id]; !noted {
+		s.goneSince[id] = time.Now()
+	}
+}
+
+// idleUntilGone reports whether a runner that is gone can be taken for idle.
+// GitHub delivers messages in order and each is handled before the next pass,
+// so once a poll found none waiting, none is left about this runner. On a busy
+// pool, where no poll may be empty, a minute of polling has to do. The time
+// starts again with the listener, which has not polled yet when it starts. If a
+// message is later still, the control plane corrects the worker.
+func (s *scaler) idleUntilGone(id int64) bool {
+	since := s.goneSince[id]
+	return s.lastEmptyPoll.After(since) || time.Since(since) >= removalSettles
 }
 
 // settleRemovals finds out how earlier removals ended. A failure is retried on
@@ -97,7 +122,7 @@ func (s *scaler) settleRemovals(ctx context.Context, removals []registration, wo
 			}
 		case !idleWorker(*worker):
 			s.clearRemoval(r.ID) // It has a job.
-		case r.Removed && !inTime, inTime && s.settleRemoval(ctx, r, *worker, budget):
+		case (r.Gone || r.Removed) && !inTime, inTime && s.settleRemoval(ctx, r, *worker, budget):
 			// The runner is gone, so its worker is not capacity.
 			worker.State = "completed"
 		}
@@ -125,6 +150,9 @@ func (s *scaler) settleRemoval(ctx context.Context, r registration, worker worke
 	if r.Removed {
 		return s.reportRemoval(ctx, r, worker, detail, budget)
 	}
+	if r.Gone {
+		return s.settleGone(ctx, r, worker, detail, budget)
+	}
 	now := time.Now()
 	if r.AskedAt.IsZero() || r.AskedAt.After(now) {
 		// Written by an older listener, or the clock went back. Wait from now.
@@ -142,12 +170,29 @@ func (s *scaler) settleRemoval(ctx context.Context, r registration, worker worke
 	case err != nil:
 		logger.Warn("GitHub did not say whether an idle runner was removed; will ask again", "failure", listenerFailureSummary(err))
 	case !exists:
-		return s.reportRemoval(ctx, r, worker, detail, budget)
+		return s.settleGone(ctx, r, worker, detail, budget)
 	case now.Sub(r.AskedAt) >= removalSettles:
 		// Keep it. It is removed again if there are still too many.
 		s.clearRemoval(r.ID)
 	}
 	return false
+}
+
+// settleGone reports a runner that is gone, once it can be taken for idle. It
+// returns false if the worker still counts as capacity.
+func (s *scaler) settleGone(ctx context.Context, r registration, worker workerResponse, detail string, budget removalBudget) bool {
+	s.noteGone(r.ID)
+	if s.idleUntilGone(r.ID) {
+		return s.reportRemoval(ctx, r, worker, detail, budget)
+	}
+	if !r.Gone {
+		r.Gone = true
+		if err := s.journal.save(r); err != nil {
+			// The old record stays, so the runner is looked up again.
+			s.logger.Warn("record that an idle runner is gone", "pool", s.hub.poolID, "runner", r.Name, "githubRunnerID", r.ID, "error", err)
+		}
+	}
+	return true
 }
 
 // retireIdleWorkers removes up to excess idle workers: those that the control
@@ -224,7 +269,15 @@ func (s *scaler) retireIdleWorker(ctx context.Context, worker workerResponse, de
 		logger.Warn("skipping idle retirement because it could not be recorded", "error", err)
 		return false
 	}
-	err := budget.spend(ctx, func(ctx context.Context) error { return s.removeRegistration(ctx, worker.GitHubRunnerID) })
+	var wasGone bool
+	err := budget.spend(ctx, func(ctx context.Context) (err error) {
+		wasGone, err = s.removeRunner(ctx, worker.GitHubRunnerID)
+		return err
+	})
+	report := s.reportRemoval
+	if wasGone {
+		report = s.settleGone
+	}
 	switch {
 	case errors.Is(err, scaleset.JobStillRunningError):
 		logger.Info("keeping runner because GitHub reports that it has a job")
@@ -233,7 +286,7 @@ func (s *scaler) retireIdleWorker(ctx context.Context, worker workerResponse, de
 	case err != nil:
 		// The request may still have succeeded.
 		logger.Warn("GitHub did not confirm the removal of an idle runner; will check", "failure", listenerFailureSummary(err))
-	case s.reportRemoval(ctx, r, worker, detail, budget):
+	case report(ctx, r, worker, detail, budget):
 		s.mu.Lock()
 		delete(s.names, worker.RunnerName)
 		s.mu.Unlock()

@@ -38,6 +38,12 @@ func TestEquivalentValidationFindingReusesContentAddressedCertificate(t *testing
 	if finding.Interval.Start != job.StartedAt || finding.Interval.End != job.CompletedAt {
 		t.Fatalf("interval=%+v", finding.Interval)
 	}
+	for result, want := range map[string]bool{"succeeded": true, "completed": false, "": false, "failed": false, "canceled": false, "cancelled": false} {
+		certificate.Result = result
+		if _, ok := EquivalentValidationFinding(job, identity, certificate, 0); ok != want {
+			t.Errorf("certificate with result %q reused = %v, want %v", result, ok, want)
+		}
+	}
 }
 
 func TestEquivalentValidationFindingFailsClosed(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 const (
 	githubDeregistrationTimeout   = 20 * time.Second
 	githubDeregistrationBatchSize = 8
+	githubDeregistrationMaxDelay  = 30 * time.Minute
 )
 
 type deletedGitHubRetryReader interface {
@@ -40,14 +41,13 @@ func (r *Reconciler) reconcileDeletedGitHubRunners(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func githubDeregistrationBackoff(attempt int) time.Duration {
+func githubDeregistrationBackoff(attempt int, maximum time.Duration) time.Duration {
 	const initial = 30 * time.Second
-	const maximum = 30 * time.Minute
 	return min(initial<<min(attempt-1, 6), maximum)
 }
 
 func (r *Reconciler) reconcileGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time) error {
-	claimed, err := r.claimGitHubDeregistration(ctx, w, now, false)
+	claimed, err := r.claimGitHubDeregistration(ctx, w, now, false, githubDeregistrationMaxDelay)
 	if err != nil || claimed == nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func (r *Reconciler) reconcileGitHubDeregistration(ctx context.Context, w *core.
 
 // claimGitHubDeregistration returns the worker as saved for this attempt, or
 // nil if no attempt is due or the worker changed. jobPossible is saved with it.
-func (r *Reconciler) claimGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time, jobPossible bool) (*core.Worker, error) {
+func (r *Reconciler) claimGitHubDeregistration(ctx context.Context, w *core.Worker, now time.Time, jobPossible bool, maxDelay time.Duration) (*core.Worker, error) {
 	if r.GitHub == nil || !w.NeedsGitHubDeregistration() {
 		return nil, nil
 	}
@@ -79,7 +79,7 @@ func (r *Reconciler) claimGitHubDeregistration(ctx context.Context, w *core.Work
 	attempt := *retry
 	attempt.Attempts++
 	attempt.JobPossible = jobPossible
-	attempt.NextAttemptAt = now.Add(githubDeregistrationBackoff(attempt.Attempts)).UTC()
+	attempt.NextAttemptAt = now.Add(githubDeregistrationBackoff(attempt.Attempts, maxDelay)).UTC()
 	claimed := *w
 	claimed.GitHubDeregistrationRetry = &attempt
 	saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, *w, claimed)

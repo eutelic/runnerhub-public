@@ -24,6 +24,8 @@ func validQueueRepository(owner, repo string) bool {
 type mcpWorkerEvent struct {
 	Event string    `json:"event"`
 	At    time.Time `json:"at"`
+	// Estimated marks a job start that RunnerHub worked out.
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 type mcpWorkerResponse struct {
@@ -54,9 +56,10 @@ func (s *Service) mcpWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	clearMCPWorkerDetails(&result.Worker)
 	for _, event := range []mcpWorkerEvent{
-		{"created", worker.CreatedAt}, {"queued", worker.QueuedAt}, {"acquired", worker.AcquiredAt}, {"registration_started", worker.RegistrationStartedAt},
-		{"registered", worker.RegisteredAt}, {"job_started", worker.StartedAt}, {"job_completed", worker.CompletedAt},
-		{"failed", worker.FailedAt},
+		{Event: "created", At: worker.CreatedAt}, {Event: "queued", At: worker.QueuedAt}, {Event: "acquired", At: worker.AcquiredAt},
+		{Event: "registration_started", At: worker.RegistrationStartedAt}, {Event: "registered", At: worker.RegisteredAt},
+		{Event: "job_started", At: worker.StartedAt, Estimated: worker.StartedAtEstimated}, {Event: "job_completed", At: worker.CompletedAt},
+		{Event: "failed", At: worker.FailedAt},
 	} {
 		if !event.At.IsZero() {
 			result.Events = append(result.Events, event)
@@ -83,6 +86,21 @@ func clearMCPWorkerDetails(worker *core.Worker) {
 	worker.FailureReason = ""
 }
 
+// startupSignals match raw output, which diagnostics and older records hold,
+// and the reasons in agentFailureReasons that replace it.
+var startupSignals = []struct {
+	pattern  *regexp.Regexp
+	evidence string
+}{
+	{regexp.MustCompile(`image pull|pull access denied|failed to pull|manifest unknown|toomanyrequests|the runner image was not found|refused the runner image|could not pull the runner image|image registry is rate limiting|image registry took too long|could not reach the image registry`), "Startup evidence mentions an image pull."},
+	{regexp.MustCompile(`permission denied|operation not permitted|lacks a permission|refused the runner image|is executable`), "Startup evidence includes a permission denial."},
+	{regexp.MustCompile(`registration`), "Startup evidence mentions runner registration."},
+	{regexp.MustCompile(`deadline exceeded|i/o timeout|took too long`), "Startup evidence includes a timeout."},
+	{regexp.MustCompile(`no space left on device|disk quota exceeded|not enough free disk space|disk is full|disk quota on the host is used up`), "Startup evidence indicates exhausted storage."},
+	{regexp.MustCompile(`cgroup`), "Startup evidence mentions cgroups."},
+	{regexp.MustCompile(`\bdind\b|docker-in-docker`), "Startup evidence mentions Docker-in-Docker."},
+}
+
 // Derive fixed categories from retained startup evidence without returning raw
 // provider text, which may contain credentials or workflow output.
 func workerStartupEvidence(worker core.Worker) []string {
@@ -90,17 +108,12 @@ func workerStartupEvidence(worker core.Worker) []string {
 	if worker.ProviderOOMKilled {
 		signals = append(signals, "Provider reported an out-of-memory kill.")
 	}
+	if worker.RefusedRunnerVersion != "" {
+		signals = append(signals, "GitHub refused runner version "+worker.RefusedRunnerVersion+" because it is too old; update the pool's runner image.")
+	}
 	text := strings.ToLower(worker.ProviderDiagnostics + "\n" + worker.FailureReason)
-	for _, signal := range []struct{ marker, evidence string }{
-		{"image pull", "Startup evidence mentions an image pull."},
-		{"permission denied", "Startup evidence includes a permission denial."},
-		{"registration", "Startup evidence mentions runner registration."},
-		{"context deadline exceeded", "Startup evidence includes a timeout."},
-		{"no space left on device", "Startup evidence indicates exhausted storage."},
-		{"cgroup", "Startup evidence mentions cgroups."},
-		{"dind", "Startup evidence mentions Docker-in-Docker."},
-	} {
-		if strings.Contains(text, signal.marker) {
+	for _, signal := range startupSignals {
+		if signal.pattern.MatchString(text) {
 			signals = append(signals, signal.evidence)
 		}
 	}

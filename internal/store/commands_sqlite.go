@@ -187,6 +187,16 @@ func scanLeasableCommands(ctx context.Context, tx *sql.Tx, query string, hostID,
 	}
 	return got, nil
 }
+
+func (s *SQLite) CountPendingCommands(ctx context.Context, hostID string) (int, error) {
+	return countPendingCommands(ctx, s.db, hostID)
+}
+
+func countPendingCommands(ctx context.Context, db workerDB, hostID string) (n int, err error) {
+	err = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM agent_commands WHERE host_id=? AND acked_at IS NULL", hostID).Scan(&n)
+	return n, err
+}
+
 func (s *SQLite) GetCommand(ctx context.Context, id string) (CommandRecord, error) {
 	return getCommand(ctx, s.db, id)
 }
@@ -244,7 +254,16 @@ func (s *SQLite) AckCommand(ctx context.Context, id string, at time.Time) error 
 		}
 	}
 	cutoff := at.Add(-24 * time.Hour).UTC().Format(commandTimestampLayout)
-	_, _ = s.db.ExecContext(ctx, `DELETE FROM agent_commands WHERE acked_at IS NOT NULL AND acked_at<?`, cutoff)
+	// An expired create stays while its result is still open, also in quarantine.
+	// A late result needs the record: otherwise nobody removes the container it
+	// reports, or releases the reservation if there is none. That is decided
+	// without the clock, which can jump.
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM agent_commands WHERE acked_at IS NOT NULL AND acked_at<?
+AND NOT (expired=1 AND command_type='create' AND (
+    EXISTS(SELECT 1 FROM workers AS w WHERE w.id=agent_commands.worker_id AND (json_extract(w.data,'$.unconfirmedCreate')=1
+        OR (json_extract(w.data,'$.cleanupOutcome')='unverified' AND json_extract(w.data,'$.state')='cleanup_pending')))
+    OR worker_id IN (SELECT json_extract(q.value,'$.workerId') FROM hosts AS h, json_each(h.data,'$.pendingLostCleanup') AS q
+        WHERE json_extract(q.value,'$.workerId') IS NOT NULL)))`, cutoff)
 	return nil
 }
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,12 +15,15 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/provider"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
 type Reconciler struct {
 	Store                   store.Store
 	GitHub                  githubrunner.Backend
+	Catalog                 githubrunner.Catalog         // Without it, pools that became public are not noticed here.
+	Exposure                *githubrunner.ExposureStatus // Shares what the catalog said with the API.
 	Hub                     *agenthub.Hub
 	Interval                time.Duration
 	HostStaleAfter          time.Duration
@@ -31,6 +36,7 @@ type Reconciler struct {
 	DeleteResultRetention   time.Duration
 	DeleteResultMaxRows     int
 	JobDiagnosticsRetention time.Duration
+	HistoryRetention        time.Duration // Zero keeps finished records forever.
 	Now                     func() time.Time
 	// Progress, if set, is called after each completed step of a tick, so a
 	// slow GitHub does not look like a stalled loop.
@@ -40,7 +46,79 @@ type Reconciler struct {
 	githubLastPoll        map[string]time.Time
 	lastWorkerAuditDetail map[string]string
 	lastRetentionPrune    time.Time
-	unsavedBusy           map[string]bool // Workers seen busy without saving it.
+	ageLimitsHeld         bool
+	nextHistorySweep      time.Time
+	historyCursor         store.HistoryCursor
+	unsavedBusy           map[string]bool        // Workers seen busy without saving it.
+	goneRunners           map[string]*goneRunner // by worker
+	exposureChecks        map[string]exposureCheck
+	removalHolds          map[string]time.Time // by owner, after a rate limit
+	forkChecks            map[string]time.Time
+}
+
+// runnerGoneGrace is how long a worker may outlive its runner. The runner may
+// have run a job whose messages the listener has not handled yet. The listener
+// itself waits about a minute for them once it notices (removalSettles in
+// idle_removal.go), so this must be clearly longer than that and a poll. It is
+// counted here, not by the listener, so that a worker whose listener is gone
+// still ends. If the job's completion comes later still, it corrects the worker.
+//
+// GitHub is asked only at the start and at the end of this time, so it does not
+// prove that the runner was gone all the while.
+const runnerGoneGrace = 5 * time.Minute
+
+// goneRunnerPollInterval is the least time between two lookups of a runner that
+// GitHub did not find.
+const goneRunnerPollInterval = 15 * time.Second
+
+// goneRunnerMaxDelay is the longest wait between lookups that GitHub does not
+// answer. The worker keeps its place on the host until one is answered.
+const goneRunnerMaxDelay = 5 * time.Minute
+
+// goneRunner is what GitHub said about a runner since it first did not find it.
+// It starts again with the control plane.
+type goneRunner struct {
+	since     time.Time
+	confirmed bool      // GitHub did not find it a second time.
+	failures  int       // Lookups in a row without an answer.
+	retryAt   time.Time // After such a lookup.
+}
+
+// runnerNotFound records that GitHub does not know a worker's runner. It reports
+// whether the worker has waited long enough for the messages of a last job.
+func (r *Reconciler) runnerNotFound(workerID string, now time.Time) bool {
+	gone := r.goneRunners[workerID]
+	if gone == nil {
+		if r.goneRunners == nil {
+			r.goneRunners = map[string]*goneRunner{}
+		}
+		r.goneRunners[workerID] = &goneRunner{since: now}
+		return false
+	}
+	gone.confirmed, gone.failures, gone.retryAt = true, 0, time.Time{}
+	return now.Sub(gone.since) >= runnerGoneGrace
+}
+
+// runnerLookupFailed delays the next lookup of a runner that was not found.
+func (r *Reconciler) runnerLookupFailed(workerID string, now time.Time, err error) {
+	gone := r.goneRunners[workerID]
+	if gone == nil {
+		return // The usual interval applies.
+	}
+	gone.failures++
+	gone.retryAt = now.Add(githubDeregistrationBackoff(gone.failures, goneRunnerMaxDelay))
+	if until := githubrunner.RateLimitRetryAt(err); until.After(gone.retryAt) {
+		gone.retryAt = until
+	}
+}
+
+// pruneRunnerGone forgets workers that have ended.
+func (r *Reconciler) pruneRunnerGone(workers []core.Worker) {
+	maps.DeleteFunc(r.goneRunners, func(id string, _ *goneRunner) bool {
+		return !slices.ContainsFunc(workers, func(w core.Worker) bool {
+			return w.ID == id && githubRunnerPollInterval(w.State) > 0
+		})
+	})
 }
 
 func githubRunnerPollInterval(state core.WorkerState) time.Duration {
@@ -60,6 +138,14 @@ func (r *Reconciler) githubRunnerPollDue(w core.Worker, now time.Time) bool {
 	interval := githubRunnerPollInterval(w.State)
 	if interval <= 0 {
 		return false
+	}
+	if gone := r.goneRunners[w.ID]; gone != nil {
+		// Ask again soon, in case the first answer was wrong, and then only
+		// once more, when the wait is over.
+		if now.Before(gone.retryAt) || gone.confirmed && now.Sub(gone.since) < runnerGoneGrace {
+			return false
+		}
+		interval = goneRunnerPollInterval
 	}
 	r.githubPollMu.Lock()
 	defer r.githubPollMu.Unlock()
@@ -148,16 +234,87 @@ func (r *Reconciler) pruneRetentionIfDue(ctx context.Context, now time.Time) {
 	if !due {
 		return
 	}
-	_, err := pruner.PruneRetention(ctx, now, store.RetentionOptions{
+	opts := store.RetentionOptions{
 		AuditRetention:        r.AuditRetention,
 		AuditMaxRows:          r.AuditMaxRows,
 		DeleteResultRetention: r.DeleteResultRetention,
 		DeleteResultMaxRows:   r.DeleteResultMaxRows,
 
 		JobDiagnosticsRetention: r.JobDiagnosticsRetention,
-	})
+	}
+	listened, err := store.ListenedFor(ctx, r.Store, now)
+	if err != nil {
+		log.Printf("reconcile: retention: listening time is unknown, so the clock is not trusted: %v", err)
+	}
+	r.holdAgeLimits(&opts, listened)
+	if r.historySweepDue(now, interval, listened) {
+		opts.HistoryRetention, opts.HistoryCursor = r.HistoryRetention, r.historyCursor
+	}
+	result, err := pruner.PruneRetention(ctx, now, opts)
 	if err != nil {
 		log.Printf("reconcile: prune retention: %v", err)
+	}
+	if opts.HistoryRetention > 0 {
+		r.finishHistorySweep(ctx, now, interval, result.History, err)
+	}
+}
+
+// holdAgeLimits turns the age limits off while the clock is not trusted. The row
+// limits don't need a right clock, so they stay. They also bound audit entries on
+// a machine that never listens for HistoryListening. Nothing else bounds the
+// reports of worker deletions, so those wait for a shorter time.
+func (r *Reconciler) holdAgeLimits(opts *store.RetentionOptions, listened time.Duration) {
+	if listened < store.CleanupListening {
+		opts.DeleteResultRetention, opts.JobDiagnosticsRetention = -1, -1
+	}
+	held := listened < store.HistoryListening
+	if held {
+		opts.AuditRetention = -1
+		if !r.ageLimitsHeld {
+			log.Printf("reconcile: retention: not deleting everything by age yet: the control plane has run for %v without a break or a clock change. Delete results and job diagnostics need %v, audit entries %v",
+				listened.Round(time.Minute), store.CleanupListening, store.HistoryListening)
+		}
+	}
+	r.ageLimitsHeld = held
+}
+
+// historySweepDue reports whether the next part of a history sweep may run now.
+func (r *Reconciler) historySweepDue(now time.Time, interval, listened time.Duration) bool {
+	if r.HistoryRetention <= 0 || now.Before(r.nextHistorySweep) {
+		return false
+	}
+	starting := r.nextHistorySweep.IsZero()
+	r.nextHistorySweep = now.Add(interval)
+	if starting {
+		return false // Leave some time after a start to notice a wrong setting.
+	}
+	if listened >= store.HistoryListening {
+		return true
+	}
+	r.nextHistorySweep = now.Add(store.HistoryListening - listened)
+	log.Printf("reconcile: history retention: deleting nothing yet: the control plane has run for %v without a break or a clock change, and needs %v",
+		listened.Round(time.Minute), store.HistoryListening)
+	return false
+}
+
+// finishHistorySweep schedules the next part of a history sweep, or the next
+// sweep a day later, and records what was deleted.
+func (r *Reconciler) finishHistorySweep(ctx context.Context, now time.Time, interval time.Duration, done store.HistoryPruneResult, err error) {
+	r.historyCursor = done.Next
+	r.nextHistorySweep = now.Add(interval)
+	result, summary := "ok", done.Summary(r.HistoryRetention)
+	switch {
+	case err != nil:
+		result = "error"
+		summary += " Part of the clean-up failed; see the control plane log."
+	case done.Next == store.HistoryCursor{}:
+		r.nextHistorySweep = now.Add(24 * time.Hour)
+	}
+	log.Printf("reconcile: history retention: %s", summary)
+	if err := r.Store.AppendAudit(ctx, core.AuditEvent{
+		Actor: "reconciler", Action: "prune_history", ResourceType: "system", Result: result, SafeDetail: summary,
+	}); err != nil {
+		log.Printf("reconcile: audit history retention: %v", err)
 	}
 }
 
@@ -175,7 +332,7 @@ func (r *Reconciler) Run(ctx context.Context) error {
 				Action:       "tick",
 				ResourceType: "system",
 				Result:       "error",
-				SafeDetail:   truncate(err.Error()),
+				SafeDetail:   truncate(publicerr.Reason("reconcile", err)),
 			})
 		}
 
@@ -234,8 +391,8 @@ func (r *Reconciler) Once(ctx context.Context) error {
 	jobChecksRemaining := 4
 	for i := range workers {
 		if err := r.reconcileWorker(ctx, &workers[i], &jobChecksRemaining); err != nil {
-			detail := truncate(err.Error())
-			if r.shouldAuditWorkerReconcileError(workers[i].ID, detail) {
+			if r.shouldAuditWorkerReconcileError(workers[i].ID, truncate(err.Error())) {
+				detail := truncate(publicerr.Reason("reconcile worker "+workers[i].ID, err))
 				_ = r.Store.AppendAudit(ctx, core.AuditEvent{
 					Actor:        "reconciler",
 					Action:       "reconcile",
@@ -248,11 +405,22 @@ func (r *Reconciler) Once(ctx context.Context) error {
 		}
 		r.progressed()
 	}
+	if err := r.revokeExposedRunners(ctx, workers); err != nil {
+		log.Printf("reconcile: exposed runners: %v", err)
+	}
 	if err := r.releaseUnassignedWorkers(ctx, workers); err != nil {
 		log.Printf("reconcile: release workers of offline hosts: %v", err)
 	}
 	r.pruneWorkerReconcileErrors(workers)
+	r.pruneRunnerGone(workers)
 	return r.reconcileDeletedGitHubRunners(ctx)
+}
+
+func (r *Reconciler) registrationGrace() time.Duration {
+	if r.RegistrationGrace <= 0 {
+		return time.Minute
+	}
+	return r.RegistrationGrace
 }
 
 func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChecksRemaining *int) error {
@@ -266,10 +434,6 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 	provisionTimeout := r.ProvisionTimeout
 	if provisionTimeout <= 0 {
 		provisionTimeout = 10 * time.Minute
-	}
-	registrationGrace := r.RegistrationGrace
-	if registrationGrace <= 0 {
-		registrationGrace = time.Minute
 	}
 
 	if w.State == core.WorkerProvisioning && w.ProviderHandle == "" && now.Sub(w.UpdatedAt) > provisionTimeout && r.heardFor(ctx, w.UpdatedAt, now) > provisionTimeout {
@@ -301,6 +465,7 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 		gr, err := r.GitHub.GetRunner(ctx, w.Scope, w.GitHubRunnerID)
 		switch {
 		case err == nil:
+			delete(r.goneRunners, w.ID)
 			_, err := r.recordRunner(ctx, w, gr, now)
 			return err
 
@@ -310,6 +475,7 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 			// start, let the provider's terminal state decide success vs failure
 			// instead of racing GitHub's registration cleanup.
 			if w.State == core.WorkerBusy && !w.StartedAt.IsZero() {
+				delete(r.goneRunners, w.ID)
 				return nil
 			}
 			registrationStarted := w.RegistrationStartedAt
@@ -319,10 +485,12 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 			if registrationStarted.IsZero() {
 				registrationStarted = w.UpdatedAt
 			}
-			if w.State != core.WorkerRegistering || now.Sub(registrationStarted) >= registrationGrace {
+			// A runner that RunnerHub removed itself has run no job.
+			settled := r.runnerNotFound(w.ID, now) || w.GitHubDeregistered
+			if settled && (w.State != core.WorkerRegistering || now.Sub(registrationStarted) >= r.registrationGrace()) {
 				before := *w
 				w.State = core.WorkerFailed
-				w.FailureReason = "exact GitHub runner registration disappeared"
+				w.FailureReason = core.RunnerGoneReason
 				w.FailedAt = now.UTC()
 				w.UpdatedAt = now.UTC()
 				if saved, err := r.Store.UpdateWorkerIfUnchanged(ctx, before, *w); err != nil || !saved {
@@ -331,6 +499,7 @@ func (r *Reconciler) reconcileWorker(ctx context.Context, w *core.Worker, jobChe
 			}
 
 		default:
+			r.runnerLookupFailed(w.ID, now, err)
 			return err
 		}
 	}
@@ -347,7 +516,7 @@ func (r *Reconciler) recordRunner(ctx context.Context, w *core.Worker, gr github
 	}
 	r.clearWorkerReconcileError(w.ID)
 	before := *w
-	if !observeRunner(w, gr, now) {
+	if !observeRunner(w, gr, now, r.removalWanted(*w)) {
 		return true, nil
 	}
 	w.UpdatedAt = now.UTC()
@@ -363,9 +532,9 @@ func (r *Reconciler) recordRunner(ctx context.Context, w *core.Worker, gr github
 	return saved, err
 }
 
-func observeRunner(w *core.Worker, gr githubrunner.Runner, now time.Time) bool {
+func observeRunner(w *core.Worker, gr githubrunner.Runner, now time.Time, removalWanted bool) bool {
 	changed := updateRunnerMetadata(w, gr)
-	if w.GitHubDeregistrationRetry != nil && (gr.Busy || gr.Status == "online") {
+	if w.GitHubDeregistrationRetry != nil && (gr.Busy || gr.Status == "online" && !removalWanted) {
 		// The runner is in use again. An earlier attempt to remove it must not
 		// delay its removal once it is done.
 		w.GitHubDeregistrationRetry = nil

@@ -1,6 +1,6 @@
 # RunnerHub alpha quickstart
 
-RunnerHub runs ephemeral GitHub Actions workers on compute you already own.
+RunnerHub runs ephemeral GitHub Actions workers on compute you already own. An ephemeral worker runs one job and is then deleted.
 
 The recommended setup is now:
 
@@ -9,7 +9,7 @@ deploy RunnerHub
       ↓
 Sign in with GitHub
       ↓
-Install / manage RunnerHub GitHub App
+Add / manage accounts (install the GitHub App)
       ↓
 select repositories
       ↓
@@ -22,7 +22,7 @@ Repository installation IDs and repository URLs no longer need to be copied into
 
 ## 1. Create the GitHub App
 
-For `github.com` image-based Docker deployments, you can skip manual App creation and create the App directly from the dashboard after starting RunnerHub (see Section 2). Environment-variable configuration takes precedence when set and is still required for GitHub Enterprise Server (GHES).
+For `github.com` image-based Docker deployments, you can skip manual App creation and create the App directly from the dashboard after starting RunnerHub (see Section 2). Environment-variable configuration takes precedence when set. For GitHub Enterprise Server, read [what works there](#github-enterprise-server) first.
 
 To create the GitHub App manually:
 
@@ -34,6 +34,8 @@ Actions: Read-only
 Pull requests: Read-only
 Metadata: Read-only
 ```
+
+For organization runner pools, also set the organization permission **Self-hosted runners: Read & write**.
 
 Disable webhooks.
 
@@ -81,13 +83,13 @@ The release Compose stack starts:
 
 - control plane;
 - Docker host agent;
-- dynamic scale-set manager.
+- dynamic scale-set manager, which listens to GitHub for jobs through a runner scale set (GitHub's autoscaling set of runners).
 
-The scale-set container health check reports manager process liveness. It does not imply that every GitHub listener is ready. RunnerHub reports readiness per pool in the dashboard and Diagnostics, including ready/total counts and details for unavailable listeners; job admission remains fail-closed for each pool.
+The scale-set container health check reports manager process liveness. It does not imply that every GitHub listener is ready. RunnerHub reports readiness per pool in the dashboard and Diagnostics, including ready/total counts and details for unavailable listeners; job admission for each pool stays blocked when readiness cannot be confirmed ("fail-closed").
 
 Keep the scale-set manager's dedicated `scaleset-state` volume across upgrades.
 It records the name and GitHub ID of runners awaiting admission or cleanup.
-It never stores a JIT configuration.
+It never stores a "just-in-time" (JIT) configuration: the short-lived data that registers one runner.
 
 Upgrade the controller before the listener. When a pending admission has no
 matching worker, the listener asks the controller to record a terminal entry
@@ -102,6 +104,39 @@ For a standalone listener, set `RUNNERHUB_SCALESET_STATE_DIR` to an existing pri
 writable persistent directory. It defaults to `runnerhub-scaleset-state` in the
 working directory. Keep that directory separate for each installation.
 
+### Build the release stack from source
+
+The release Compose file only pulls images. To run it with images built from your checkout, build the three under a tag of your own, generate `deploy/docker/.env` with that tag, and start with `--pull never`.
+
+The build needs the Docker buildx plugin. Without it, it fails with `failed to parse platform`. Check that this command prints a version before you start:
+
+```bash
+docker buildx version
+```
+
+Then build and start:
+
+```bash
+for target in control agent scaleset; do
+  docker build -f deploy/docker/Dockerfile --target "$target" -t "ghcr.io/eutelic/runnerhub-$target:local" .
+done
+RUNNERHUB_IMAGE_TAG=local bash deploy/docker/init-release-env.sh
+sudo mkdir -p /var/lib/runnerhub
+docker compose --env-file deploy/docker/.env -f deploy/docker/compose.release.yaml up -d --pull never
+```
+
+**Add machine** can't use these images: the new machine pulls the agent from a registry, and `runnerhub-agent:local` is in none. Before you add one, set `RUNNERHUB_MACHINE_AGENT_IMAGE` in `deploy/docker/.env` to an image it can pull, either a published release such as `ghcr.io/eutelic/runnerhub-agent:vX.Y.Z` or your own build pushed to your registry, and run the last command again.
+
+`init-release-env.sh` refuses to overwrite an existing `.env`, such as one made for the source Compose stack. Pass it another file name in that case, and use that name with `--env-file`.
+
+### GitHub Enterprise Server
+
+Support is limited, and nothing has been tried on a real Enterprise Server. It was only tested against a fake server.
+
+- The oldest supported version is 3.19. RunnerHub asks for REST API version `2026-03-10` and uses `2022-11-28` when the server refuses it. GitHub's documentation lists only the older version for 3.19 and 3.20. If the server refuses both, the error says so and names the server.
+- Use the source Compose stack (`deploy/docker/compose.yaml`), whose listener serves one repository. Create the GitHub App on your server, then set `RUNNERHUB_GITHUB_API_URL` to `https://HOST/api/v3` and `RUNNERHUB_GITHUB_URL` to `https://HOST/OWNER/REPOSITORY`.
+- These work with `github.com` only: the dashboard's GitHub sign-in, **Connect** and App setup, shared organization pools, and the dynamic scale-set manager that the release and TrueNAS stacks use. Links to runs also point to `github.com`.
+
 ### Create the App with a setup link
 
 Once the stack is running without a GitHub App, print a one-time setup link in the folder with `compose.yaml`:
@@ -110,7 +145,7 @@ Once the stack is running without a GitHub App, print a one-time setup link in t
 docker compose exec control runnerhub-setup-link
 ```
 
-From a repository checkout, add the options you started the stack with, for example `docker compose --env-file .env -f deploy/docker/compose.release.yaml exec control runnerhub-setup-link`.
+From a repository checkout, add the options you started the stack with, for example `docker compose --env-file deploy/docker/.env -f deploy/docker/compose.release.yaml exec control runnerhub-setup-link`.
 
 Open the link, choose **My personal account** or **An organization**, and create the App on GitHub. For a personal App, RunnerHub then shows the account GitHub created it on. Confirm within 10 minutes if it is yours; that account becomes the administrator. If it isn't, cancel, delete the App on GitHub if it is on your account, and start again.
 
@@ -155,7 +190,7 @@ Keep the claim and binding files in place. If a claim is required and no valid c
 
 Recovery refuses to replace an existing owner. If the binding names a GitHub account, only that account can use the new claim, including after loss of `github-owner`. If you lose the binding as well, restore it from backup to retain the account restriction. With no binding or owner record, an admin can issue a new claim and must verify the account before confirming.
 
-**Personal App with an expired claim.** A personal App's binding names the only login that can become owner. If you reissue a claim and it expires (one hour) before you confirm, that bound login is refused (`ErrPending`) until you reissue again. Repeat the steps above; the binding keeps it restricted to the same account.
+**Personal App with an expired claim.** A personal App's binding names the only login that can become owner. If you reissue a claim and it expires (one hour) before you confirm, that bound login is refused until you reissue again. Repeat the steps above; the binding keeps it restricted to the same account.
 
 ### Recover an empty `github-owner` file
 
@@ -168,7 +203,7 @@ On state volumes without hard-link support (some FUSE/SMB/NFS mounts), the owner
 
 ### Protect browser session files
 
-RunnerHub saves session IDs, CSRF values, and GitHub OAuth access and refresh tokens in a JSON file in the control-plane state directory. Unexpired sessions are loaded again after a control-plane restart, so restarting the service does not sign everyone out. Expired sessions are ignored on load.
+RunnerHub saves session IDs, cross-site request forgery (CSRF) values, and GitHub OAuth access and refresh tokens in a JSON file in the control-plane state directory. Unexpired sessions are loaded again after a control-plane restart, so restarting the service does not sign everyone out. Expired sessions are ignored on load.
 
 RunnerHub requests mode `0700` when creating the state directory. Each time it saves `github-sessions.json`, it writes a temporary file with mode `0600`, replaces the session file, and reapplies mode `0600`. It does not tighten permissions on an existing state directory or its parents, and an existing session file can retain its old mode until the next save. Before the first GitHub sign-in, verify ownership and access modes for the state directory **and any existing session file**. The state directory is set by `RUNNERHUB_GITHUB_AUTH_STATE_DIR`, or defaults to the directory containing the control-plane database. Use the actual mounted host path rather than a path inside a different container. On Linux, you can inspect it with:
 
@@ -187,7 +222,7 @@ API keys remain available for automation and recovery.
 Click:
 
 ```text
-Install / manage repositories
+Add / manage accounts
 ```
 
 GitHub lets you install the RunnerHub App on an account/organization and choose all or selected repositories.

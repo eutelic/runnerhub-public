@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -127,6 +128,17 @@ func TestCleanExpiredCreateFailureReleasesOnlyItsReservation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// The clock jumps ahead, and another acknowledgement clears old commands.
+			clear := func(id string) {
+				t.Helper()
+				if err := r.Hub.Enqueue("A", agent.Command{ID: id, WorkerID: id, Type: agent.CommandInspect}); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.AckCommand(ctx, id, r.Now().AddDate(1, 0, 0)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clear("other")
 			result := agent.CommandResult{WorkerID: cmd.WorkerID, CommandID: cmd.ID, OK: false}
 			if err := r.Hub.HandleResult(ctx, "wrong-host", result); err == nil {
 				t.Fatal("accepted mismatched command")
@@ -153,6 +165,10 @@ func TestCleanExpiredCreateFailureReleasesOnlyItsReservation(t *testing.T) {
 			w, err := st.GetWorker(ctx, cmd.WorkerID)
 			if err != nil || w.State != core.WorkerDeleted || w.UnconfirmedCreate || w.FailureReason != "provisioning timed out" || len(r.Hub.Next("A")) != 0 {
 				t.Fatalf("unexpected cleanup after clean failure: %+v err=%v", w, err)
+			}
+			clear("last") // Nothing is open any more.
+			if _, err := st.GetCommand(ctx, cmd.ID); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("the finished create was kept: %v", err)
 			}
 		})
 	}

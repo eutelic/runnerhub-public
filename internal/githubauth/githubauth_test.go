@@ -2,6 +2,7 @@ package githubauth
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -237,6 +238,113 @@ func TestNonExpiringGitHubTokenHasNoSyntheticEightHourExpiry(t *testing.T) {
 	}
 	if tokens.AccessToken != "non-expiring-token" || !tokens.AccessExpiresAt.IsZero() {
 		t.Fatalf("unexpected non-expiring token metadata: %+v", tokens)
+	}
+}
+
+// Another success status may carry the tokens, which must not reach the log.
+func TestOAuthSuccessBodiesStayOutOfErrors(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"access_token":"gho_must-never-appear"}`
+		return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}, nil
+	})}
+	m, err := New(Config{
+		ClientID: "Iv1.test", ClientSecret: "secret", AppSlug: "runnerhub-test",
+		PublicURL: "http://runnerhub.local:8787", StateDir: t.TempDir(), HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/auth/github/callback", nil)
+	_, err = m.exchangeCode(req, "code")
+	if err == nil || !strings.Contains(err.Error(), "returned 201") || strings.Contains(err.Error(), "must-never-appear") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+// A proxy may write what it echoes in another form than it was sent in.
+func TestOAuthErrorBodiesRedactReencodedSecrets(t *testing.T) {
+	const secret = `sec+ret/va=l&u<e"x\y`
+	echoed := []string{
+		secret,
+		`sec%2Bret%2Fva%3Dl%26u%3Ce%22x%5Cy`,     // form
+		`sec%2bret%2fva%3dl%26u%3ce%22x%5cy`,     // form, lowercase hex
+		`sec+ret%2Fva=l&u%3Ce%22x%5Cy`,           // path
+		`sec+ret/va=l\u0026u\u003ce\"x\\y`,       // JSON
+		`sec+ret/va=l&u<e\"x\\y`,                 // JSON, <, > and & as they are
+		`sec+ret/va=l\\u0026u\\u003ce\\\"x\\\\y`, // JSON twice
+		`sec+ret\/va=l&u<e"x\y`,                  // only "/" escaped
+		`sec+ret\/va=l&u<e\"x\\y`,                // JSON with "/" escaped
+	}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(strings.Join(echoed, " "))), Header: make(http.Header), Request: r}, nil
+	})}
+	m, err := New(Config{
+		ClientID: "Iv1.test", ClientSecret: secret, AppSlug: "runnerhub-test",
+		PublicURL: "http://runnerhub.local:8787", StateDir: t.TempDir(), HTTPClient: client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.refreshAccessToken(t.Context(), "ghr_refresh")
+	want := "github oauth refresh returned 502: " + strings.TrimSpace(strings.Repeat("[REDACTED] ", len(echoed)))
+	if err == nil || err.Error() != want {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+// A visitor chooses the login code, so it must not be able to blow up the text
+// or to hide the start of the client secret from the search.
+func TestRedactSecretsWithAChosenCode(t *testing.T) {
+	const secret = "0123456789abcdef0123456789abcdef"
+	page := strings.Repeat("<!DOCTYPE html> ERROR ", 200)
+	if got := redactSecrets(page, []string{secret, "E"}); len(got) > 10*len(page) {
+		t.Errorf("%d bytes became %d", len(page), len(got))
+	}
+	got := redactSecrets(`{"client_secret":"`+secret+`"}`, []string{secret, `:"0`})
+	if strings.Contains(got, secret[1:]) {
+		t.Errorf("part of the secret is left: %s", got)
+	}
+}
+
+// A proxy in front of GitHub may answer with the request it received.
+func TestOAuthErrorBodiesRedactRequestSecrets(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusBadRequest, http.StatusBadGateway} {
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sent, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			body := "bad gateway for " + string(sent)
+			if status == http.StatusOK {
+				quoted, err := json.Marshal(body)
+				if err != nil {
+					return nil, err
+				}
+				body = `{"error":"proxy","error_description":` + string(quoted) + `}`
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}, nil
+		})}
+		m, err := New(Config{
+			ClientID: "Iv1.test", ClientSecret: "client+secret/value=", AppSlug: "runnerhub-test",
+			PublicURL: "http://runnerhub.local:8787", StateDir: t.TempDir(), HTTPClient: client,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://runnerhub.local:8787/auth/github/callback", nil)
+		_, exchangeErr := m.exchangeCode(req, "one-time+code")
+		_, refreshErr := m.refreshAccessToken(t.Context(), "ghr_refresh+token")
+		for _, err := range []error{exchangeErr, refreshErr} {
+			if err == nil || !strings.Contains(err.Error(), "[REDACTED]") {
+				t.Fatalf("status %d: err=%v", status, err)
+			}
+			// Exchange sends JSON, refresh a form, which escapes + / and =.
+			for _, secret := range []string{"client+secret", "client%2Bsecret", "one-time+code", "ghr_refresh"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("status %d: %q in %v", status, secret, err)
+				}
+			}
+		}
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 var publisherWorkflowName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\\.ya?ml$")
@@ -72,7 +73,7 @@ func (b *HTTPBackend) ListPublicationWorkflows(ctx context.Context, scope core.G
 	// sound against the complete list.
 	for page := 1; ; page++ {
 		if page > maxWorkflowListPages {
-			return nil, fmt.Errorf("repository has more than %d workflows; enter the publishing workflow filename", maxWorkflowListPages*workflowListPageSize)
+			return nil, publicerr.New(fmt.Sprintf("The repository has more than %d workflows; enter the publishing workflow's file name.", maxWorkflowListPages*workflowListPageSize), nil)
 		}
 		var payload struct {
 			TotalCount int `json:"total_count"`

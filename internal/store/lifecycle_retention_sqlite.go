@@ -11,6 +11,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/eutelic/runnerhub/internal/core"
 	"modernc.org/sqlite"
 )
 
@@ -68,6 +69,7 @@ const deleteClaimPrunable = `NOT EXISTS (
 // PruneRetention removes audit_events and provider_delete_results beyond the
 // configured age and row caps in bounded per-batch transactions, rolling older
 // provider_delete_result rows into provider_delete_summary via SQL aggregates.
+// It deletes other finished records only if opts.HistoryRetention is set.
 func (s *SQLite) PruneRetention(ctx context.Context, now time.Time, opts RetentionOptions) (RetentionPruneResult, error) {
 	opts = opts.withDefaults()
 	// Neither sweep may keep the other from running.
@@ -77,7 +79,14 @@ func (s *SQLite) PruneRetention(ctx context.Context, now time.Time, opts Retenti
 	}
 	out, err := s.pruneAuditRetention(ctx, now, opts)
 	out.JobDiagnosticsCleared = cleared
-	return out, errors.Join(diagnosticsErr, err)
+	var historyErr error
+	if opts.HistoryRetention > 0 {
+		out.History, historyErr = s.pruneHistory(ctx, now, opts)
+		if historyErr != nil {
+			historyErr = fmt.Errorf("prune history: %w", historyErr)
+		}
+	}
+	return out, errors.Join(diagnosticsErr, err, historyErr)
 }
 
 func (s *SQLite) pruneAuditRetention(ctx context.Context, now time.Time, opts RetentionOptions) (RetentionPruneResult, error) {
@@ -125,11 +134,12 @@ WHERE observed_at < ? AND `+deleteClaimPrunable+` ORDER BY observed_at, command_
 	}
 
 	if opts.DeleteResultMaxRows > 0 {
+		// Keep those written last. Their times can be wrong.
 		n, err := s.pruneInBatches(ctx, opts.BatchSize, func(ctx context.Context, tx *sql.Tx, limit int) (int64, error) {
 			return deleteBatch(ctx, tx, `DELETE FROM provider_delete_results WHERE rowid IN (
 SELECT rid FROM (
   SELECT rowid AS rid, command_id FROM provider_delete_results
-  ORDER BY observed_at DESC, command_id DESC LIMIT -1 OFFSET ?
+  ORDER BY rowid DESC LIMIT -1 OFFSET ?
 ) AS r WHERE `+deleteClaimPrunable+` LIMIT ?)`, opts.DeleteResultMaxRows, limit)
 		})
 		out.ProviderDeleteResultsDeleted += n
@@ -172,7 +182,12 @@ func (s *SQLite) pruneJobDiagnostics(ctx context.Context, now time.Time, opts Re
 		}
 	}
 	if opts.JobDiagnosticsMaxRows > 0 {
-		if err := clearAll(`SELECT data FROM workers WHERE `+captured+` IS NOT NULL ORDER BY `+captured+` DESC,id DESC LIMIT ? OFFSET ?`, opts.BatchSize, opts.JobDiagnosticsMaxRows); err != nil {
+		// The order in which captures were written is not stored. A time in the
+		// future comes from a clock that was ahead, so those go first. Otherwise
+		// they would push out every new capture.
+		future := now.Add(core.ListeningGap).UTC().Format(time.RFC3339)
+		if err := clearAll(`SELECT data FROM workers WHERE rowid IN (SELECT rowid FROM workers WHERE `+captured+` IS NOT NULL
+ORDER BY `+captured+`>?,`+captured+` DESC,id DESC LIMIT ? OFFSET ?)`, future, opts.BatchSize, opts.JobDiagnosticsMaxRows); err != nil {
 			return cleared, err
 		}
 	}

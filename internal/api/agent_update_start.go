@@ -73,7 +73,7 @@ func (s *Service) updateAgent(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusConflict, errors.New("host is draining and no safe reusable agent update exists"))
 		return
 	}
-	workers, err := s.Store.ListWorkers(r.Context())
+	workers, err := s.listNonDeletedWorkers(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("cannot inspect active host work"))
 		return
@@ -89,7 +89,11 @@ func (s *Service) updateAgent(w http.ResponseWriter, r *http.Request) {
 		HelperImage: s.AgentUpdateHelperImage,
 		Actor:       actor(r.Context()),
 	}
-	created, reused, err := leases.BeginAgentUpdateLease(r.Context(), lease)
+	created, reused, err := s.beginAgentUpdate(r.Context(), leases, lease)
+	if statusErr := (hostStatusError{}); errors.As(err, &statusErr) {
+		problem(w, statusErr.status, statusErr.err)
+		return
+	}
 	if err != nil {
 		if errors.Is(err, store.ErrAgentUpdateBusy) && reusableAgentUpdateState(created.State) {
 			s.respondReusedAgentUpdate(w, r, created, in)
@@ -119,6 +123,20 @@ func (s *Service) updateAgent(w http.ResponseWriter, r *http.Request) {
 		go s.performHostAgentUpdate(created)
 	}
 	writeJSON(w, http.StatusAccepted, resp)
+}
+
+// beginAgentUpdate drains the host, unless it may be suspended at any moment.
+func (s *Service) beginAgentUpdate(ctx context.Context, leases store.AgentUpdateLeaseStore, lease store.AgentUpdateLease) (store.AgentUpdateLease, bool, error) {
+	s.workerScheduleMu.Lock()
+	defer s.workerScheduleMu.Unlock()
+	h, err := s.Store.GetHost(ctx, lease.HostID)
+	if err == nil {
+		err = refuseAsleep(h)
+	}
+	if err != nil {
+		return store.AgentUpdateLease{}, false, err
+	}
+	return leases.BeginAgentUpdateLease(ctx, lease)
 }
 
 type updateAgentRequest struct {
@@ -182,7 +200,7 @@ func (s *Service) agentUpdateStartRefusal(h core.Host, pre AgentUpdatePreflight,
 func (s *Service) respondReusedAgentUpdate(w http.ResponseWriter, r *http.Request, op store.AgentUpdateLease, in updateAgentRequest) {
 	resp := map[string]any{"operation": op, "reused": true}
 	if in.Force && op.State == "draining" {
-		workers, err := s.Store.ListWorkers(r.Context())
+		workers, err := s.listNonDeletedWorkers(r.Context())
 		if err != nil {
 			problem(w, http.StatusInternalServerError, errors.New("cannot inspect active host work"))
 			return
@@ -208,7 +226,7 @@ func (s *Service) respondReusedAgentUpdate(w http.ResponseWriter, r *http.Reques
 // background coordinator still waits for the drain gate (zero workers and
 // cleanup reservations) before dispatching the detached updater.
 func (s *Service) forceDrainAgentUpdateHost(ctx context.Context, op store.AgentUpdateLease) int {
-	workers, err := s.Store.ListWorkers(ctx)
+	workers, err := s.listNonDeletedWorkers(ctx)
 	if err != nil {
 		return 0
 	}

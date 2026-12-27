@@ -111,6 +111,10 @@ func TestCPUOvercommitFollowsHeartbeatTelemetry(t *testing.T) {
 	if err := db.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	pool, err = db.GetPool(ctx, pool.ID) // Admission compares it with the saved one.
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc := &Service{Store: db, Hub: hub, Scheduler: scheduler.Scheduler{Store: db}}
 	handler := svc.Handler()
 	heartbeat := func(busy string) {

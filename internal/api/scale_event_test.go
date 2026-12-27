@@ -489,7 +489,7 @@ func TestScaleEventCompletionAfterCleanProviderExit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.State != wantState || got.JobResult != "success" || got.CompletedAt.IsZero() || !got.StartedAt.IsZero() || !got.RegisteredAt.IsZero() || !got.FailedAt.IsZero() {
+			if got.State != wantState || got.JobResult != "success" || got.CompletedAt.IsZero() || !got.StartedAtEstimated || !got.RegisteredAt.IsZero() || !got.FailedAt.IsZero() {
 				t.Fatalf("completion lost job evidence or changed cleanup: %+v", got)
 			}
 			if extra := hub.Next(wk.HostID); len(extra) != 0 {
@@ -686,7 +686,7 @@ func TestRegistrationCompletionBrokerIdentity(t *testing.T) {
 		if err != nil || rec.Code != tc.want || got.GitHubJobID != wk.GitHubJobID {
 			t.Fatalf("job %q recorded %q: %d %s %v", tc.id, tc.recorded, rec.Code, rec.Body.String(), err)
 		}
-		if tc.want == 200 && (got.JobID != broker || got.State != core.WorkerCompleted || !got.StartedAt.IsZero()) {
+		if tc.want == 200 && (got.JobID != broker || got.State != core.WorkerCompleted || !got.StartedAtEstimated) {
 			t.Fatalf("incorrect completion: %+v", got)
 		}
 		if tc.want == 409 && got.State != core.WorkerRegistering {
@@ -790,7 +790,7 @@ func TestScaleEventFirstStartAfterExitIsIgnored(t *testing.T) {
 func TestScaleEventCompletionAfterExitRecordsResult(t *testing.T) {
 	exitCode := 0
 	exited := agent.CommandResult{OK: true, State: &provider.WorkerState{State: core.WorkerCompleted, ExitCode: &exitCode}}
-	createFailed := agent.CommandResult{SafeError: "create failed"}
+	createFailed := agent.CommandResult{SafeError: "missing worker spec"}
 	for _, tc := range []struct {
 		name    string
 		state   core.WorkerState
@@ -804,7 +804,7 @@ func TestScaleEventCompletionAfterExitRecordsResult(t *testing.T) {
 		{name: "idle exit then started, removed", state: core.WorkerReady, started: "after", result: exited, deleted: true},
 		{name: "busy exit", state: core.WorkerReady, started: "before", result: exited},
 		{name: "busy exit, removed", state: core.WorkerReady, started: "before", result: exited, deleted: true},
-		{name: "create failed after the job started", state: core.WorkerProvisioning, started: "before", result: createFailed, reason: "create failed"},
+		{name: "create failed after the job started", state: core.WorkerProvisioning, started: "before", result: createFailed, reason: "missing worker spec"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()

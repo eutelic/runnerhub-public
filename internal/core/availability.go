@@ -49,6 +49,7 @@ type MaintenanceWindow struct {
 const (
 	UnavailableMaintenance = "maintenance"
 	UnavailableSchedule    = "schedule"
+	UnavailableSleep       = "sleep"
 )
 
 // HostUnavailability explains why a host's own settings keep new work off it
@@ -62,8 +63,12 @@ type HostUnavailability struct {
 
 // UnavailableAt evaluates the maintenance window and schedule at now. Hosts
 // with neither are always available. A schedule that cannot be evaluated keeps
-// new work off the host.
+// new work off the host, and so does a request to sleep until the host is
+// offline: a sleeping host can be woken for work.
 func (h Host) UnavailableAt(now time.Time) *HostUnavailability {
+	if h.Sleep != nil && h.State != HostOffline {
+		return &HostUnavailability{Kind: UnavailableSleep, Reason: "going to sleep because it was idle"}
+	}
 	if m := h.MaintenanceWindow; m != nil && !now.Before(m.Start) && now.Before(m.End) {
 		return &HostUnavailability{
 			Kind: UnavailableMaintenance, Until: m.End.UTC(),

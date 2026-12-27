@@ -2,6 +2,7 @@
 import argparse
 import base64
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +11,18 @@ import time
 
 WORKFLOW = ".github/workflows/runnerhub-smoke.yml"
 TEMPLATE = Path(__file__).resolve().parents[1] / WORKFLOW
+
+
+def say(*text):
+    """Print, but never let a closed terminal end the command or change its exit status."""
+    try:
+        print(*text, flush=True)
+    except OSError:
+        try:
+            sys.stdout.flush()
+        except OSError:
+            # The unsent text stays buffered, and Python would exit with status 120 for it.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
 def api(path, payload=None):
@@ -34,7 +47,7 @@ def read(path):
         try:
             return api(path)
         except (OSError, subprocess.SubprocessError, ValueError):
-            print(f"GitHub did not answer. Trying again in {delay} seconds.", flush=True)
+            say(f"GitHub did not answer. Trying again in {delay} seconds.")
             time.sleep(delay)
     return api(path)
 
@@ -52,7 +65,7 @@ def preflight(repo, path=WORKFLOW, template=TEMPLATE):
     workflow = api(f"{repo}/actions/workflows/{Path(path).name}")
     if workflow["state"] != "active" or workflow["path"] != path:
         raise ValueError(f"Enable {path} on {branch} first.")
-    print(f"{metadata['full_name']} @ {branch} • {Path(path).stem} workflow active • runs-on: runnerhub")
+    say(f"{metadata['full_name']} @ {branch} • {Path(path).stem} workflow active • runs-on: runnerhub")
     return branch
 
 
@@ -100,7 +113,7 @@ def local_preflight(daemon, repository):
         raise ValueError("Local runnerhub listener is not ready. Check dev-instance.sh logs scaleset.")
     if route["status"] != "ready" or not route.get("poolId") or not route.get("eligibleHostCount"):
         raise ValueError("Local runnerhub route is blocked. Check eligible hosts in the dev dashboard.")
-    print(f"Local runnerhub listener ready for {repository}.")
+    say(f"Local runnerhub listener ready for {repository}.")
 
 
 def verify_local(daemon, runner, since):
@@ -115,12 +128,12 @@ def verify_local(daemon, runner, since):
     ], text=True, stdout=subprocess.PIPE, timeout=15, check=True)
     if runner not in result.stdout.splitlines():
         raise ValueError("No matching local runner event. Check dev pool routing or retry --watch after worker exit.")
-    print(f"Verified {runner} in the isolated dev daemon.")
+    say(f"Verified {runner} in the isolated dev daemon.")
 
 
 def watch(repo, run_id, timeout, daemon=None):
     path = f"{repo}/actions/runs/{run_id}"
-    print(f"https://github.com/{repo.removeprefix('repos/')}/actions/runs/{run_id}", flush=True)
+    say(f"https://github.com/{repo.removeprefix('repos/')}/actions/runs/{run_id}")
     deadline = time.monotonic() + timeout
     previous = None
     while True:
@@ -129,11 +142,11 @@ def watch(repo, run_id, timeout, daemon=None):
             raise ValueError("Expected a manually dispatched RunnerHub smoke run.")
         if run["status"] != previous:
             previous = run["status"]
-            print(previous, flush=True)
+            say(previous)
         if previous == "completed":
             jobs = read(f"{path}/jobs")["jobs"]
             for job in jobs:
-                print(f"{job['name']}: {job['conclusion']} (runner: {job['runner_name'] or 'unassigned'})")
+                say(f"{job['name']}: {job['conclusion']} (runner: {job['runner_name'] or 'unassigned'})")
             if run["conclusion"] != "success":
                 return 1
             for job in jobs:
@@ -183,7 +196,7 @@ def offline_smoke(checkout):
     if not arch:
         raise ValueError("Unsupported runner image architecture.")
 
-    print("Running the smoke step offline with simulated runner variables.", flush=True)
+    say("Running the smoke step offline with simulated runner variables.")
     return subprocess.run([
         "docker", "run", "--pull=never", "--rm", "--network=none", "--read-only",
         "--cap-drop=ALL", "--tmpfs", "/tmp:rw,size=32m", "--entrypoint", "/bin/bash",

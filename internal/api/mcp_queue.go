@@ -235,6 +235,7 @@ func (s *Service) queuePoolEvidence(ctx context.Context, repos []string, pools m
 	}
 	hosts, workers, placementErr := s.Store.PlacementSnapshot(ctx)
 	maintenance, maintenanceErr := s.maintenanceState(ctx)
+	refusals, refusalErr := s.runnerRefusals(ctx, now)
 
 	statuses := s.scaleSetStatusSnapshot()
 
@@ -245,13 +246,14 @@ func (s *Service) queuePoolEvidence(ctx context.Context, repos []string, pools m
 				continue
 			}
 			item := queueListenerEvidence(pool, statuses[pool.ID], now)
-			if placementErr == nil && maintenanceErr == nil {
+			if placementErr == nil && maintenanceErr == nil && refusalErr == nil {
 				health := fleet.PoolHealth(pool, hosts, workers, now)
 				if maintenance.Paused {
 					health.Healthy = false
 					health.CapacityLimit = min(health.CapacityLimit, health.ActiveWorkers)
 					health.Reasons = append(health.Reasons, "RunnerHub maintenance is pausing new workers.")
 				}
+				applyRunnerRefusal(pool, refusals, &health, nil, now)
 				item.Capacity = &health
 			}
 			evidence[pool.ID] = item

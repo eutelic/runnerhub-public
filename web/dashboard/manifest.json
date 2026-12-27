@@ -16,6 +16,7 @@
   "dashboard/efficiency.js",
   "dashboard/repositories.js",
   "dashboard/machines.js",
+  "dashboard/forget.js",
   "dashboard/refresh.js",
   "dashboard/events.js",
   "app.js"

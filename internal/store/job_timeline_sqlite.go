@@ -14,6 +14,7 @@ import (
 func (s *SQLite) migrateJobTimeline(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `
 CREATE INDEX IF NOT EXISTS idx_workers_job_id ON workers(json_extract(data,'$.jobId'));
+CREATE INDEX IF NOT EXISTS idx_workers_github_job_id ON workers(json_extract(data,'$.githubJobId')) WHERE json_extract(data,'$.githubJobId') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_audit_worker_resource ON audit_events(resource_id,id) WHERE resource_type='worker';
 `)
 	return err
@@ -98,6 +99,9 @@ WHERE worker_id=? AND host_id=? ORDER BY rowid LIMIT 50`, workerID, hostID)
 	return out, rows.Err()
 }
 
+const workersByJobIDQuery = `SELECT data FROM workers WHERE json_extract(data,'$.jobId')=? OR json_extract(data,'$.githubJobId')=?
+ORDER BY rtrim(updated_at,'Z') DESC,id DESC LIMIT ?`
+
 // ListWorkersByJobID returns every worker attempt recorded for a GitHub job,
 // newest first, including deleted historical workers.
 func (s *SQLite) ListWorkersByJobID(ctx context.Context, jobID string, limit int) ([]core.Worker, error) {
@@ -106,8 +110,7 @@ func (s *SQLite) ListWorkersByJobID(ctx context.Context, jobID string, limit int
 	}
 	// Worker writes use UTC RFC3339Nano. Strip the trailing Z so a shorter
 	// fractional prefix sorts before its longer, later extension.
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM workers WHERE json_extract(data,'$.jobId')=? OR json_extract(data,'$.githubJobId')=?
-ORDER BY rtrim(updated_at,'Z') DESC,id DESC LIMIT ?`, jobID, jobID, limit)
+	rows, err := s.db.QueryContext(ctx, workersByJobIDQuery, jobID, jobID, limit)
 	if err != nil {
 		return nil, err
 	}

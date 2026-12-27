@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -32,6 +33,7 @@ type idleRemoval struct {
 	requests int // for replacement runners
 	outdated []string
 	health   string
+	waiting  bool // messages may be waiting, so a runner that is gone may have run a job
 
 	remove    func(ctx context.Context, id int64) error // replaces a normal answer
 	lookup    func(ctx context.Context, id int64) error
@@ -59,6 +61,10 @@ func (r *idleRemoval) GetRunner(ctx context.Context, id int) (*scaleset.RunnerRe
 		return nil, scaleset.RunnerNotFoundError
 	}
 	return &scaleset.RunnerReference{ID: id, Name: runnerName(int64(id))}, nil
+}
+
+func (r *idleRemoval) GetRunnerByName(context.Context, string) (*scaleset.RunnerReference, error) {
+	return nil, errors.New("no interrupted request in this test")
 }
 
 func (r *idleRemoval) GenerateJitRunnerConfig(context.Context, *scaleset.RunnerScaleSetJitRunnerSetting, int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -127,6 +133,9 @@ func (r *idleRemoval) restart() {
 		max: 100, github: r, logger: slog.New(slog.DiscardHandler), journal: r.journal, names: map[string]string{},
 		hub: runnerHubClient{base: "http://hub", poolID: "p", http: &http.Client{Transport: r}},
 	}
+	if !r.waiting {
+		r.lastEmptyPoll = time.Now().Add(1000 * time.Hour)
+	}
 }
 
 func (r *idleRemoval) record(t *testing.T, ids ...int64) {
@@ -156,7 +165,7 @@ func (r *idleRemoval) replaces(t *testing.T, jobs int) {
 }
 
 func (r *idleRemoval) unsettled() int {
-	entries, _ := os.ReadDir(string(r.journal))
+	entries, _ := filepath.Glob(filepath.Join(string(r.journal), "*.json"))
 	return len(entries)
 }
 
@@ -424,7 +433,7 @@ func TestUnwrittenConfirmationIsLookedUp(t *testing.T) {
 
 // After a rollback, an older listener must accept the records.
 func TestOlderListenerReadsRemovalRecord(t *testing.T) {
-	raw, err := json.Marshal(registration{RemovalOnly: true, AskedAt: time.Now(), Removed: true, Name: "a", ID: 1})
+	raw, err := json.Marshal(registration{RemovalOnly: true, AskedAt: time.Now(), Gone: true, Removed: true, Name: "a", ID: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,6 +462,8 @@ func TestRemovalsNeverGoBelowDemand(t *testing.T) {
 func simulateRemovals(t *testing.T, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, 1))
 	r := newIdleRemoval(t, 12)
+	r.waiting = true
+	r.restart()
 	healthy, created := false, 12
 	fails := func() bool { return !healthy && rng.IntN(3) == 0 }
 	late := map[int64]time.Time{} // when GitHub will carry out a failed request
@@ -525,10 +536,13 @@ func simulateRemovals(t *testing.T, seed uint64) {
 			created++
 			r.workers = append(r.workers, readyWorker(int64(created)))
 		}
+		if rng.IntN(4) == 0 {
+			r.lastEmptyPoll = time.Now()
+		}
 		pass(rng.IntN(13))
 	}
 	healthy = true
-	for range 3 {
+	for range 5 {
 		time.Sleep(removalSettles)
 		carryOut()
 		pass(2)
@@ -672,15 +686,18 @@ func TestNamedIdleRunnersAreRetired(t *testing.T) {
 		{"older control plane", "", 2, 0, nil, 2, 0, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newIdleRemoval(t, 2)
-			r.min = tc.min
-			r.health = `{"healthy":true,"warmAllowed":true,"warmSlots":0,"capacityLimit":4,"maxIdleAgeSeconds":1800` + tc.named + `}`
-			for i := range r.workers {
-				r.workers[i].RegisteredAt = time.Now().Add(time.Duration(i-10) * time.Second)
-			}
-			r.remove = failFor(2, tc.removeErr)
-			r.pass(t, tc.jobs)
-			r.want(t, tc.count, tc.record, tc.steps...)
+			// A pass has a time budget, which slow journal writes must not use up.
+			synctest.Test(t, func(t *testing.T) {
+				r := newIdleRemoval(t, 2)
+				r.min = tc.min
+				r.health = `{"healthy":true,"warmAllowed":true,"warmSlots":0,"capacityLimit":4,"maxIdleAgeSeconds":1800` + tc.named + `}`
+				for i := range r.workers {
+					r.workers[i].RegisteredAt = time.Now().Add(time.Duration(i-10) * time.Second)
+				}
+				r.remove = failFor(2, tc.removeErr)
+				r.pass(t, tc.jobs)
+				r.want(t, tc.count, tc.record, tc.steps...)
+			})
 		})
 	}
 }
@@ -702,4 +719,84 @@ func TestNamedRunnerStillFirstAfterFailedRemoval(t *testing.T) {
 	r.tryRemoval(2)
 	r.pass(t, 0)
 	r.want(t, 1, 0, "remove 2", "idle-removed 2")
+}
+
+// A runner that is gone may just have run a job whose messages are waiting. It
+// is not capacity, but it is not called idle until those would have arrived.
+func TestGoneRunnerIsNotCalledIdleWhileMessagesMayWait(t *testing.T) {
+	for _, known := range []string{"refused removal", "lookup"} {
+		start := func(t *testing.T) *idleRemoval {
+			r := newIdleRemoval(t, 1)
+			r.waiting, r.gone[1] = true, true
+			r.restart()
+			step := "remove 1"
+			if known == "lookup" {
+				r.record(t, 1)
+				step = "look up 1"
+			}
+			r.pass(t, 0)
+			r.want(t, 0, 1, step)
+			return r
+		}
+		for name, check := range map[string]func(*testing.T, *idleRemoval){
+			"empty poll": func(t *testing.T, r *idleRemoval) {
+				time.Sleep(time.Second)
+				r.pass(t, 0)
+				r.want(t, 0, 1)
+				r.hasAssignedStats, r.lastAssignedJobs = true, 0
+				if err := r.Scale(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+				r.want(t, 0, 0, "idle-removed 1")
+			},
+			"busy pool": func(t *testing.T, r *idleRemoval) {
+				time.Sleep(removalSettles - time.Second)
+				r.pass(t, 0)
+				r.want(t, 0, 1)
+				time.Sleep(time.Second)
+				r.pass(t, 0)
+				r.want(t, 0, 0, "idle-removed 1")
+			},
+			// The first pass of a new listener comes before its first poll.
+			"restart after a long time": func(t *testing.T, r *idleRemoval) {
+				time.Sleep(time.Hour)
+				r.restart()
+				r.lookup = func(context.Context, int64) error { return errGitHub }
+				r.pass(t, 0)
+				r.want(t, 0, 1)
+				time.Sleep(removalSettles)
+				r.pass(t, 0)
+				r.want(t, 0, 0, "idle-removed 1")
+			},
+			"job started": func(t *testing.T, r *idleRemoval) {
+				r.workers[0].State, r.workers[0].JobID = "busy", "job"
+				time.Sleep(time.Hour)
+				r.pass(t, 1)
+				r.want(t, 1, 0)
+			},
+			"job completed": func(t *testing.T, r *idleRemoval) {
+				r.workers[0].State = "cleanup_pending"
+				time.Sleep(time.Hour)
+				r.pass(t, 0)
+				r.want(t, 0, 0, "remove 1") // already gone, so this only clears the record
+			},
+			"replacement": func(t *testing.T, r *idleRemoval) {
+				r.replaces(t, 1)
+				r.want(t, 0, 1)
+			},
+		} {
+			t.Run(known+"/"+name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) { check(t, start(t)) })
+			})
+		}
+	}
+}
+
+// Removing a runner that is still there proves that it had no job.
+func TestRemovedRunnerIsIdleAtOnce(t *testing.T) {
+	r := newIdleRemoval(t, 1)
+	r.waiting = true
+	r.restart()
+	r.pass(t, 0)
+	r.want(t, 0, 0, "remove 1", "idle-removed 1")
 }

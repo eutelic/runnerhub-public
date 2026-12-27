@@ -42,3 +42,14 @@ type AgentUpdateLeaseLister interface {
 	ListAgentUpdateLeases(context.Context, int) ([]AgentUpdateLease, error)
 	GetAgentUpdateLeaseByOperation(context.Context, string) (AgentUpdateLease, error)
 }
+
+// AgentUpdateEnded reports whether an update in this state left a known agent
+// running. Unknown, review and timed-out swaps block retries across restarts.
+func AgentUpdateEnded(state string) bool {
+	switch state {
+	case "succeeded", "rolled-back", "aborted-before-swap":
+		return true
+	default:
+		return false
+	}
+}

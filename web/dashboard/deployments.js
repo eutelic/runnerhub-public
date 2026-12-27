@@ -45,6 +45,8 @@ function renderManagedDeployerApps(apps){
     const lastStatus=automatic?.lastResult?
       '<span class="muted small">Last publishing run: '+esc(automatic.lastResult)+
       (automatic.lastDetail?' · '+esc(automatic.lastDetail):'')+'</span>':'';
+    const waitingStatus=automatic?.waiting?
+      '<span class="muted small">Automatic redeploy: '+esc(automatic.waiting)+'</span>':'';
     const lastDeploy=app.lastDeployment;
     const deployStatus=lastDeploy?.result?
       '<span class="muted small">Last deployment: '+esc(lastDeploy.result)+
@@ -55,7 +57,7 @@ function renderManagedDeployerApps(apps){
         '<span class="muted small">'+esc(app.state||'Unknown state')+
         (isProtected?' · Managed by existing deployment configuration':'')+'</span>'+
         (app.images?.length?'<span class="muted small">Images: '+esc(app.images.join(', '))+'</span>':'')+
-        lastStatus+deployStatus+
+        lastStatus+waitingStatus+deployStatus+
       '</div>'+
       '<div class="deployer-app-actions">'+
         '<label class="check-row"><input type="checkbox" data-deployer-enabled="'+name+'" '+
@@ -126,11 +128,11 @@ function renderDeployerStatus(status,maintenance={}){
   const outdated=Boolean(status?.outdated??String(status?.detail||'').includes('outdated'));
   show(els.repairDeployer,Boolean(status?.configured&&status.available!==false&&outdated));
   if(!status||status.available===false){
-    els.deployerSummary.textContent=maintenance.paused?'Draining CI':'Unavailable';
+    els.deployerSummary.textContent=maintenance.paused?'Draining CI':status?.adminOnly?'Admin only':'Unavailable';
     // Paused admissions must stay recoverable even when the deployer
     // bootstrap cannot be read.
     els.deployerStatus.innerHTML=esc(status?.detail||'Deployer bootstrap is unavailable on this RunnerHub instance.')+maintenanceBanner(maintenance);
-    if(els.deployerAppsList)els.deployerAppsList.textContent='Deployer unavailable.';
+    if(els.deployerAppsList)els.deployerAppsList.textContent=status?.adminOnly?'Admin access is required.':'Deployer unavailable.';
     return;
   }
   if(!status.configured){

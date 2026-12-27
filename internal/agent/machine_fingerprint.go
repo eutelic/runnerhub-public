@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/hostinfo"
 )
 
 // machineFingerprintNamespace keys every digest to RunnerHub so the value
@@ -124,6 +125,18 @@ func namespacedFingerprint(source, raw string) *core.MachineFingerprint {
 	mac := hmac.New(sha256.New, []byte(raw))
 	mac.Write([]byte(machineFingerprintNamespace + source))
 	return &core.MachineFingerprint{Source: source, Hash: hex.EncodeToString(mac.Sum(nil))}
+}
+
+// ReadMachineClock returns nil where the kernel does not tell how long the
+// machine was suspended.
+func ReadMachineClock(fsys fs.FS) *core.MachineClock {
+	raw, err := fs.ReadFile(fsys, "proc/sys/kernel/random/boot_id")
+	id := strings.ToLower(strings.TrimSpace(string(raw)))
+	suspended, ok := hostinfo.Suspended()
+	if err != nil || !isUUID(id) || !ok {
+		return nil
+	}
+	return &core.MachineClock{BootID: namespacedFingerprint("boot-id", id).Hash, SuspendedMillis: suspended.Milliseconds()}
 }
 
 func isHex(s string) bool {

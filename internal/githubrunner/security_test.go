@@ -75,3 +75,42 @@ func TestRepositorySecurityRejectsWorkflowAllowlistClaim(t *testing.T) {
 		t.Fatal("repository-scoped workflow allowlist was presented as enforceable")
 	}
 }
+
+func TestOrganizationPoolFollowsRepositoryID(t *testing.T) {
+	group := RunnerGroup{ID: 7, Name: "ci", Visibility: "selected"}
+	for name, tc := range map[string]struct {
+		installed []Repository
+		exposed   bool
+		unclear   bool
+	}{
+		"unchanged":                {[]Repository{{ID: 1, FullName: "acme/app", Private: true}}, false, false},
+		"renamed and public":       {[]Repository{{ID: 1, FullName: "acme/new"}}, true, true},
+		"name taken, then public":  {[]Repository{{ID: 1, FullName: "acme/new"}, {ID: 2, FullName: "acme/app", Private: true}}, true, false},
+		"name taken, saved gone":   {[]Repository{{ID: 2, FullName: "acme/app", Private: true}}, false, true},
+		"another one is public":    {[]Repository{{ID: 1, FullName: "acme/app", Private: true}, {ID: 3, FullName: "acme/other"}}, false, false},
+		"name taken, both private": {[]Repository{{ID: 1, FullName: "acme/new", Private: true}, {ID: 2, FullName: "acme/app", Private: true}}, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := securePool()
+			p.AllowedWorkflows = nil
+			p.SetRepositoryID("acme/app", 1)
+			got, err := InspectPoolSecurity(t.Context(), installedCatalog{fakeCatalog{group: group}, tc.installed}, p)
+			if err != nil || (len(got.Exposed) > 0) != tc.exposed || got.Unclear != tc.unclear {
+				t.Fatalf("%+v %v", got, err)
+			}
+		})
+	}
+}
+
+// installedCatalog has repositories that are not in the runner group.
+type installedCatalog struct {
+	fakeCatalog
+	installed []Repository
+}
+
+func (c installedCatalog) ForOrganizationInstallation(context.Context, core.GitHubScope, int64) (Catalog, error) {
+	return c, nil
+}
+func (c installedCatalog) ListRepositories(context.Context, core.GitHubScope) ([]Repository, error) {
+	return c.installed, nil
+}

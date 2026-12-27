@@ -214,7 +214,10 @@ func TestExistingDirectoryIsNeverChanged(t *testing.T) {
 	openTestStore(t, path)
 	m := newTestManager(t, path, 7)
 	dir := m.settings.Dir
-	if err := os.Mkdir(dir, 0o755); err != nil {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil { // Test the unsafe mode even with a restrictive umask.
 		t.Fatal(err)
 	}
 	if _, err := m.snapshot(context.Background(), kindScheduled); err == nil || !strings.Contains(err.Error(), "0700") {

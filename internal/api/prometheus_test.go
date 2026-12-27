@@ -113,6 +113,7 @@ func prometheusFixture(t *testing.T) *Service {
 		{ID: "worker-busy", JobID: "job-secret", State: core.WorkerBusy, HostID: "h1", ProviderHandle: "c", Resources: res, StartedAt: now},
 		{ID: "worker-startup-failed", State: core.WorkerDeleted, FailedAt: now.Add(-time.Minute)},
 		{ID: "worker-job-failed", State: core.WorkerDeleted, StartedAt: now.Add(-time.Hour), FailedAt: now.Add(-time.Minute), JobResult: "failure"},
+		{ID: "worker-crashed", State: core.WorkerDeleted, StartedAt: now.Add(-time.Hour), FailedAt: now.Add(-time.Minute), CompletedAt: now, JobResult: "completed"},
 		{ID: "worker-cleanup-failed", State: core.WorkerDeleted, StartedAt: now.Add(-time.Hour), FailedAt: now.Add(-time.Minute), JobResult: "success"},
 		{ID: "worker-failed-long-ago", State: core.WorkerDeleted, FailedAt: now.Add(-2 * time.Hour)},
 	} {
@@ -156,7 +157,7 @@ func TestPrometheusExposition(t *testing.T) {
 		`runnerhub_workers` + p1 + `,state="ready"}`:                                  0,
 		`runnerhub_pool_max_workers` + p1 + `}`:                                       4,
 		`runnerhub_recent_worker_failures` + p1 + `,phase="startup"}`:                 1,
-		`runnerhub_recent_worker_failures` + p1 + `,phase="job"}`:                     1,
+		`runnerhub_recent_worker_failures` + p1 + `,phase="job"}`:                     2,
 		`runnerhub_listener_state` + p1 + `,state="ready"}`:                           1,
 		`runnerhub_listener_state` + p1 + `,state="stale"}`:                           0,
 		`runnerhub_host_state{host_id="h1",host="nas",state="online"}`:                1,

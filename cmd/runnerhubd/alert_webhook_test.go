@@ -38,8 +38,13 @@ func TestAlertWebhookIsJoinedBeforeTheStoreCloses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	svc := &apihttp.Service{Store: st}
+	// Nothing is sent before a first sample, and the webhook looks only every 15
+	// seconds, so take the sample first.
+	go svc.RunFleetAlertMonitor(ctx, time.Hour)
+	for svc.FleetAlertsHeld(ctx) {
+		time.Sleep(time.Millisecond)
+	}
 	wait := startAlertWebhook(ctx, svc, st, "")
-	go svc.RunFleetAlertMonitor(ctx, time.Hour) // nothing is sent before a first sample
 	<-started
 	cancel()
 	time.AfterFunc(200*time.Millisecond, func() { close(release) })

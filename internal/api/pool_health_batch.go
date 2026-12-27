@@ -57,6 +57,20 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	includeQueue := r.URL.Query().Get("includeQueue") == "true"
+	history := core.RunnerRefusalWindow
+	if includeQueue {
+		// summarizeRecentPoolQueue and the loop below discard workers with
+		// StartedAt before now-7d. Because row updated_at >= StartedAt for all
+		// writes, windowing at 7d+24h returns a strict superset with identical output.
+		history = 7*24*time.Hour + workerWindowSkewMargin
+	}
+	historicalWorkers, err := s.listWorkersForWindow(r.Context(), now.Add(-history))
+	if err != nil {
+		problem(w, http.StatusInternalServerError, err)
+		return
+	}
+	refusals := core.RunnerRefusals(historicalWorkers, now)
 	demand := s.warmDemandSnapshot(now)
 	var admission scheduler.AdmissionDiagnostics
 	var statuses map[string]scaleSetStatusResponse
@@ -75,15 +89,7 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 	}
 	result := make([]poolHealthView, 0, len(pools))
 	var historyByPool map[string][]core.Worker
-	if r.URL.Query().Get("includeQueue") == "true" {
-		// summarizeRecentPoolQueue and the loop below discard workers with
-		// StartedAt before now-7d. Because row updated_at >= StartedAt for all
-		// writes, windowing at 7d+24h returns a strict superset with identical output.
-		historicalWorkers, err := s.listWorkersForWindow(r.Context(), now.Add(-7*24*time.Hour-workerWindowSkewMargin))
-		if err != nil {
-			problem(w, http.StatusInternalServerError, err)
-			return
-		}
+	if includeQueue {
 		historyByPool = make(map[string][]core.Worker)
 		for _, worker := range historicalWorkers {
 			if !worker.StartedAt.Before(now.Add(-7 * 24 * time.Hour)) {
@@ -91,6 +97,7 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	s.refreshWarmHistory(r.Context(), now, pools...)
 	for _, pool := range pools {
 		health := fleet.PoolHealth(pool, hosts, workers, now)
 		if maintenance.Paused {
@@ -98,7 +105,8 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 			health.Reasons = append(health.Reasons, "RunnerHub maintenance: new CI admissions paused for self-redeployment")
 			health.CapacityLimit = min(health.CapacityLimit, health.ActiveWorkers)
 		}
-		item := poolHealthView{Health: health, poolWarmStatus: warmStatus(pool, allPools, hosts, workers, demand, maintenance.Paused, now), RoutingConflicts: poolRoutingConflicts(pool, allPools)}
+		item := poolHealthView{Health: health, poolWarmStatus: s.poolWarmStatusFromMemory(pool, allPools, hosts, workers, demand, maintenance.Paused, now), RoutingConflicts: poolRoutingConflicts(pool, allPools)}
+		applyRunnerRefusal(pool, refusals, &item.Health, &item.poolWarmStatus, now)
 		if includeAdmission {
 			listener := queueListenerEvidence(pool, statuses[pool.ID], now)
 			item.Admission = admission.ForPool(pool, listener.ListenerState)

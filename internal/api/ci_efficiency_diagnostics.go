@@ -316,6 +316,7 @@ type ciJobCoverageCounts struct {
 	jobs                   int
 	queueSamples           int
 	queueMissingBeyondFill int
+	queueStartEstimated    int
 	missingRunIdentity     int
 	missingUsage           int
 	validationIdentity     int
@@ -398,6 +399,9 @@ func buildJobCoverageGaps(repository string, counts ciJobCoverageCounts) []ciEff
 		if counts.queueMissingBeyondFill > 0 {
 			detail += fmt.Sprintf(" %d of them started more than %d days ago, outside the queue backfill window, and will stay unmeasured.",
 				counts.queueMissingBeyondFill, int(poolQueueWindow/(24*time.Hour)))
+		}
+		if counts.queueStartEstimated > 0 {
+			detail += fmt.Sprintf(" %d of them have only an estimated start.", counts.queueStartEstimated)
 		}
 		gaps = append(gaps, ciEfficiencyGap{
 			Code: ciGapQueueTimingMissing, Severity: severityFor(missing, counts.jobs), Jobs: missing,

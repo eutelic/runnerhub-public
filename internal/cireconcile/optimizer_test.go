@@ -47,6 +47,46 @@ func TestNxWorkspaceInputsSuppressUnaffectedFinding(t *testing.T) {
 }
 
 func TestPublicationJobIsPriorBuildEvidence(t *testing.T) {
+	findings, runs := publicationJobFindings(t, "succeeded", false)
+	if len(findings) != 1 || findings[0].JobID != "job-2" || findings[0].Class != ciaudit.EvidenceInputEquivalent {
+		t.Fatalf("findings = %+v", findings)
+	}
+	// Only the job the analyzer could act on counts as covered.
+	for key, run := range runs {
+		if covered := run.OptimizerCoverage; (run.RunID == 2) != (len(covered) == 1) {
+			t.Errorf("%s coverage = %v", key, covered)
+		}
+	}
+}
+
+func TestOptimizerIgnoresJobsWithoutExplicitSuccess(t *testing.T) {
+	for _, result := range []string{"completed", "", "failed", "failure", "canceled", "cancelled"} {
+		findings, runs := publicationJobFindings(t, result, false)
+		if len(findings) != 0 {
+			t.Errorf("result %q: findings = %+v", result, findings)
+		}
+		for key, run := range runs {
+			if len(run.OptimizerCoverage) != 0 {
+				t.Errorf("result %q: %s coverage = %v", result, key, run.OptimizerCoverage)
+			}
+		}
+	}
+}
+
+func TestOptimizerReportsNoSavingsForAnEstimatedStart(t *testing.T) {
+	findings, runs := publicationJobFindings(t, "succeeded", true)
+	if len(findings) != 0 {
+		t.Errorf("findings = %+v", findings)
+	}
+	for key, run := range runs {
+		if len(run.OptimizerCoverage) != 0 {
+			t.Errorf("%s coverage = %v", key, run.OptimizerCoverage)
+		}
+	}
+}
+
+func publicationJobFindings(t *testing.T, result string, estimated bool) ([]ciaudit.Finding, map[string]store.CIWorkflowRun) {
+	t.Helper()
 	const repo = "eutelic/runnerhub"
 	head := strings.Repeat("a", 40)
 	dir := t.TempDir()
@@ -71,7 +111,7 @@ func TestPublicationJobIsPriorBuildEvidence(t *testing.T) {
 		runs[key] = store.CIWorkflowRun{Repository: repo, RunID: id, Attempt: 1, HeadSHA: head, CreatedAt: started}
 		classifications[key] = classification
 		workers = append(workers, core.Worker{ID: fmt.Sprintf("job-%d", id), Repository: repo, WorkflowRunID: id,
-			WorkflowRunAttempt: 1, JobID: fmt.Sprint(id), JobResult: "success", StartedAt: started, CompletedAt: started.Add(30 * time.Second)})
+			WorkflowRunAttempt: 1, JobID: fmt.Sprint(id), JobResult: result, StartedAtEstimated: estimated, StartedAt: started, CompletedAt: started.Add(30 * time.Second)})
 		receipt, err := json.Marshal(map[string]any{
 			"version": 1, "headSha": head, "replaceable": id == 2,
 			"artifact": map[string]string{"definitionHash": "d", "inputHash": "i", "contextHash": "c",
@@ -100,13 +140,5 @@ func TestPublicationJobIsPriorBuildEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 1 || findings[0].JobID != "job-2" || findings[0].Class != ciaudit.EvidenceInputEquivalent {
-		t.Fatalf("findings = %+v", findings)
-	}
-	// Only the job the analyzer could act on counts as covered.
-	for key, run := range runs {
-		if covered := run.OptimizerCoverage; (run.RunID == 2) != (len(covered) == 1) {
-			t.Errorf("%s coverage = %v", key, covered)
-		}
-	}
+	return findings, runs
 }

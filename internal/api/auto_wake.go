@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/fleet"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 )
 
@@ -97,7 +99,15 @@ func (s *Service) autoWakePass(ctx context.Context, now time.Time) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	pools = s.wakePools(pools, now)
+	refusals, err := s.runnerRefusals(ctx, now)
+	if err != nil {
+		return false, err
+	}
+	// A host is not worth waking for a runner that GitHub refuses.
+	pools = slices.DeleteFunc(s.wakePools(pools, now), func(p core.RunnerPool) bool {
+		refusal, ok := fleet.PoolRunnerRefusal(refusals, p)
+		return ok && refusal.Blocked(now) != ""
+	})
 	planner := scheduler.NewWakePlanner(hosts, workers, options, now)
 	workersNeeded, checked := s.wakeDemand(planner, pools, scheduler.WithoutDormant(hosts, workers), now)
 	needs, waiting := s.autoWake.settle(pools, workersNeeded, checked, now)
@@ -112,7 +122,7 @@ func (s *Service) autoWakePass(ctx context.Context, now time.Time) (bool, error)
 		reason := "for queued jobs in pool " + cmp.Or(needs[i].Pool.Name, needs[i].Pool.ID)
 		for _, id := range plan.Wake {
 			if _, err := s.startWake(ctx, id, wakeRequest{actor: "system", reason: reason}, now); err != nil {
-				problems = append(problems, names[id]+": "+err.Error())
+				problems = append(problems, names[id]+": "+publicerr.Reason("wake host "+id, err))
 				continue
 			}
 			waking = append(waking, id)

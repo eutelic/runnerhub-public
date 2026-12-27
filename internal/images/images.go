@@ -8,13 +8,35 @@ import (
 )
 
 const LegacyDefaultRunnerImage = "ghcr.io/actions/actions-runner:latest"
-const DefaultRunnerImage = "ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4"
+const DefaultRunnerImage = "ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f"
+
+// retiredDefaultRunnerImages are earlier values of DefaultRunnerImage. GitHub
+// refuses old runner versions, so an installation that still names one of them
+// can't run jobs. When DefaultRunnerImage changes, add the old value here.
+var retiredDefaultRunnerImages = map[string]bool{
+	"ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4": true,
+}
 
 // DefaultRegistryMirrorImage is the optional pull-through cache for DinD workers.
 const DefaultRegistryMirrorImage = "registry:3.1.5@sha256:4462e9291b968e7103f505f94c7613450e6939a5e74809470b3984353f116e8e"
 const DefaultDinDImage = "docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0"
 
+// ReplaceRetired returns the current default for an exact earlier default, and
+// any other image unchanged. An operator who pinned the built-in image in a
+// Compose file gets the new one with the release that ships it.
+func ReplaceRetired(image string) string {
+	if retiredDefaultRunnerImages[strings.TrimSpace(image)] {
+		return DefaultRunnerImage
+	}
+	return image
+}
+
+// UpgradeLegacyDefault is the startup migration for stored pools. It also moves
+// pools off the unpinned image that early releases used.
 func UpgradeLegacyDefault(image string) (string, bool) {
+	if next := ReplaceRetired(image); next != image {
+		return next, true
+	}
 	if strings.TrimSpace(image) == LegacyDefaultRunnerImage {
 		return DefaultRunnerImage, true
 	}

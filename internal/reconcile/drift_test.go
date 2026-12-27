@@ -2,11 +2,15 @@ package reconcile
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -151,36 +155,181 @@ func TestRegisteringRunnerObservedBusyAdvancesThroughReady(t *testing.T) {
 	}
 }
 
-func TestMissingGitHubRunnerFailsDirectWorkerAfterGrace(t *testing.T) {
-	ctx := context.Background()
-	st, err := store.OpenSQLite(":memory:")
-	if err != nil {
-		t.Fatal(err)
+// A runner that is gone may have run a job whose messages still wait, so its
+// worker gets some time. It must end after that, whatever the listener does.
+func TestWorkerOutlivesItsRunnerOnlyForAWhile(t *testing.T) {
+	start := time.Now().UTC()
+	for _, tc := range []struct {
+		name         string
+		worker       core.Worker
+		waits, ended time.Duration
+	}{
+		{"ready", core.Worker{State: core.WorkerReady}, 4*time.Minute + 45*time.Second, 5 * time.Minute},
+		{"registering", core.Worker{State: core.WorkerRegistering, RegistrationStartedAt: start.Add(-time.Hour)}, 4*time.Minute + 45*time.Second, 5 * time.Minute},
+		{"busy without a start", core.Worker{State: core.WorkerBusy}, 4*time.Minute + 45*time.Second, 5 * time.Minute},
+		{"removed by RunnerHub", core.Worker{State: core.WorkerReady, GitHubDeregistered: true}, -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, hub, _ := newTestHub(t)
+			w := tc.worker
+			w.ID, w.RunnerName, w.GitHubRunnerID, w.CreatedAt, w.UpdatedAt = "w", "runner-w", 7, start.Add(-time.Hour), start
+			if err := st.UpsertWorker(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			now := start
+			lookups := 0
+			r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }, GitHub: runnerPollHook{Backend: missingGH{}, getRunner: func() (githubrunner.Runner, error) {
+				lookups++
+				return githubrunner.Runner{}, githubrunner.ErrNotFound
+			}}}
+			for ; now.Sub(start) <= tc.ended; now = now.Add(15 * time.Second) {
+				if err := r.Once(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				got, err := st.GetWorker(t.Context(), "w")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if now.Sub(start) <= tc.waits && (got.State != w.State || got.FailureReason != "") {
+					t.Fatalf("ended after %s: %s %q", now.Sub(start), got.State, got.FailureReason)
+				}
+				if now.Sub(start) == tc.ended && (got.State != core.WorkerDeleted || got.FailureReason != core.RunnerGoneReason) {
+					t.Fatalf("still %s after %s: %q", got.State, tc.ended, got.FailureReason)
+				}
+			}
+			if lookups > 3 {
+				t.Errorf("GitHub was asked %d times", lookups)
+			}
+			if len(r.goneRunners) != 0 {
+				t.Errorf("ended workers are still remembered: %v", r.goneRunners)
+			}
+		})
 	}
-	defer st.Close()
+}
 
-	now := time.Now().UTC()
-	w := core.Worker{
-		ID:             "w",
-		RunnerName:     "runner-w",
-		GitHubRunnerID: 7,
-		State:          core.WorkerReady,
-		UpdatedAt:      now.Add(-2 * time.Minute),
-	}
-	if err := st.UpsertWorker(ctx, w); err != nil {
+// The host's report of a stopped container ends the wait at once.
+func TestStoppedContainerEndsTheWaitForItsRunner(t *testing.T) {
+	st, hub, svc := newTestHub(t)
+	start := time.Now().UTC()
+	if err := st.UpsertHost(t.Context(), core.Host{ID: "h", Provider: "docker", State: core.HostOnline, LastSeenAt: start}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.UpsertWorker(t.Context(), core.Worker{ID: "w", HostID: "h", ProviderID: "docker", ProviderHandle: "c", RunnerName: "runner-w", GitHubRunnerID: 7,
+		State: core.WorkerReady, RegisteredAt: start, CreatedAt: start, UpdatedAt: start}); err != nil {
+		t.Fatal(err)
+	}
+	now := start
+	r := &Reconciler{Store: st, Hub: hub, GitHub: missingGH{}, Now: func() time.Time { return now }}
+	for range 2 {
+		if err := r.Once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(15 * time.Second)
+	}
+	if got, err := st.GetWorker(t.Context(), "w"); err != nil || got.State != core.WorkerReady {
+		t.Fatalf("%+v (%v)", got, err)
+	}
+	inspect := hub.Next("h")
+	if len(inspect) != 1 || inspect[0].Type != agent.CommandInspect {
+		t.Fatalf("the host was not asked: %+v", inspect)
+	}
+	code := 0
+	if err := svc.HandleAgentResult(t.Context(), "h", agent.CommandResult{WorkerID: "w", OK: true, State: &provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetWorker(t.Context(), "w"); err != nil || got.State != core.WorkerCompleted && got.State != core.WorkerCleanupPending {
+		t.Errorf("still waiting: %s (%v)", got.State, err)
+	}
+}
 
-	r := &Reconciler{Store: st, GitHub: missingGH{}, Now: func() time.Time { return now }}
-	if err := r.Once(ctx); err != nil {
+// One wrong answer must not hide a runner for the whole wait.
+func TestRunnerNotFoundOnceIsLookedUpAgainSoon(t *testing.T) {
+	st, hub, _ := newTestHub(t)
+	start := time.Now().UTC()
+	now, lookups := start, 0
+	if err := st.UpsertWorker(t.Context(), core.Worker{ID: "w", RunnerName: "runner-w", GitHubRunnerID: 7, State: core.WorkerReady, CreatedAt: start, UpdatedAt: start}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := st.GetWorker(ctx, "w")
-	if err != nil {
+	r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }, GitHub: runnerPollHook{getRunner: func() (githubrunner.Runner, error) {
+		if lookups++; lookups == 1 {
+			return githubrunner.Runner{}, githubrunner.ErrNotFound
+		}
+		return githubrunner.Runner{ID: 7, Name: "runner-w", Status: "online", Busy: true}, nil
+	}}}
+	for range 2 {
+		if err := r.Once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(15 * time.Second)
+	}
+	if got, err := st.GetWorker(t.Context(), "w"); err != nil || got.State != core.WorkerBusy || len(r.goneRunners) != 0 {
+		t.Fatalf("%+v (%v), still gone: %v", got, err, r.goneRunners)
+	}
+}
+
+// If GitHub stops answering, a worker whose runner is gone must not be looked up
+// on every pass.
+func TestLookupsOfAGoneRunnerBackOff(t *testing.T) {
+	start := time.Now().UTC()
+	for name, tc := range map[string]struct {
+		err  error
+		want []time.Duration // of the failed lookups, since the first answer
+	}{
+		"unreachable":  {errors.New("unreachable"), []time.Duration{5 * time.Minute, 5*time.Minute + 30*time.Second, 6*time.Minute + 30*time.Second, 8*time.Minute + 30*time.Second, 12*time.Minute + 30*time.Second, 17*time.Minute + 30*time.Second}},
+		"rate limited": {&githubrunner.QueueFailure{Code: "github-rate-limited", RetryAt: start.Add(18 * time.Minute)}, []time.Duration{5 * time.Minute, 18 * time.Minute, 19 * time.Minute}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st, hub, _ := newTestHub(t)
+			now := start
+			if err := st.UpsertWorker(t.Context(), core.Worker{ID: "w", RunnerName: "runner-w", GitHubRunnerID: 7, State: core.WorkerReady, CreatedAt: start, UpdatedAt: start}); err != nil {
+				t.Fatal(err)
+			}
+			var failed []time.Duration
+			answers := 0
+			r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }, GitHub: runnerPollHook{getRunner: func() (githubrunner.Runner, error) {
+				if answers++; answers <= 2 {
+					return githubrunner.Runner{}, githubrunner.ErrNotFound
+				}
+				failed = append(failed, now.Sub(start))
+				return githubrunner.Runner{}, tc.err
+			}}}
+			for ; now.Sub(start) <= 20*time.Minute; now = now.Add(15 * time.Second) {
+				if err := r.Once(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !slices.Equal(failed, tc.want) {
+				t.Errorf("looked up after %v, want %v", failed, tc.want)
+			}
+		})
+	}
+}
+
+// Only an unbroken absence counts.
+func TestRunnerSeenAgainStartsTheWaitAgain(t *testing.T) {
+	st, hub, _ := newTestHub(t)
+	start := time.Now().UTC()
+	now, gone := start, true
+	if err := st.UpsertWorker(t.Context(), core.Worker{ID: "w", RunnerName: "runner-w", GitHubRunnerID: 7, State: core.WorkerReady, CreatedAt: start, UpdatedAt: start}); err != nil {
 		t.Fatal(err)
 	}
-	if got.State != core.WorkerDeleted {
-		t.Fatalf("missing GitHub registration was not driven through cleanup, state=%s", got.State)
+	r := &Reconciler{Store: st, Hub: hub, Now: func() time.Time { return now }, GitHub: runnerPollHook{getRunner: func() (githubrunner.Runner, error) {
+		if gone {
+			return githubrunner.Runner{}, githubrunner.ErrNotFound
+		}
+		return githubrunner.Runner{ID: 7, Name: "runner-w", Status: "online"}, nil
+	}}}
+	for _, step := range []struct {
+		at   time.Duration
+		gone bool
+	}{{0, true}, {5 * time.Minute, false}, {7 * time.Minute, true}, {11 * time.Minute, true}} {
+		now, gone = start.Add(step.at), step.gone
+		if err := r.Once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := st.GetWorker(t.Context(), "w"); err != nil || got.State != core.WorkerReady {
+			t.Fatalf("%s: %+v (%v)", step.at, got, err)
+		}
 	}
 }
 
@@ -239,6 +388,14 @@ func TestRegisteringRunnerGraceUsesStableRegistrationStart(t *testing.T) {
 	}
 
 	r := &Reconciler{Store: st, GitHub: missingGH{}, Now: func() time.Time { return now }}
+	if err := r.Once(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(runnerGoneGrace)
+	w.UpdatedAt = now
+	if err := st.UpsertWorker(ctx, w); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)
 	}

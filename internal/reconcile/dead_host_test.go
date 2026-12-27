@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -165,7 +166,7 @@ func exerciseDeleteBackoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		w, _ := st.GetWorker(ctx, "w")
-		if w.State != core.WorkerCleanupPending || w.CleanupOutcome != core.CleanupOutcomeFailed || w.CleanupError != "device or resource busy" ||
+		if w.State != core.WorkerCleanupPending || w.CleanupOutcome != core.CleanupOutcomeFailed || !strings.HasPrefix(w.CleanupError, "something on the host is still in use") ||
 			w.CleanupRetry == nil || w.CleanupRetry.Attempts != attempt {
 			t.Fatalf("attempt %d: %+v", attempt, w)
 		}

@@ -119,18 +119,19 @@ func (d AdmissionDiagnostics) waitReason(pool core.RunnerPool, row *PoolAdmissio
 }
 
 // A draining, disabled or scheduled-off host with a fresh heartbeat that would
-// otherwise accept the pool is a temporary operator pause, not a mismatch.
+// otherwise accept the pool is a temporary operator pause, not a mismatch. So is
+// one whose runner GitHub refuses until it is updated.
 // Paused hosts contribute no domain capacity, so test against their own.
 func (d AdmissionDiagnostics) hasPausedCompatibleHost(pool core.RunnerPool) bool {
 	if validatePlacementRequest(pool) != nil {
 		return false
 	}
 	for _, h := range d.hosts {
-		paused := h.SchedulingDisabled || h.Unavailable != nil || h.State == core.HostDraining
+		paused := h.SchedulingDisabled || h.Unavailable != nil || h.State == core.HostDraining || heldRunnerReason(h, pool) != ""
 		if !paused || d.now.Sub(h.LastSeenAt) >= time.Minute {
 			continue
 		}
-		h.SchedulingDisabled, h.Unavailable, h.State = false, nil, core.HostOnline
+		h.SchedulingDisabled, h.Unavailable, h.HeldRunners, h.State = false, nil, nil, core.HostOnline
 		if HostRejectionReasonWithCapacity(h, pool, core.Resources{}, h.Capacity) == "" {
 			return true
 		}

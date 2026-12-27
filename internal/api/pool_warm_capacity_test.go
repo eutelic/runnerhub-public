@@ -12,6 +12,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/agenthub"
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 )
@@ -450,6 +451,15 @@ func TestLegacyPoolAllowsUnrelatedImageAndResourceEdits(t *testing.T) {
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("image update on legacy pool: %d %s", w.Code, w.Body.String())
+	}
+
+	// The bootstrap of an older Compose file still sends the earlier built-in image.
+	req = httptest.NewRequest(http.MethodPut, "/api/v1/pools/legacy/image", strings.NewReader(`{"image":"ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4"}`))
+	req.Header.Set("Authorization", "Bearer admin")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if got, err := db.GetPool(ctx, "legacy"); w.Code != http.StatusOK || err != nil || got.Image != images.DefaultRunnerImage {
+		t.Fatalf("retired image: %d image=%q err=%v", w.Code, got.Image, err)
 	}
 
 	req = httptest.NewRequest(http.MethodPatch, "/api/v1/pools/legacy/resources", strings.NewReader(`{"resources":{"cpuMillis":2000}}`))

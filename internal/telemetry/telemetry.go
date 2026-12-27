@@ -2,8 +2,8 @@ package telemetry
 
 import (
 	"fmt"
+	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -277,6 +277,90 @@ func workerUsageForSizing(pool core.RunnerPool, worker core.Worker) (int64, int6
 	return cpu, memory, true
 }
 
+type sizingUse int
+
+const (
+	sizingIgnored sizingUse = iota
+	sizingStale
+	sizingRejected
+	sizingValid
+)
+
+// sizingPoint decides whether a worker is evidence for the size of pool.
+func sizingPoint(pool core.RunnerPool, worker core.Worker, now time.Time) (usagePoint, sizingUse) {
+	if worker.PoolID != pool.ID || worker.Usage.Samples == 0 || worker.StartedAt.IsZero() {
+		return usagePoint{}, sizingIgnored
+	}
+	terminal := !worker.CompletedAt.IsZero() || !worker.FailedAt.IsZero()
+	switch worker.State {
+	case core.WorkerCompleted, core.WorkerFailed, core.WorkerCleanupPending, core.WorkerDeleting, core.WorkerDeleted:
+		terminal = true
+	}
+	if !terminal {
+		return usagePoint{}, sizingIgnored
+	}
+	if !worker.JobSucceeded() && !worker.ProviderOOMKilled {
+		return usagePoint{}, sizingIgnored
+	}
+	at := workerTerminalAt(worker)
+	if !pool.LearningResetAt.IsZero() {
+		// A reset begins a new cohort of workers, not merely a new completion
+		// window. A runner created under the old limits may finish after the
+		// reset and must not contaminate learning for the new configuration.
+		cohortAt := worker.CreatedAt
+		if cohortAt.IsZero() {
+			cohortAt = worker.StartedAt
+		}
+		if cohortAt.IsZero() || !cohortAt.After(pool.LearningResetAt) {
+			return usagePoint{}, sizingIgnored
+		}
+	}
+	observedAt := worker.Usage.UpdatedAt
+	if observedAt.IsZero() {
+		observedAt = workerTerminalAt(worker)
+	}
+	if observedAt.IsZero() || now.Sub(observedAt) > resourceHistoryMaxAge {
+		return usagePoint{}, sizingStale
+	}
+	cpu, memory, valid := workerUsageForSizing(pool, worker)
+	if !valid {
+		return usagePoint{}, sizingRejected
+	}
+	return usagePoint{at: at, cpu: cpu, memory: memory, samples: worker.Usage.Samples, oom: worker.ProviderOOMKilled}, sizingValid
+}
+
+// SizingHistory collects the part of a pool's history that decides its
+// recommended size, so the rest does not have to be read. Add the pool's
+// workers most recently updated first; RecommendResources then recommends the
+// same size for Workers as for the whole history.
+type SizingHistory struct {
+	Pool    core.RunnerPool
+	Workers []core.Worker
+	// Skew is how far a job's end may lie after the last update of its worker.
+	Skew   time.Duration
+	newest []time.Time // ends of the latest well-sampled jobs, newest first
+}
+
+// Add reports whether workers last updated before this one are still needed.
+func (h *SizingHistory) Add(worker core.Worker, updatedAt time.Time) bool {
+	// A worker can be updated long after its job, so the first 50 well-sampled
+	// jobs read are not always the latest 50.
+	if len(h.newest) == resourceHistoryJobs && updatedAt.Add(h.Skew).Before(h.newest[resourceHistoryJobs-1]) {
+		return false
+	}
+	point, use := sizingPoint(h.Pool, worker, time.Now().UTC())
+	if use == sizingIgnored {
+		return true
+	}
+	h.Workers = append(h.Workers, worker)
+	if use == sizingValid && point.samples >= 2 {
+		i := sort.Search(len(h.newest), func(i int) bool { return h.newest[i].Before(point.at) })
+		h.newest = slices.Insert(h.newest, i, point.at)
+		h.newest = h.newest[:min(len(h.newest), resourceHistoryJobs)]
+	}
+	return true
+}
+
 func RecommendResources(pool core.RunnerPool, workers []core.Worker) ResourceRecommendation {
 	usageBasis := "per-container-envelope"
 	if pool.Isolation == core.IsolationContainerDinD {
@@ -295,50 +379,14 @@ func RecommendResources(pool core.RunnerPool, workers []core.Worker) ResourceRec
 	points := make([]usagePoint, 0, len(workers))
 	now := time.Now().UTC()
 	for _, worker := range workers {
-		if worker.PoolID != pool.ID || worker.Usage.Samples == 0 || worker.StartedAt.IsZero() {
-			continue
-		}
-		terminal := !worker.CompletedAt.IsZero() || !worker.FailedAt.IsZero()
-		switch worker.State {
-		case core.WorkerCompleted, core.WorkerFailed, core.WorkerCleanupPending, core.WorkerDeleting, core.WorkerDeleted:
-			terminal = true
-		}
-		if !terminal {
-			continue
-		}
-		result := strings.ToLower(strings.TrimSpace(worker.JobResult))
-		successful := result == "success" || result == "succeeded" || result == "completed" ||
-			(result == "" && worker.FailedAt.IsZero() && !worker.CompletedAt.IsZero())
-		if !successful && !worker.ProviderOOMKilled {
-			continue
-		}
-		at := workerTerminalAt(worker)
-		if !pool.LearningResetAt.IsZero() {
-			// A reset begins a new cohort of workers, not merely a new completion
-			// window. A runner created under the old limits may finish after the
-			// reset and must not contaminate learning for the new configuration.
-			cohortAt := worker.CreatedAt
-			if cohortAt.IsZero() {
-				cohortAt = worker.StartedAt
-			}
-			if cohortAt.IsZero() || !cohortAt.After(pool.LearningResetAt) {
-				continue
-			}
-		}
-		observedAt := worker.Usage.UpdatedAt
-		if observedAt.IsZero() {
-			observedAt = workerTerminalAt(worker)
-		}
-		if observedAt.IsZero() || now.Sub(observedAt) > resourceHistoryMaxAge {
+		switch point, use := sizingPoint(pool, worker, now); use {
+		case sizingStale:
 			out.StaleJobs++
-			continue
-		}
-		cpu, memory, valid := workerUsageForSizing(pool, worker)
-		if !valid {
+		case sizingRejected:
 			out.RejectedJobs++
-			continue
+		case sizingValid:
+			points = append(points, point)
 		}
-		points = append(points, usagePoint{at: at, cpu: cpu, memory: memory, samples: worker.Usage.Samples, oom: worker.ProviderOOMKilled})
 	}
 	sort.Slice(points, func(i, j int) bool { return points[i].at.After(points[j].at) })
 	points = sizingWindow(points)

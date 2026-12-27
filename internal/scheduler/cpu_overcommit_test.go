@@ -345,7 +345,7 @@ func TestFairnessClaimsUseOvercommittedCapacityOnce(t *testing.T) {
 	// A job as large as the machine must still be able to accumulate room.
 	older.Resources.CPUMillis = 32000
 	pools[1] = older
-	demand["older"] = AdmissionDemand{Target: 9, WaitingSince: now.Add(-time.Minute)}
+	demand["older"] = AdmissionDemand{Target: 9, WaitingSince: now.Add(-admissionAge)}
 	if err := try(newer, 2); err == nil || !strings.Contains(err.Error(), "accumulate capacity") {
 		t.Errorf("whole-machine job would starve behind small jobs: %v", err)
 	}

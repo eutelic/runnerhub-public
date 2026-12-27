@@ -14,6 +14,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 var autoRepositoryPattern = regexp.MustCompile("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
@@ -23,17 +24,20 @@ var autoRepositoryPattern = regexp.MustCompile("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-
 // enabling the switch starts with the current latest run as baseline, rather
 // than unexpectedly re-deploying an old release.
 type AutoPublishRule struct {
-	App             string    `json:"app"`
-	Repository      string    `json:"repository"`
-	Workflow        string    `json:"workflow"`
-	Image           string    `json:"image"`
-	Branch          string    `json:"branch"`
-	LastRunID       int64     `json:"lastRunId"`
-	LastAttempt     int       `json:"lastAttempt"`
-	LastImageDigest string    `json:"lastImageDigest,omitempty"`
-	LastResult      string    `json:"lastResult,omitempty"`
-	LastDetail      string    `json:"lastDetail,omitempty"`
-	UpdatedAt       time.Time `json:"updatedAt,omitempty"`
+	App             string `json:"app"`
+	Repository      string `json:"repository"`
+	Workflow        string `json:"workflow"`
+	Image           string `json:"image"`
+	Branch          string `json:"branch"`
+	LastRunID       int64  `json:"lastRunId"`
+	LastAttempt     int    `json:"lastAttempt"`
+	LastImageDigest string `json:"lastImageDigest,omitempty"`
+	LastResult      string `json:"lastResult,omitempty"`
+	LastDetail      string `json:"lastDetail,omitempty"`
+	// Waiting says why the latest poll could not act yet. LastResult keeps the
+	// outcome of the last handled run.
+	Waiting   string    `json:"waiting,omitempty"`
+	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 }
 
 type autoRulesFile struct {
@@ -93,7 +97,8 @@ func (m *BootstrapManager) readAutoRulesLocked() (autoRulesFile, error) {
 		return file, fmt.Errorf("parse automatic publishing settings: %w", err)
 	}
 	seen := map[string]bool{}
-	for _, rule := range file.Rules {
+	for i, rule := range file.Rules {
+		file.Rules[i].LastDetail = publicPublicationDetail(rule)
 		if err := validateAutoRule(rule); err != nil {
 			return autoRulesFile{}, fmt.Errorf("invalid saved auto rule for %s: %w", rule.App, err)
 		}
@@ -103,6 +108,25 @@ func (m *BootstrapManager) readAutoRulesLocked() (autoRulesFile, error) {
 		seen[rule.App] = true
 	}
 	return file, nil
+}
+
+const resumeAutoPublish = "; review TrueNAS and use Redeploy now to resume automatic publishing"
+
+// publicPublicationDetail replaces the raw error that an older version saved
+// with a failed or deferred redeploy. The result itself, and so any hold on
+// newer releases, stays.
+func publicPublicationDetail(rule AutoPublishRule) string {
+	detail := rule.LastDetail
+	switch {
+	case detail == "":
+	case rule.LastResult == "failed" && !isPublicManagedFailure(strings.TrimSuffix(detail, resumeAutoPublish)):
+		return "the last automatic redeploy failed" + resumeAutoPublish
+	case rule.LastResult == "deferred" && !isPublicManagedFailure(detail):
+		return "the last automatic redeploy did not start; RunnerHub tries again at its next check"
+	case publicerr.Reveals(detail):
+		return "the saved detail is no longer shown; check the app in TrueNAS"
+	}
+	return detail
 }
 
 func (m *BootstrapManager) saveAutoRulesLocked(file autoRulesFile) error {
@@ -125,6 +149,10 @@ func (m *BootstrapManager) AutoPublishRules() ([]AutoPublishRule, error) {
 	return file.Rules, err
 }
 
+// ErrAutoPublishSettings marks a failure to read or save the automatic
+// publishing settings file. The wrapped error can name server paths.
+var ErrAutoPublishSettings = errors.New("automatic publishing settings could not be read or saved")
+
 // SetAutoPublish stores the verified GitHub mapping. A newly enabled rule
 // baselines the latest observed run even if it was successful, preventing a
 // surprise redeployment of a historical image at the moment of opt-in.
@@ -142,7 +170,7 @@ func (m *BootstrapManager) SetAutoPublish(rule AutoPublishRule) error {
 	defer m.autoMu.Unlock()
 	file, err := m.readAutoRulesLocked()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrAutoPublishSettings, err)
 	}
 	rule.UpdatedAt = time.Now().UTC()
 	rule.LastResult = "watching"
@@ -174,7 +202,10 @@ func (m *BootstrapManager) SetAutoPublish(rule AutoPublishRule) error {
 		}
 		file.Rules = append(file.Rules, rule)
 	}
-	return m.saveAutoRulesLocked(file)
+	if err := m.saveAutoRulesLocked(file); err != nil {
+		return fmt.Errorf("%w: %w", ErrAutoPublishSettings, err)
+	}
+	return nil
 }
 
 func sameAutoMapping(a, b AutoPublishRule) bool {
@@ -195,7 +226,7 @@ func (m *BootstrapManager) DisableAutoPublish(app string) error {
 	defer m.autoMu.Unlock()
 	file, err := m.readAutoRulesLocked()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrAutoPublishSettings, err)
 	}
 	keep := file.Rules[:0]
 	for _, rule := range file.Rules {
@@ -207,7 +238,10 @@ func (m *BootstrapManager) DisableAutoPublish(app string) error {
 		return nil
 	}
 	file.Rules = keep
-	return m.saveAutoRulesLocked(file)
+	if err := m.saveAutoRulesLocked(file); err != nil {
+		return fmt.Errorf("%w: %w", ErrAutoPublishSettings, err)
+	}
+	return nil
 }
 
 func publicationAfter(meta githubrunner.WorkflowRunMetadata, rule AutoPublishRule) bool {
@@ -229,31 +263,33 @@ func matchingPublicationPath(path string, rule AutoPublishRule) bool {
 	return path == rule.Repository+"/"+expected+"@"+rule.Branch
 }
 
-func validPublication(meta githubrunner.WorkflowRunMetadata, rule AutoPublishRule) bool {
-	if meta.ID <= 0 || meta.Attempt <= 0 ||
-		!strings.EqualFold(meta.HeadBranch, rule.Branch) ||
-		!strings.EqualFold(meta.Status, "completed") ||
-		!strings.EqualFold(meta.Conclusion, "success") ||
-		(meta.Event != "push" && meta.Event != "workflow_dispatch") ||
-		!matchingPublicationPath(meta.Path, rule) {
-		return false
+// publicationProblem says why a completed run may not deploy, or returns ""
+// for a verified publication.
+func publicationProblem(meta githubrunner.WorkflowRunMetadata, rule AutoPublishRule) string {
+	switch {
+	case meta.ID <= 0 || meta.Attempt <= 0:
+		return "has no run ID or attempt"
+	case !strings.EqualFold(meta.Status, "completed"):
+		return "has not completed"
+	case !strings.EqualFold(meta.Conclusion, "success"):
+		return fmt.Sprintf("ended with %q, not success", meta.Conclusion)
+	case !strings.EqualFold(meta.HeadBranch, rule.Branch):
+		return fmt.Sprintf("ran on branch %q, not %s", shortName(meta.HeadBranch), rule.Branch)
+	case meta.Event != "push" && meta.Event != "workflow_dispatch":
+		return fmt.Sprintf("was started by %q, not push or workflow_dispatch", meta.Event)
+	case !matchingPublicationPath(meta.Path, rule):
+		return fmt.Sprintf("belongs to %q, not %s in %s", shortName(meta.Path), shortName(rule.Workflow), shortName(rule.Repository))
+	case !commitSHAPattern.MatchString(meta.HeadSHA):
+		return "has no full commit SHA"
 	}
-	if len(meta.HeadSHA) != 40 {
-		return false
-	}
-	for _, c := range meta.HeadSHA {
-		if (c < 'a' || c > 'f') && (c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
+	return ""
 }
 
 // claimPublication records the in-flight release before sending a deployment.
 // The persisted "deploying" state is NOT a successful acknowledgement: an
 // interrupted operation must be reviewed, never blindly replayed or skipped.
-func (m *BootstrapManager) claimPublication(rule AutoPublishRule, meta githubrunner.WorkflowRunMetadata, result string) (bool, error) {
-	claimed, _, err := m.claimPublicationPrior(rule, meta, result)
+func (m *BootstrapManager) claimPublication(rule AutoPublishRule, meta githubrunner.WorkflowRunMetadata, result, detail string) (bool, error) {
+	claimed, _, err := m.claimPublicationPrior(rule, meta, result, detail)
 	return claimed, err
 }
 
@@ -267,7 +303,7 @@ type publicationCursor struct {
 // claimPublicationPrior claims like claimPublication and also returns the
 // cursor it replaced, read under autoMu, so a refused deploy can restore
 // exactly that state.
-func (m *BootstrapManager) claimPublicationPrior(rule AutoPublishRule, meta githubrunner.WorkflowRunMetadata, result string) (bool, publicationCursor, error) {
+func (m *BootstrapManager) claimPublicationPrior(rule AutoPublishRule, meta githubrunner.WorkflowRunMetadata, result, detail string) (bool, publicationCursor, error) {
 	var prior publicationCursor
 	m.autoMu.Lock()
 	defer m.autoMu.Unlock()
@@ -286,7 +322,8 @@ func (m *BootstrapManager) claimPublicationPrior(rule AutoPublishRule, meta gith
 		prior = publicationCursor{RunID: saved.LastRunID, Attempt: saved.LastAttempt, Result: saved.LastResult}
 		saved.LastRunID, saved.LastAttempt = meta.ID, meta.Attempt
 		saved.LastResult = result
-		saved.LastDetail = ""
+		saved.LastDetail = safeManagedDeploymentDetail(detail)
+		saved.Waiting = ""
 		saved.UpdatedAt = time.Now().UTC()
 		return true, prior, m.saveAutoRulesLocked(file)
 	}
@@ -341,6 +378,46 @@ func (m *BootstrapManager) releaseUnstartedClaim(rule AutoPublishRule, meta gith
 		return m.saveAutoRulesLocked(file)
 	}
 	return nil
+}
+
+// noteAutoWaiting records why a poll could not act on rule yet; "" clears it.
+// It never moves the cursor or UpdatedAt, which dates a claim's deadline.
+func (m *BootstrapManager) noteAutoWaiting(rule AutoPublishRule, waiting string) error {
+	waiting = safeManagedDeploymentDetail(waiting)
+	m.autoMu.Lock()
+	defer m.autoMu.Unlock()
+	file, err := m.readAutoRulesLocked()
+	if err != nil {
+		return err
+	}
+	for i := range file.Rules {
+		saved := &file.Rules[i]
+		if saved.App == rule.App && sameAutoMapping(*saved, rule) && saved.Waiting != waiting {
+			saved.Waiting = waiting
+			return m.saveAutoRulesLocked(file)
+		}
+	}
+	return nil
+}
+
+// publicationLookupDetail explains a failed publishing-run lookup. GitHub
+// answers 404 both for a missing workflow and for a missing permission.
+func publicationLookupDetail(err error, rule AutoPublishRule) string {
+	if errors.Is(err, githubrunner.ErrNotFound) {
+		return "Blocked: GitHub cannot find " + shortName(rule.Workflow) + " in " + shortName(rule.Repository) +
+			"; check that it exists and that the GitHub App has Actions-read access. Checking again automatically."
+	}
+	return "Blocked: " + githubrunner.PublicFailure(err) + " Checking again automatically."
+}
+
+// shortName keeps both ends of a long name, so that it cannot push the advice
+// after it past the detail limit.
+func shortName(name string) string {
+	const limit = 52
+	if r := []rune(name); len(r) > limit {
+		return string(r[:limit/2]) + "…" + string(r[len(r)-limit/2+1:])
+	}
+	return name
 }
 
 // An automatic redeployment may continue within TrueNAS after an HTTP
@@ -479,18 +556,26 @@ func (m *BootstrapManager) AutoPublishOnce(ctx context.Context, github githubrun
 	}
 	enabled := map[string]bool{}
 	running := map[string]bool{}
+	states := map[string]string{}
 	imagesByApp := map[string][]string{}
 	for _, app := range apps {
 		enabled[app.Name] = app.Enabled && !app.Protected && app.CustomApp
 		running[app.Name] = app.State == "RUNNING" && len(app.Images) > 0
+		states[app.Name] = app.State
 		imagesByApp[app.Name] = app.Images
 	}
 	var errs []error
+	wait := func(rule AutoPublishRule, reason string) {
+		if err := m.noteAutoWaiting(rule, reason); err != nil {
+			errs = append(errs, fmt.Errorf("record %s automatic publishing status: %w", rule.App, err))
+		}
+	}
 	for _, rule := range rules {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if !enabled[rule.App] {
+			wait(rule, "Blocked: the app is not an enabled, unprotected custom Compose app in TrueNAS.")
 			continue
 		}
 		// Never skip a crashed or failed release by processing a later run.
@@ -501,24 +586,41 @@ func (m *BootstrapManager) AutoPublishOnce(ctx context.Context, github githubrun
 			continue
 		}
 		if needsReview {
+			wait(rule, "")
 			continue
 		}
 		parts := strings.SplitN(rule.Repository, "/", 2)
 		scope := core.GitHubScope{Kind: core.ScopeRepository, Owner: parts[0], Repository: parts[1]}
 		meta, found, lookupErr := github.LatestPublicationRun(ctx, scope, rule.Workflow, rule.Branch)
+		if ctx.Err() != nil {
+			// Shutting down says nothing about GitHub; keep the saved status.
+			return errors.Join(append(errs, ctx.Err())...)
+		}
 		if lookupErr != nil {
+			wait(rule, publicationLookupDetail(lookupErr, rule))
 			errs = append(errs, fmt.Errorf("check %s publication: %w", rule.App, lookupErr))
 			continue
 		}
 		if !found || meta.ID <= 0 || meta.Attempt <= 0 || !publicationAfter(meta, rule) {
+			wait(rule, "")
 			continue
 		}
 		if !strings.EqualFold(meta.Status, "completed") {
+			wait(rule, fmt.Sprintf("Publishing run %d has not finished.", meta.ID))
+			continue
+		}
+		// A run that can never deploy is recorded even while the app is stopped.
+		if problem := publicationProblem(meta, rule); problem != "" {
+			detail := fmt.Sprintf("Run %d %s. Nothing was redeployed.", meta.ID, problem)
+			if _, claimErr := m.claimPublication(rule, meta, "skipped-unverified", detail); claimErr != nil {
+				errs = append(errs, fmt.Errorf("skip unverified %s publication: %w", rule.App, claimErr))
+			}
 			continue
 		}
 		// TrueNAS reports images only for running workloads. A stopped or
 		// starting app is deferred without consuming the publication.
 		if !running[rule.App] {
+			wait(rule, fmt.Sprintf("Publishing run %d succeeded, but the app is %s in TrueNAS. It redeploys once the app is running and reports its images.", meta.ID, states[rule.App]))
 			continue
 		}
 		// Latest mode: the app must run the moving :latest tag itself, so a
@@ -531,19 +633,14 @@ func (m *BootstrapManager) AutoPublishOnce(ctx context.Context, github githubrun
 			}
 		}
 		if !imagePresent {
-			_, claimErr := m.claimPublication(rule, meta, "skipped-image-mismatch")
+			detail := fmt.Sprintf("Run %d published %s, but the app does not run that image. Set it in the app's Compose file, then use Redeploy now.", meta.ID, shortName(rule.Image))
+			_, claimErr := m.claimPublication(rule, meta, "skipped-image-mismatch", detail)
 			if claimErr != nil {
 				errs = append(errs, fmt.Errorf("record %s image mismatch: %w", rule.App, claimErr))
 			}
 			continue
 		}
-		if !validPublication(meta, rule) {
-			if _, claimErr := m.claimPublication(rule, meta, "skipped-unverified"); claimErr != nil {
-				errs = append(errs, fmt.Errorf("skip unverified %s publication: %w", rule.App, claimErr))
-			}
-			continue
-		}
-		claimed, prior, claimErr := m.claimPublicationPrior(rule, meta, "deploying")
+		claimed, prior, claimErr := m.claimPublicationPrior(rule, meta, "deploying", "")
 		if claimErr != nil {
 			errs = append(errs, fmt.Errorf("claim %s publication: %w", rule.App, claimErr))
 			continue
@@ -556,11 +653,11 @@ func (m *BootstrapManager) AutoPublishOnce(ctx context.Context, github githubrun
 		// app and image under its per-app lock before pulling. The publishing workflow
 		// moves :latest only from main, so this is the publication or a newer
 		// one. Registry digest verification needs a GHCR read token (#407).
-		err := m.RedeployManagedAppLatest(ctx, rule.App, rule.Image)
+		err := m.RedeployManagedAppLatest(ctx, rule, meta)
 		if errors.Is(err, ErrAutoRedeployNotStarted) {
 			// TrueNAS never received a pull: hand the run back so a later
 			// poll retries it instead of holding newer releases.
-			if releaseErr := m.releaseUnstartedClaim(rule, meta, prior, err); releaseErr != nil {
+			if releaseErr := m.releaseUnstartedClaim(rule, meta, prior, errors.New(PublicManagedFailure(err))); releaseErr != nil {
 				errs = append(errs, fmt.Errorf("release %s unstarted publication: %w", rule.App, releaseErr))
 			}
 			errs = append(errs, fmt.Errorf("auto-redeploy %s deferred: %w", rule.App, err))
@@ -570,7 +667,7 @@ func (m *BootstrapManager) AutoPublishOnce(ctx context.Context, github githubrun
 			// Do not silently lose the release after a failed deployment.
 			// The durable failed state blocks future automatic runs until a
 			// confirmed manual redeploy resolves the ambiguity.
-			if recordErr := m.publicationResult(rule, meta, "failed", fmt.Errorf("%w; review TrueNAS and use Redeploy now to resume automatic publishing", err)); recordErr != nil {
+			if recordErr := m.publicationResult(rule, meta, "failed", errors.New(PublicManagedFailure(err)+resumeAutoPublish)); recordErr != nil {
 				errs = append(errs, fmt.Errorf("record %s failure: %w", rule.App, recordErr))
 			}
 			errs = append(errs, fmt.Errorf("auto-redeploy %s: %w", rule.App, err))

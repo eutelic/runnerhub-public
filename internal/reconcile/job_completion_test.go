@@ -267,3 +267,33 @@ func TestBrokerPollRequiresAllAttemptsBeforeStartingCooldown(t *testing.T) {
 		t.Fatal("expected one poll once all attempts became available")
 	}
 }
+
+// The listener was away, so it handled the start after the job had ended and
+// lost the completion. GitHub's times are used instead of the late one.
+func TestMissedCompletionReplacesLateStart(t *testing.T) {
+	now := time.Now().UTC()
+	for name, reported := range map[string]time.Time{"start known": now.Add(-3 * time.Hour), "start unknown": {}} {
+		t.Run(name, func(t *testing.T) {
+			st, hub, _ := newTestHub(t)
+			w := olderBusyJob(now, "w")
+			w.RegisteredAt, w.StartedAt = now.Add(-4*time.Hour), now.Add(-time.Hour)
+			if err := st.UpsertWorker(t.Context(), w); err != nil {
+				t.Fatal(err)
+			}
+			job := completedGitHubJob(now, "w")
+			job.StartedAt, job.CompletedAt = reported, now.Add(-2*time.Hour)
+			r := &Reconciler{Store: st, Hub: hub, GitHub: &terminalWorkflowGH{jobs: []githubrunner.WorkflowJob{job}}, Now: func() time.Time { return now }}
+			if err := r.Once(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.GetWorker(t.Context(), w.ID)
+			want := reported
+			if want.IsZero() {
+				want = w.RegisteredAt
+			}
+			if err != nil || !got.StartedAt.Equal(want) || got.StartedAtEstimated != reported.IsZero() || !got.CompletedAt.Equal(job.CompletedAt) {
+				t.Errorf("start %v estimated=%v, end %v (%v); want %v to %v", got.StartedAt, got.StartedAtEstimated, got.CompletedAt, err, want, job.CompletedAt)
+			}
+		})
+	}
+}

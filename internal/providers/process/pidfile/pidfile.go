@@ -17,6 +17,11 @@ import (
 // line Write requires, as for kernel threads. Open treats it as a mismatch.
 var errIdentityUnavailable = errors.New("process command line unavailable")
 
+// recordWait bounds how long Write waits for a new child's command line. On a
+// busy host the kernel can take far longer than one snapshot allows to finish
+// exec, and giving up kills a healthy runner.
+const recordWait = 5 * time.Second
+
 type identity struct {
 	PID     int    `json:"pid"`
 	Start   string `json:"start"`
@@ -25,7 +30,7 @@ type identity struct {
 
 // Write captures the child before Wait can reap it and allow PID reuse.
 func Write(dir string, child *os.Process) error {
-	id, err := snapshot(child)
+	id, err := awaitIdentity(func() (identity, error) { return snapshot(child) }, recordWait)
 	if errors.Is(err, os.ErrProcessDone) {
 		// A short-lived child can exit before we read its command line. The
 		// waiter will persist its status; this record cannot authorize a signal.
@@ -50,6 +55,16 @@ func Write(dir string, child *os.Process) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), filepath.Join(dir, "pid"))
+}
+
+// awaitIdentity repeats take while the child has no command line yet.
+func awaitIdentity(take func() (identity, error), wait time.Duration) (identity, error) {
+	for deadline := time.Now().Add(wait); ; time.Sleep(10 * time.Millisecond) {
+		id, err := take()
+		if !errors.Is(err, errIdentityUnavailable) || !time.Now().Before(deadline) {
+			return id, err
+		}
+	}
 }
 
 // Open returns a process the caller must Release, or nil for an exited,

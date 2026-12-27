@@ -20,9 +20,11 @@ func TestNativeRunnerCompletionIsReapedAndInspectable(t *testing.T) {
 		script string
 		state  core.WorkerState
 		exit   int
+		detail string
 	}{
-		{"success", "#!/bin/sh\nexit 0\n", core.WorkerCompleted, 0},
-		{"failure", "#!/bin/sh\nexit 17\n", core.WorkerFailed, 17},
+		{"success", "#!/bin/sh\nexit 0\n", core.WorkerCompleted, 0, ""},
+		{"failure", "#!/bin/sh\nexit 17\n", core.WorkerFailed, 17, ""},
+		{"refused", "#!/bin/sh\necho 'An error occurred: Runner version v2.337.0 is deprecated and cannot receive messages.' >&2\nexit 0\n", core.WorkerFailed, 0, core.DeprecatedRunnerDetail("2.337.0")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runnerDir := t.TempDir()
@@ -51,6 +53,9 @@ func TestNativeRunnerCompletionIsReapedAndInspectable(t *testing.T) {
 				if got.State == tc.state {
 					if got.ExitCode == nil || *got.ExitCode != tc.exit {
 						t.Fatalf("exit code got %+v, wanted %d", got.ExitCode, tc.exit)
+					}
+					if tc.detail != "" && got.SafeDetail != tc.detail {
+						t.Fatalf("detail=%q, want %q", got.SafeDetail, tc.detail)
 					}
 					return
 				}

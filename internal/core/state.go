@@ -46,6 +46,10 @@ func (w *Worker) ConfirmProviderRemoval() {
 // because its host stayed unreachable.
 const HostLostReason = "host unreachable; worker lost"
 
+// RunnerGoneReason is recorded as the failure reason of a live worker whose
+// runner GitHub no longer has, and whose job, if it ran one, was not reported.
+const RunnerGoneReason = "exact GitHub runner registration disappeared"
+
 // Failure reasons that the infrastructure retry watchdog reads. The first two
 // are evidence that RunnerHub's own infrastructure removed the worker.
 const (

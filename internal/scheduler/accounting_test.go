@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/eutelic/runnerhub/internal/core"
@@ -26,11 +27,22 @@ func TestHostAccountingMatchesAdmissionAcrossSharedAgentsAndCleanup(t *testing.T
 		if row.Capacity.CPUMillis != 8000 || row.Reserved.CPUMillis != 3000 || row.Reserved.MemoryBytes != 3<<30 || row.ActiveWorkers != 1 || row.BusyWorkers != 1 {
 			t.Fatalf("host %s accounting=%+v", host.ID, row)
 		}
+		// The disabled agent's reading is not used.
+		if row.DomainSource != "configured" || !slices.Equal(row.CapacityHostIDs, []string{"docker", "native"}) {
+			t.Fatalf("host %s domain source=%q capacity from %v", host.ID, row.DomainSource, row.CapacityHostIDs)
+		}
 	}
 	pool := core.RunnerPool{ID: "p", Isolation: core.IsolationContainerDinD, Resources: core.Resources{CPUMillis: 1000, MemoryBytes: 1 << 30}, MaxConcurrency: 10}
 	summary := SummarizeCapacity(pool, hosts, workers)
 	if summary.Reserved != accounting["docker"].Reserved || summary.Capacity != accounting["docker"].Capacity || summary.AdditionalWorkers != 2 {
 		t.Fatalf("dashboard and admission disagree: %+v / %+v", accounting["docker"], summary)
+	}
+}
+
+func TestHostAccountingReportsOwnDomainAndMissingCapacity(t *testing.T) {
+	row := SummarizeHosts([]core.Host{{ID: "off", State: core.HostOffline, Capacity: core.Resources{CPUMillis: 8000}}}, nil)["off"]
+	if row.Domain != "host:off" || row.DomainSource != "host" || row.CapacityHostIDs == nil || len(row.CapacityHostIDs) != 0 || row.Capacity != (core.Resources{}) {
+		t.Fatalf("accounting=%+v", row)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 	"github.com/eutelic/runnerhub/internal/telemetry"
 )
@@ -230,7 +231,7 @@ func (s *Service) scaleSetConfigs(w http.ResponseWriter, r *http.Request) {
 		}
 		group, err := s.scaleSetGroup(r.Context(), p, pools)
 		if err != nil {
-			status, changed := s.setScaleSetStatus(p.ID, "error", "assignment security check failed: "+truncate(err.Error()))
+			status, changed := s.setScaleSetStatus(p.ID, "error", "assignment security check failed: "+truncate(publicerr.Reason("scaleset_configuration for pool "+p.ID, err)))
 			if changed {
 				_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: "control", Action: "scaleset_configuration", ResourceType: "pool", ResourceID: p.ID, Result: "error", SafeDetail: status.Detail})
 			}
@@ -239,7 +240,7 @@ func (s *Service) scaleSetConfigs(w http.ResponseWriter, r *http.Request) {
 		cfg := scaleSetConfigResponse{
 			RegistrationURL: "https://github.com/" + p.Scope.Owner + "/" + p.Scope.Repository,
 			Name:            firstNonEmpty(strings.TrimSpace(p.ScaleSetName), "runnerhub"), Labels: p.Labels, PoolID: p.ID,
-			MinRunners: p.WarmLimit(), MaxRunners: p.MaxConcurrency, AppInstallationID: p.GitHubInstallationID, SessionRefresh: refreshes[p.ID],
+			MinRunners: p.WarmCeiling(), MaxRunners: p.MaxConcurrency, AppInstallationID: p.GitHubInstallationID, SessionRefresh: refreshes[p.ID],
 		}
 		if p.Scope.Kind == core.ScopeOrganization {
 			// A disable or edit may have committed during GitHub preflight.

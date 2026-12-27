@@ -175,8 +175,9 @@ func (s *Service) installDeployer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "install_deployer", ResourceType: "deployment", ResourceID: "runnerhub-deployer", Result: "error", SafeDetail: truncate(err.Error())})
-		problem(w, 502, err)
+		// Not logged either: TrueNAS can echo request arguments in its errors.
+		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "install_deployer", ResourceType: "deployment", ResourceID: "runnerhub-deployer", Result: "error", SafeDetail: "installation failed; the error was returned to the owner who started it"})
+		problemForRequester(w, 502, err)
 		return
 	}
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "install_deployer", ResourceType: "deployment", ResourceID: result.DeployerApp, Result: "ok", SafeDetail: result.DeployerURL})
@@ -212,7 +213,7 @@ func (s *Service) repairDeployer(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, deployer.ErrBootstrapNotConfigured) {
 			code = http.StatusConflict
 		}
-		problem(w, code, err)
+		problemForRequester(w, code, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, result)

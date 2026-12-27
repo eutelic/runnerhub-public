@@ -27,6 +27,11 @@ type RetentionOptions struct {
 	JobDiagnosticsRetention time.Duration
 	JobDiagnosticsMaxRows   int
 	BatchSize               int
+	// HistoryRetention deletes finished workers, operations, alerts and CI
+	// records of that age. Unlike the rules above, zero turns it off.
+	HistoryRetention time.Duration
+	HistoryCursor    HistoryCursor
+	HistoryMaxRows   int
 }
 
 func (o RetentionOptions) withDefaults() RetentionOptions {
@@ -59,6 +64,7 @@ type RetentionPruneResult struct {
 	AuditEventsDeleted           int64
 	ProviderDeleteResultsDeleted int64
 	JobDiagnosticsCleared        int64
+	History                      HistoryPruneResult
 }
 
 // RetentionPruner is an optional Store capability that bounds durable audit and

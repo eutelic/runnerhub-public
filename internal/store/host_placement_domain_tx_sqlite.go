@@ -30,7 +30,31 @@ func (s *SQLite) PlacementSnapshot(ctx context.Context) ([]core.Host, []core.Wor
 	for i := range hosts {
 		hosts[i] = s.withAvailability(hosts[i])
 	}
+	if err := holdRefusedRunners(ctx, tx, hosts, s.clock()); err != nil {
+		return nil, nil, err
+	}
 	return hosts, workers, tx.Commit()
+}
+
+// holdRefusedRunners reads the recent workers only if one of them was refused,
+// which is rare.
+func holdRefusedRunners(ctx context.Context, tx *sql.Tx, hosts []core.Host, now time.Time) error {
+	cutoff := windowCutoff(now.Add(-core.RunnerRefusalWindow))
+	var refused bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workers
+WHERE updated_at >= ? AND json_extract(data,'$.refusedRunnerVersion') IS NOT NULL)`, cutoff).Scan(&refused); err != nil || !refused {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, recentWorkersWindowQuery, cutoff)
+	if err != nil {
+		return err
+	}
+	workers, err := scanWorkers(rows)
+	if err != nil {
+		return err
+	}
+	core.HoldRefusedRunners(hosts, workers, now)
+	return nil
 }
 
 // UpdatePlacementDomainsTx runs plan and its writes in one transaction. The

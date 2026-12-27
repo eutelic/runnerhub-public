@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -63,5 +65,54 @@ func TestManagerExitsGracefullyOnDockerStop(t *testing.T) {
 	}
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("manager did not exit through its shutdown path: %v\n%s", err, output.String())
+	}
+}
+
+func TestManagerExitsCleanlyWhenStoppedBeforeAGitHubAppExists(t *testing.T) {
+	const child = "RUNNERHUB_TEST_SIGTERM_CHILD_NO_APP"
+	if os.Getenv(child) == "1" {
+		main()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestManagerExitsCleanlyWhenStoppedBeforeAGitHubAppExists$")
+	cmd.Env = append(os.Environ(), child+"=1",
+		"RUNNERHUB_DYNAMIC_CONFIG=true",
+		"RUNNERHUB_CONTROL_URL=http://127.0.0.1:1",
+		"RUNNERHUB_GITHUB_TOKEN=",
+		"RUNNERHUB_GITHUB_APP_CLIENT_ID=",
+		"RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=",
+		"RUNNERHUB_GITHUB_APP_DIR="+t.TempDir(),
+	)
+	output, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdout = cmd.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	lines := bufio.NewScanner(output)
+	for lines.Scan() {
+		logged.WriteString(lines.Text() + "\n")
+		if !strings.Contains(lines.Text(), "waiting for a GitHub App") {
+			continue
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatalf("stop manager: %v", err)
+		}
+		break
+	}
+	for lines.Scan() {
+		logged.WriteString(lines.Text() + "\n")
+	}
+	if err := cmd.Wait(); err != nil || strings.Contains(logged.String(), "ERROR") {
+		t.Fatalf("stopping was not a clean exit: %v\n%s", err, logged.String())
 	}
 }

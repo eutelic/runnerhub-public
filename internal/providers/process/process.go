@@ -104,6 +104,23 @@ func (p *Provider) Validate(_ context.Context, s provider.WorkerSpec) error {
 	}
 	return nil
 }
+
+// CountLocalWorkers counts the workers whose state is still on this machine,
+// including ones that have ended but are not deleted yet.
+func (p *Provider) CountLocalWorkers(context.Context) (int, error) {
+	entries, err := os.ReadDir(p.cfg.StateDir)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	n := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			n++
+		}
+	}
+	return n, nil
+}
+
 func (p *Provider) Create(ctx context.Context, s provider.WorkerSpec) (provider.WorkerHandle, error) {
 	if err := p.Validate(ctx, s); err != nil {
 		return provider.WorkerHandle{}, err
@@ -202,10 +219,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 		if parseErr != nil {
 			return provider.WorkerState{}, parseErr
 		}
-		if code == 0 {
-			return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "native runner exited successfully"}, nil
-		}
-		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "native runner process exited unsuccessfully"}, nil
+		return exitedState(dir, code), nil
 	} else if !os.IsNotExist(err) {
 		return provider.WorkerState{}, err
 	}
@@ -220,10 +234,7 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 			if run.persistErr != nil {
 				return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "native runner exit code could not be persisted"}, nil
 			}
-			if code == 0 {
-				return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "native runner exited successfully"}, nil
-			}
-			return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "native runner process exited unsuccessfully"}, nil
+			return exitedState(dir, code), nil
 		default:
 			return provider.WorkerState{State: core.WorkerReady, SafeDetail: "native runner active or exit status pending"}, nil
 		}
@@ -242,6 +253,18 @@ func (p *Provider) Inspect(_ context.Context, h provider.WorkerHandle) (provider
 	// After an agent restart the local wait goroutine is unknown. Never
 	// report an unconfirmed exit as success.
 	return provider.WorkerState{State: core.WorkerFailed, SafeDetail: core.NativeRunnerUnverifiedReason}, nil
+}
+
+// exitedState classifies a confirmed exit. The runner's start script exits 0
+// after GitHub refused its version, so that shows only in its output.
+func exitedState(dir string, code int) provider.WorkerState {
+	if version, refused := core.DetectDeprecatedRunner(provider.ReadRunnerOutput(filepath.Join(dir, "runner.log"))); refused {
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: core.DeprecatedRunnerDetail(version)}
+	}
+	if code == 0 {
+		return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, SafeDetail: "native runner exited successfully"}
+	}
+	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: "native runner process exited unsuccessfully"}
 }
 func (p *Provider) Stop(ctx context.Context, h provider.WorkerHandle) error {
 	key := safe(h.ProviderID)

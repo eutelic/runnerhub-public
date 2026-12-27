@@ -8,6 +8,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 func TestReconcilerDedupesRepeatedGitHubRunnerMismatchAudit(t *testing.T) {
@@ -189,6 +190,7 @@ func TestReconcilerRunsRetentionPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	storetest.Listened(t, st, now, store.HistoryListening)
 	r := &Reconciler{Store: st, Now: func() time.Time { return now }}
 	if err := r.Once(ctx); err != nil {
 		t.Fatal(err)

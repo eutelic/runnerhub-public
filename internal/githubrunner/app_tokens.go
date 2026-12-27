@@ -74,7 +74,7 @@ func NewGitHubAppTokenSource(config GitHubAppConfig) (*GitHubAppTokenSource, err
 		appSlug:         strings.TrimSpace(config.AppSlug),
 		privateKey:      privateKey,
 		baseURL:         baseURL,
-		client:          client,
+		client:          withAPIVersions(client, baseURL),
 		now:             time.Now,
 		installationIDs: map[string]int64{},
 		installationGen: map[string]uint64{},
@@ -128,6 +128,9 @@ func (s *GitHubAppTokenSource) RepositoryActionsReadToken(ctx context.Context, i
 }
 
 func (s *GitHubAppTokenSource) classifyInstallationTokenError(ctx context.Context, installationID int64, err error) error {
+	if failure := apiVersionFailure(err); failure != nil {
+		return failure
+	}
 	var upstream *appHTTPError
 	if !errors.As(err, &upstream) {
 		return err
@@ -236,13 +239,43 @@ func (s *GitHubAppTokenSource) installationID(ctx context.Context, scope core.Gi
 	return response.ID, s.installationGen[key], nil
 }
 
+// metadataOnly asks createInstallationToken for a token that can only look up
+// repositories.
+const metadataOnly = "metadata"
+
+// metadataToken covers every repository of an installation, by default the one
+// on scope, but can read nothing except their metadata.
+func (s *GitHubAppTokenSource) metadataToken(ctx context.Context, scope core.GitHubScope, installationID int64) (string, error) {
+	installationID, _, err := s.installationID(ctx, scope, installationID)
+	if err != nil {
+		return "", err
+	}
+	key := "installation:" + strconv.FormatInt(installationID, 10) + ":metadata"
+	s.mu.Lock()
+	cached := s.tokens[key]
+	s.mu.Unlock()
+	if cached.token != "" && cached.expiresAt.After(s.now().Add(2*time.Minute)) {
+		return cached.token, nil
+	}
+	token, expiresAt, err := s.createInstallationToken(ctx, core.GitHubScope{}, installationID, 0, metadataOnly)
+	if err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	s.tokens[key] = cachedInstallationToken{token: token, expiresAt: expiresAt}
+	s.mu.Unlock()
+	return token, nil
+}
+
 func (s *GitHubAppTokenSource) createInstallationToken(ctx context.Context, scope core.GitHubScope, installationID, repositoryID int64, actions string) (string, time.Time, error) {
 	jwt, err := s.appJWT(ctx)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	body := map[string]any{}
-	if actions != "" {
+	if actions == metadataOnly {
+		body["permissions"] = map[string]string{"metadata": "read"}
+	} else if actions != "" {
 		body["permissions"] = map[string]string{"actions": actions}
 	}
 	if repositoryID > 0 {
@@ -393,7 +426,7 @@ func (s *GitHubAppTokenSource) appRequest(ctx context.Context, method, path, jwt
 		limited, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 		return &appHTTPError{
 			status: resp.StatusCode, headers: resp.Header.Clone(),
-			message: fmt.Sprintf("github api %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeErrorBody(limited, jwt)),
+			message: fmt.Sprintf("github api %s %s returned %d: %s", method, path, resp.StatusCode, errorBody(resp.StatusCode, limited, jwt)),
 		}
 	}
 	if out == nil {

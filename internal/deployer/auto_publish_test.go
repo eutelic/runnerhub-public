@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -233,7 +234,7 @@ func TestAutoPublishResultUpdatesLaterSortedApp(t *testing.T) {
 		{runID: 12, result: "failed", cause: errors.New("simulated redeploy failure")},
 	} {
 		meta := autoTestRun(tc.runID, "success")
-		claimed, err := manager.claimPublication(later, meta, "deploying")
+		claimed, err := manager.claimPublication(later, meta, "deploying", "")
 		if err != nil || !claimed {
 			t.Fatalf("claim later app run %d: claimed=%v err=%v", tc.runID, claimed, err)
 		}
@@ -306,7 +307,7 @@ func TestAutoPublishInterruptedClaimRequiresManualRecovery(t *testing.T) {
 	if err := manager.SetAutoPublish(rule); err != nil {
 		t.Fatal(err)
 	}
-	if claimed, err := manager.claimPublication(rule, autoTestRun(11, "success"), "deploying"); err != nil || !claimed {
+	if claimed, err := manager.claimPublication(rule, autoTestRun(11, "success"), "deploying", ""); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
 	publisher := &fakePublisher{meta: autoTestRun(12, "success"), found: true}
@@ -377,7 +378,7 @@ func TestAutoPublishFailedClaimBlocksNewReleases(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := autoTestRun(11, "success")
-	if claimed, err := manager.claimPublication(rule, meta, "deploying"); err != nil || !claimed {
+	if claimed, err := manager.claimPublication(rule, meta, "deploying", ""); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
 	if err := manager.publicationResult(rule, meta, "failed", errors.New("TrueNAS unavailable")); err != nil {
@@ -425,7 +426,7 @@ func TestManualAutoPublishRecoveryRefusesUnverifiableTrueNASImages(t *testing.T)
 		t.Fatal(err)
 	}
 	meta := autoTestRun(11, "success")
-	if claim, err := manager.claimPublication(rule, meta, "deploying"); err != nil || !claim {
+	if claim, err := manager.claimPublication(rule, meta, "deploying", ""); err != nil || !claim {
 		t.Fatalf("claim=%t err=%v", claim, err)
 	}
 	if err := manager.publicationResult(rule, meta, "failed", errors.New("updater interrupted")); err != nil {
@@ -577,7 +578,7 @@ func TestAutoPublishResavePreservesCursorAndHold(t *testing.T) {
 	}
 	// Holds survive a same-mapping save and block a mapping change.
 	meta := autoTestRun(12, "success")
-	if claimed, err := manager.claimPublication(rule, meta, "deploying"); err != nil || !claimed {
+	if claimed, err := manager.claimPublication(rule, meta, "deploying", ""); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
 	if err := manager.publicationResult(rule, meta, "failed", errors.New("TrueNAS unavailable")); err != nil {
@@ -595,7 +596,7 @@ func TestAutoPublishResavePreservesCursorAndHold(t *testing.T) {
 		t.Fatal("mapping change accepted while a deployment is unresolved")
 	}
 	// A claim never succeeds while a hold is recorded.
-	if claimed, err := manager.claimPublication(rule, autoTestRun(13, "success"), "deploying"); err != nil || claimed {
+	if claimed, err := manager.claimPublication(rule, autoTestRun(13, "success"), "deploying", ""); err != nil || claimed {
 		t.Fatalf("claimed through a hold: claimed=%v err=%v", claimed, err)
 	}
 }
@@ -617,7 +618,7 @@ func TestManualRecoveryClearsOnlyHoldThatPredatesThePull(t *testing.T) {
 	}
 	// ...meanwhile a newer publication fails against the busy app lock.
 	meta := autoTestRun(11, "success")
-	if claimed, err := manager.claimPublication(rule, meta, "deploying"); err != nil || !claimed {
+	if claimed, err := manager.claimPublication(rule, meta, "deploying", ""); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
 	if err := manager.publicationResult(rule, meta, "failed", errors.New("deployment already in progress")); err != nil {
@@ -751,7 +752,7 @@ func TestAutoPublishResaveKeepsStrandedClaimDeadline(t *testing.T) {
 	if err := manager.SetAutoPublish(rule); err != nil {
 		t.Fatal(err)
 	}
-	if claimed, err := manager.claimPublication(rule, autoTestRun(11, "success"), "deploying"); err != nil || !claimed {
+	if claimed, err := manager.claimPublication(rule, autoTestRun(11, "success"), "deploying", ""); err != nil || !claimed {
 		t.Fatalf("claim=%v err=%v", claimed, err)
 	}
 	manager.autoMu.Lock()
@@ -832,7 +833,7 @@ func TestAutoPublishReleaseRestoresCursorReplacedByClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta := autoTestRun(21, "success")
-	claimed, prior, err := manager.claimPublicationPrior(stale, meta, "deploying")
+	claimed, prior, err := manager.claimPublicationPrior(stale, meta, "deploying", "")
 	if err != nil || !claimed || prior.RunID != 20 {
 		t.Fatalf("claimed=%v prior=%+v err=%v", claimed, prior, err)
 	}
@@ -841,5 +842,181 @@ func TestAutoPublishReleaseRestoresCursorReplacedByClaim(t *testing.T) {
 	}
 	if rules, _ := manager.AutoPublishRules(); rules[0].LastRunID != 20 || rules[0].LastResult != "deferred" {
 		t.Fatalf("release rewound past the newer baseline: %+v", rules)
+	}
+}
+
+type lookupTokens struct{ err error }
+
+func (l lookupTokens) Token(context.Context, core.GitHubScope) (string, error) {
+	return "synthetic-token", l.err
+}
+
+type publisherFunc func() (githubrunner.WorkflowRunMetadata, bool, error)
+
+func (f publisherFunc) LatestPublicationRun(context.Context, core.GitHubScope, string, string) (githubrunner.WorkflowRunMetadata, bool, error) {
+	return f()
+}
+
+func watchSampleIngest(t *testing.T, manager *BootstrapManager) AutoPublishRule {
+	t.Helper()
+	rule := AutoPublishRule{
+		App: "sample-ingest", Repository: "eutelic/sample-ingest",
+		Workflow: "publish-images.yml", Image: "ghcr.io/eutelic/sample-ingest:latest",
+		Branch: "main", LastRunID: 10, LastAttempt: 1,
+	}
+	if err := manager.SetAutoPublish(rule); err != nil {
+		t.Fatal(err)
+	}
+	return rule
+}
+
+// The saved waiting text reaches the browser, so it names the kind of failure
+// and never the response body, a file path or an address.
+func TestAutoPublishWaitingHidesLookupErrors(t *testing.T) {
+	status := http.StatusForbidden
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, `{"message":"raw upstream body"}`)
+	}))
+	defer server.Close()
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closed.Close()
+	for _, tc := range []struct {
+		name, url, want string
+		status          int
+		tokenErr        error
+	}{
+		{name: "denied", url: server.URL, status: 403, want: "denied access (HTTP 403)"},
+		{name: "throttled", url: server.URL, status: 429, want: "rate limiting RunnerHub (HTTP 429)"},
+		{name: "server error", url: server.URL, status: 500, want: "returned HTTP 500"},
+		{name: "missing", url: server.URL, status: 404, want: "cannot find publish-images.yml"},
+		{name: "token file", url: server.URL, status: 403, want: "GitHub App token",
+			tokenErr: &fs.PathError{Op: "open", Path: "/run/private/app.pem", Err: fs.ErrPermission}},
+		{name: "network", url: closed.URL, want: "could not be reached"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status = tc.status
+			manager, _, _ := newAutoTestManager(t)
+			watchSampleIngest(t, manager)
+			backend, err := githubrunner.NewHTTPBackendWithBaseURL(nil, lookupTokens{tc.tokenErr}, tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.AutoPublishOnce(context.Background(), backend); err == nil {
+				t.Fatal("the full error must still reach the server log")
+			}
+			saved, err := os.ReadFile(manager.autoRulesPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, private := range []string{"raw upstream body", "/run/private", "127.0.0.1", "synthetic-token"} {
+				if strings.Contains(string(saved), private) {
+					t.Errorf("saved settings leak %q: %s", private, saved)
+				}
+			}
+			rules, err := manager.AutoPublishRules()
+			if err != nil || !strings.Contains(rules[0].Waiting, tc.want) || !strings.HasSuffix(rules[0].Waiting, "Checking again automatically.") {
+				t.Fatalf("waiting: %+v %v", rules, err)
+			}
+		})
+	}
+}
+
+func TestAutoPublishShutdownIsNotAReason(t *testing.T) {
+	manager, _, _ := newAutoTestManager(t)
+	watchSampleIngest(t, manager)
+	ctx, cancel := context.WithCancel(context.Background())
+	err := manager.AutoPublishOnce(ctx, publisherFunc(func() (githubrunner.WorkflowRunMetadata, bool, error) {
+		cancel()
+		return githubrunner.WorkflowRunMetadata{}, false, ctx.Err()
+	}))
+	rules, readErr := manager.AutoPublishRules()
+	if !errors.Is(err, context.Canceled) || readErr != nil || rules[0].Waiting != "" || rules[0].LastResult != "watching" {
+		t.Fatalf("shutdown recorded: %+v err=%v read=%v", rules, err, readErr)
+	}
+}
+
+func TestAutoPublishLongNamesKeepTheAdvice(t *testing.T) {
+	long := strings.Repeat("a", 100)
+	rule := AutoPublishRule{
+		App: "sample-ingest", Repository: long + "/" + long, Workflow: long[:96] + ".yml",
+		Image: "ghcr.io/" + long + "/" + long + ":latest", Branch: "main",
+	}
+	run := autoTestRun(1<<62, "success")
+	run.Path = rule.Repository + "/.github/workflows/other.yml@main"
+	manager, _, _ := newAutoTestManager(t)
+	if err := manager.SetAutoPublish(rule); err != nil {
+		t.Fatal(err)
+	}
+	last := func() AutoPublishRule {
+		rules, err := manager.AutoPublishRules()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rules[0]
+	}
+	poll := func(meta githubrunner.WorkflowRunMetadata, lookupErr error) {
+		_ = manager.AutoPublishOnce(context.Background(), publisherFunc(func() (githubrunner.WorkflowRunMetadata, bool, error) {
+			return meta, true, lookupErr
+		}))
+	}
+	poll(run, githubrunner.ErrNotFound)
+	if got := last().Waiting; !strings.HasSuffix(got, "Checking again automatically.") {
+		t.Errorf("missing workflow: %q", got)
+	}
+	poll(run, nil)
+	if got := last().LastDetail; !strings.HasSuffix(got, "Nothing was redeployed.") {
+		t.Errorf("unverified: %q", got)
+	}
+	run = autoTestRun(1<<62+1, "success")
+	run.Path = ".github/workflows/" + rule.Workflow
+	poll(run, nil)
+	if got := last().LastDetail; !strings.HasSuffix(got, "then use Redeploy now.") || !strings.Contains(got, ":latest") {
+		t.Errorf("image mismatch: %q", got)
+	}
+}
+
+// LastDetail reaches the browser; the returned error goes to the server log.
+func TestAutoPublishResultHidesDeployerErrors(t *testing.T) {
+	const private = "dial tcp 10.9.8.7:8790: open /run/private/ca.pem"
+	for _, tc := range []struct {
+		name, result, reason string
+		status               int
+	}{
+		{name: "pull failed", status: 502, result: "failed", reason: "TrueNAS did not complete"},
+		{name: "connection lost", result: "failed", reason: "did not answer"},
+		{name: "refused", status: 409, result: "deferred", reason: "busy"},
+		{name: "old deployer", status: 404, result: "deferred", reason: "redeploy runnerhub-deployer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, _, _ := newAutoTestManager(t)
+			watchSampleIngest(t, manager)
+			real := manager.HTTP.Transport
+			manager.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(req.URL.Path, "/redeploy-latest") {
+					return real.RoundTrip(req)
+				}
+				if tc.status == 0 {
+					return nil, errors.New(private)
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(private)), Request: req}, nil
+			})
+			err := manager.AutoPublishOnce(context.Background(), &fakePublisher{meta: autoTestRun(11, "success"), found: true})
+			if err == nil || !strings.Contains(err.Error(), private) {
+				t.Fatalf("server log lost the full error: %v", err)
+			}
+			rules, readErr := manager.AutoPublishRules()
+			if readErr != nil || rules[0].LastResult != tc.result || !strings.Contains(rules[0].LastDetail, tc.reason) {
+				t.Fatalf("rule: %+v %v", rules, readErr)
+			}
+			for _, secret := range []string{"10.9.8.7", "/run/private", "127.0.0.1"} {
+				if strings.Contains(rules[0].LastDetail, secret) {
+					t.Errorf("detail leaks %q: %s", secret, rules[0].LastDetail)
+				}
+			}
+			if tc.result == "failed" && !strings.HasSuffix(rules[0].LastDetail, "resume automatic publishing") {
+				t.Errorf("advice cut off: %q", rules[0].LastDetail)
+			}
+		})
 	}
 }

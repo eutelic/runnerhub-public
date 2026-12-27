@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -14,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/ownerclaim"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 const (
@@ -78,7 +81,9 @@ func (m *Manager) bindingMatches(r *http.Request, pending loginState) bool {
 // errOwnerEmpty marks an owner file that exists but names nobody, which older
 // versions could leave behind after a crash. It is never treated as a recorded
 // owner and never as permission to take ownership by itself.
-var errOwnerEmpty = errors.New("read github owner state: owner record is empty; an administrator must reissue a claim at /auth/github/claim (or delete the empty github-owner file)")
+//
+// It is a fixed reason because its text names a route, which looks like a path.
+var errOwnerEmpty error = publicerr.New("read github owner state: owner record is empty; an administrator must reissue a claim at /auth/github/claim (or delete the empty github-owner file)", nil)
 
 // OwnerIDFileName pins the owner's GitHub user ID beside the owner record, as
 // "<id> <login>". The owner record stays a plain login so it can be edited by
@@ -372,6 +377,18 @@ type ownedError struct{ owner string }
 
 func (e *ownedError) Error() string { return "runnerhub is owned by github user " + e.owner }
 
+// ownershipRefusal is the text shown for a refused owner sign-in. File errors
+// name paths on the server, so they go to the log only.
+func ownershipRefusal(err error) string {
+	var path *fs.PathError
+	var link *os.LinkError
+	if errors.As(err, &path) || errors.As(err, &link) {
+		publicerr.Log("github sign-in", err)
+		return "RunnerHub could not read or update its owner record; its log says why"
+	}
+	return publicerr.Reason("github sign-in", err)
+}
+
 // ownershipFor decides whether the GitHub account (login, id) may sign in as
 // owner. grant is true when it would newly become owner and needs
 // confirmation; nothing is recorded for that. For the recorded owner it pins
@@ -551,7 +568,8 @@ func (m *Manager) sameOrigin(r *http.Request) bool {
 	if origin == "" {
 		return true
 	}
-	return strings.EqualFold(strings.TrimRight(origin, "/"), m.publicURL.Scheme+"://"+m.publicURL.Host)
+	own := auth.OriginOf(m.publicURL.String())
+	return own != "" && auth.OriginOf(origin) == own
 }
 
 func (m *Manager) askOwnerConfirmation(w http.ResponseWriter, user githubUser, tokens oauthTokens, pending loginState) {
@@ -632,7 +650,7 @@ func (m *Manager) ConfirmOwner(w http.ResponseWriter, r *http.Request) {
 	}
 	m.clearScopedCookie(w, confirmCookie)
 	if err := m.claimOwner(pending.login, pending.userID, m.claimCookie(r)); err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		http.Error(w, ownershipRefusal(err), http.StatusForbidden)
 		return
 	}
 	m.finishLogin(w, r, session{Login: pending.login, UserID: pending.userID}, pending.tokens, pending.state)

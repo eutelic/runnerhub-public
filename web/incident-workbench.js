@@ -23,7 +23,7 @@
       step('GitHub job queued (reported)',worker.queuedAt),
       step('Registration started',worker.registrationStartedAt),
       step('Runner registered',worker.registeredAt),
-      step('Job started',worker.startedAt),
+      step('Job started'+(worker.startedAtEstimated?' (estimated)':''),worker.startedAt),
       step('Job completed',worker.completedAt),
       step('Runner failed',worker.failedAt)
     ].filter(Boolean);

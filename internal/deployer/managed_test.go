@@ -447,7 +447,9 @@ func TestManagedAppLatestRedeployRechecksImageUnderLock(t *testing.T) {
 	if unsigned.Code != http.StatusUnauthorized {
 		t.Fatalf("unsigned latest redeploy accepted: %d", unsigned.Code)
 	}
-	for _, bad := range []string{`{}`, `{"image":"ghcr.io/eutelic/sample-ingest@` + baselineDigest + `"}`, `{"image":"docker.io/x/y:latest"}`} {
+	for _, bad := range []string{`{}`, `{"image":"ghcr.io/eutelic/sample-ingest@` + baselineDigest + `"}`, `{"image":"docker.io/x/y:latest"}`,
+		`{"image":"ghcr.io/eutelic/sample-ingest:latest","repository":"not a repository"}`,
+		`{"image":"ghcr.io/eutelic/sample-ingest:latest","sha":"main"}`, `{"image":"ghcr.io/eutelic/sample-ingest:latest","runId":"x"}`} {
 		if code := send(bad); code != http.StatusBadRequest {
 			t.Fatalf("bad body %s: %d", bad, code)
 		}

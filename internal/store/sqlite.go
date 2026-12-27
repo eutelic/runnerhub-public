@@ -11,9 +11,12 @@ import (
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/migrations"
 	"log"
 	_ "modernc.org/sqlite"
+	"os"
+	"strings"
 	"time"
 )
 
@@ -31,8 +34,41 @@ type workerRecord struct {
 	JobDiagnostics *core.JobDiagnostics `json:"jobDiagnostics,omitempty"`
 }
 
+// connectionSettings returns path with the settings that SQLite keeps for each
+// connection. database/sql replaces the connection when a query is cancelled,
+// for example because the client went away, and only the driver's _pragma
+// options are also applied to the new one.
+func connectionSettings(path string) string {
+	if path == "" { // A temporary database, which takes no options.
+		return path
+	}
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator + "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(normal)"
+}
+
+// createPrivate makes a new database readable only by its owner. SQLite would
+// apply the umask, and gives its journal files the database's own mode. path
+// may be a link to a file that does not exist yet. An existing file keeps its
+// mode, a "file:" URI is left to SQLite, and SQLite reports errors.
+func createPrivate(path string) {
+	name, _, _ := strings.Cut(path, "?")
+	if name == "" || name == ":memory:" || strings.HasPrefix(name, "file:") {
+		return
+	}
+	if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE, 0o600); err == nil { // #nosec G304 -- configured data path.
+		_ = f.Close()
+	}
+}
+
 func OpenSQLite(path string) (*SQLite, error) {
-	db, err := sql.Open("sqlite", path)
+	createPrivate(path)
+	db, err := sql.Open("sqlite", connectionSettings(path))
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +122,7 @@ func OpenSQLite(path string) (*SQLite, error) {
 }
 func (s *SQLite) Close() error { return s.db.Close() }
 func (s *SQLite) migrate(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;
+	_, err := s.db.ExecContext(ctx, `PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pools(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
@@ -102,6 +138,11 @@ CREATE INDEX IF NOT EXISTS idx_workers_non_deleted ON workers(updated_at DESC,id
 CREATE INDEX IF NOT EXISTS idx_workers_deregister_due ON workers(julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')),id) WHERE json_extract(data,'$.state') = 'deleted' AND json_type(data,'$.githubDeregistrationRetry') = 'object';
 -- Include deleted rows so an old GitHub JIT runner cannot be created twice after restart.
 CREATE INDEX IF NOT EXISTS idx_workers_scale_identity ON workers(json_extract(data,'$.poolId'),json_extract(data,'$.runnerName')) WHERE COALESCE(json_extract(data,'$.runnerName'),'') != '';
+CREATE INDEX IF NOT EXISTS idx_workers_pool_history ON workers(json_extract(data,'$.poolId'),updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_workers_host_history ON workers(json_extract(data,'$.hostId'),updated_at DESC,id DESC);
+-- Host-supplied runners only, so container workers do not pay for it.
+DROP INDEX IF EXISTS idx_workers_host_runner; -- an earlier version creates it again
+CREATE INDEX IF NOT EXISTS idx_workers_host_isolation_runner ON workers(json_extract(data,'$.poolId'),json_extract(data,'$.hostId'),json_extract(data,'$.isolation'),updated_at DESC,id DESC) WHERE json_extract(data,'$.isolation') IN ('host-persistent','microvm','vm-provider') AND (COALESCE(json_extract(data,'$.githubRunnerVersion'),'') != '' OR COALESCE(json_extract(data,'$.refusedRunnerVersion'),'') != '');
 CREATE INDEX IF NOT EXISTS idx_workers_ci_candidates ON workers(julianday(CASE WHEN COALESCE(json_extract(data,'$.completedAt'),'') NOT IN ('','0001-01-01T00:00:00Z') THEN json_extract(data,'$.completedAt') ELSE json_extract(data,'$.failedAt') END)) WHERE COALESCE(json_extract(data,'$.repository'),'') != '' AND CAST(COALESCE(json_extract(data,'$.workflowRunId'),0) AS INTEGER)>0 AND COALESCE(json_extract(data,'$.startedAt'),'') != '' AND (CASE WHEN COALESCE(json_extract(data,'$.completedAt'),'') NOT IN ('','0001-01-01T00:00:00Z') THEN json_extract(data,'$.completedAt') ELSE json_extract(data,'$.failedAt') END) != '';
 CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL, action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, result TEXT NOT NULL, safe_detail TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 -- Retain command IDs for durable, exactly-once result observation across retries/restarts.
@@ -140,7 +181,7 @@ func decode[T any](b []byte) (T, error) {
 	err := json.Unmarshal(b, &v)
 	return v, err
 }
-func upsert(ctx context.Context, db *sql.DB, table, id string, v any) error {
+func upsert(ctx context.Context, db workerDB, table, id string, v any) error {
 	b, err := marshal(v)
 	if err != nil {
 		return err
@@ -164,7 +205,11 @@ func get[T any](ctx context.Context, db workerDB, table, id string) (T, error) {
 	return decode[T](b)
 }
 func list[T any](ctx context.Context, db *sql.DB, table string) ([]T, error) {
-	q := fmt.Sprintf("SELECT data FROM %s ORDER BY updated_at DESC", table)
+	return listOrdered[T](ctx, db, table, "updated_at DESC")
+}
+
+func listOrdered[T any](ctx context.Context, db *sql.DB, table, order string) ([]T, error) {
+	q := fmt.Sprintf("SELECT data FROM %s ORDER BY %s", table, order)
 	rows, err := db.QueryContext(ctx, q)
 	if err != nil {
 		return nil, err
@@ -219,6 +264,16 @@ func (s *SQLite) upsertHost(ctx context.Context, v core.Host, setDomain bool) er
   '$.wakeAttempt',json(COALESCE(json_extract(hosts.data,'$.wakeAttempt'),'null')),
   '$.lastAutoWake',json(COALESCE(json_extract(hosts.data,'$.lastAutoWake'),'null')),
   '$.wokeAt',COALESCE(json_extract(hosts.data,'$.wokeAt'),'0001-01-01T00:00:00Z'),
+  '$.idleSleep',json(COALESCE(json_extract(hosts.data,'$.idleSleep'),'null')),
+  '$.wakeVerified',json(COALESCE(json_extract(hosts.data,'$.wakeVerified'),'null')),
+  '$.wakeVerifiedMachine',json(COALESCE(json_extract(hosts.data,'$.wakeVerifiedMachine'),'null')),
+  '$.sleep',json(COALESCE(json_extract(hosts.data,'$.sleep'),'null')),
+  '$.sleepEnded',json(COALESCE(json_extract(hosts.data,'$.sleepEnded'),'null')),
+  '$.idleSleepStoppedAt',COALESCE(json_extract(hosts.data,'$.idleSleepStoppedAt'),'0001-01-01T00:00:00Z'),
+  '$.idleSleepStoppedReason',COALESCE(json_extract(hosts.data,'$.idleSleepStoppedReason'),''),
+  '$.wakeUnproven',json(COALESCE(json_extract(hosts.data,'$.wakeUnproven'),'null')),
+  '$.machineClock',json(COALESCE(json_extract(hosts.data,'$.machineClock'),'null')),
+  '$.rejoin',json(COALESCE(json_extract(hosts.data,'$.rejoin'),'null')),
   '$.pendingLostCleanup',json(COALESCE(json_extract(hosts.data,'$.pendingLostCleanup'),'null')),
   '$.resourceAudit',json(CASE WHEN julianday(json_extract(excluded.data,'$.resourceAudit.collectedAt')) >
     COALESCE(julianday(json_extract(hosts.data,'$.resourceAudit.collectedAt')),0)
@@ -311,6 +366,22 @@ func (s *SQLite) UpsertPool(ctx context.Context, v core.RunnerPool) error {
 	v.TrustClass = v.EffectiveTrust()
 	return upsert(ctx, s.db, "pools", v.ID, v)
 }
+
+// UpsertPools implements PoolBatchWriter.
+func (s *SQLite) UpsertPools(ctx context.Context, pools []core.RunnerPool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, v := range pools {
+		v.TrustClass = v.EffectiveTrust()
+		if err := upsert(ctx, tx, "pools", v.ID, v); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 func (s *SQLite) GetPool(ctx context.Context, id string) (core.RunnerPool, error) {
 	return get[core.RunnerPool](ctx, s.db, "pools", id)
 }
@@ -397,15 +468,91 @@ AND julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')) <=
 ORDER BY julianday(json_extract(data,'$.githubDeregistrationRetry.nextAttemptAt')),id LIMIT ?`, now.UTC().Format(time.RFC3339Nano), limit)
 }
 
-// ListWorkersForWindow returns all non-deleted workers of any age plus any
-// deleted workers with updated_at >= cutoff, ordered by updated_at DESC, id DESC.
-func (s *SQLite) ListWorkersForWindow(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
+func windowCutoff(cutoff time.Time) string {
 	// Format with fixed 9-digit fractional seconds so RFC3339Nano timestamps
 	// without fractional seconds ('...05Z') or with fractional seconds
 	// ('...05.1Z') both sort >= '...05.000000000Z' instead of '.' < 'Z'
 	// causing '...05.1Z' to compare less than '...05Z'.
-	cutoffText := cutoff.UTC().Format("2006-01-02T15:04:05.000000000Z")
-	return s.queryWorkers(ctx, recentWorkersWindowQuery, cutoffText)
+	return cutoff.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+// ListWorkersForWindow returns all non-deleted workers of any age plus any
+// deleted workers with updated_at >= cutoff, ordered by updated_at DESC, id DESC.
+func (s *SQLite) ListWorkersForWindow(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, recentWorkersWindowQuery, windowCutoff(cutoff))
+}
+
+const recentPoolWorkersQuery = "SELECT data FROM workers WHERE json_extract(data,'$.poolId')=? ORDER BY updated_at DESC,id DESC LIMIT ?"
+
+// ListRecentPoolWorkers returns the pool's most recently updated workers,
+// deleted ones included.
+func (s *SQLite) ListRecentPoolWorkers(ctx context.Context, poolID string, limit int) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, recentPoolWorkersQuery, poolID, limit)
+}
+
+const recentHostWorkersQuery = "SELECT data FROM workers WHERE json_extract(data,'$.hostId')=? ORDER BY updated_at DESC,id DESC LIMIT ?"
+
+// ListRecentHostWorkers returns the host's most recently updated workers,
+// deleted ones included.
+func (s *SQLite) ListRecentHostWorkers(ctx context.Context, hostID string, limit int) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, recentHostWorkersQuery, hostID, limit)
+}
+
+const (
+	workersPageQuery     = "SELECT data FROM workers WHERE id>? ORDER BY id LIMIT ?"
+	poolWorkersPageQuery = "SELECT data FROM workers WHERE id>? AND json_extract(data,'$.poolId')=? ORDER BY id LIMIT ?"
+)
+
+// ListWorkersPage implements WorkerPageReader.
+func (s *SQLite) ListWorkersPage(ctx context.Context, poolID, after string, limit int) ([]core.Worker, error) {
+	if poolID == "" {
+		return s.queryWorkers(ctx, workersPageQuery, after, limit)
+	}
+	return s.queryWorkers(ctx, poolWorkersPageQuery, after, poolID, limit)
+}
+
+// +h.id drops the column's text affinity, which would rule out the index.
+const latestHostRunnersQuery = `SELECT w.data FROM hosts h
+CROSS JOIN (SELECT 'host-persistent' AS isolation UNION ALL SELECT 'microvm' UNION ALL SELECT 'vm-provider') i
+CROSS JOIN workers w ON w.id=(SELECT id FROM workers
+WHERE json_extract(data,'$.poolId')=? AND json_extract(data,'$.hostId')=+h.id AND json_extract(data,'$.isolation')=i.isolation
+AND json_extract(data,'$.isolation') IN ('host-persistent','microvm','vm-provider')
+AND (COALESCE(json_extract(data,'$.githubRunnerVersion'),'') != '' OR COALESCE(json_extract(data,'$.refusedRunnerVersion'),'') != '')
+ORDER BY updated_at DESC,id DESC LIMIT 1)`
+
+// ListLatestHostRunners implements PoolHistoryReader.
+func (s *SQLite) ListLatestHostRunners(ctx context.Context, poolID string) ([]core.Worker, error) {
+	return s.queryWorkers(ctx, latestHostRunnersQuery, poolID)
+}
+
+const scanPoolWorkersQuery = "SELECT data,updated_at FROM workers WHERE json_extract(data,'$.poolId')=? AND updated_at>=? ORDER BY updated_at DESC,id DESC"
+
+// ScanPoolWorkers implements PoolHistoryReader.
+func (s *SQLite) ScanPoolWorkers(ctx context.Context, poolID string, cutoff time.Time, visit func(core.Worker, time.Time) bool) error {
+	rows, err := s.db.QueryContext(ctx, scanPoolWorkersQuery, poolID, windowCutoff(cutoff))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		var updated string
+		if err := rows.Scan(&raw, &updated); err != nil {
+			return err
+		}
+		worker, err := decode[core.Worker](raw)
+		if err != nil {
+			return err
+		}
+		updatedAt, err := time.Parse(time.RFC3339Nano, updated)
+		if err != nil {
+			updatedAt = time.Now() // an odd row must neither fail nor end the scan
+		}
+		if !visit(worker, updatedAt) {
+			break
+		}
+	}
+	return rows.Err()
 }
 
 func (s *SQLite) queryWorkers(ctx context.Context, query string, args ...any) ([]core.Worker, error) {
@@ -413,6 +560,11 @@ func (s *SQLite) queryWorkers(ctx context.Context, query string, args ...any) ([
 	if err != nil {
 		return nil, err
 	}
+	return scanWorkers(rows)
+}
+
+// scanWorkers reads and closes rows of one data column.
+func scanWorkers(rows *sql.Rows) ([]core.Worker, error) {
 	defer rows.Close()
 	out := []core.Worker{}
 	for rows.Next() {
@@ -433,6 +585,8 @@ func (s *SQLite) AppendAudit(ctx context.Context, e core.AuditEvent) error {
 }
 
 func insertAudit(ctx context.Context, db execer, e core.AuditEvent) error {
+	// Callers pass fixed text. This is the last chance to catch a secret.
+	e.SafeDetail = publicerr.Redact(e.SafeDetail)
 	if e.CreatedAt.IsZero() {
 		e.CreatedAt = time.Now().UTC()
 	}

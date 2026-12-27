@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,17 +162,19 @@ func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string,
 		cleanup = cleanupAndroidNativeScript(req, tokenPath)
 	}
 	rollback := func(cause error) error {
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		// Long enough to wait for a start shell that outlived its connection and
+		// to stop one agent and start the other.
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 		defer cancel()
 		if _, err := runOutput(cleanupCtx, cleanup); err != nil {
-			return errors.Join(cause, fmt.Errorf("enrollment cleanup failed: %w", err))
+			return errors.Join(cause, req.rollbackError(cause, err), fmt.Errorf("enrollment cleanup failed: %w", err))
 		}
 		return cause
 	}
 	reportProgress(ctx, "configuring-remote-host")
 	if err := req.startAgent(ctx, runOutput, start); err != nil {
 		req.revokeEnrollment()
-		return core.Host{}, rollback(err)
+		return core.Host{}, rollback(req.explainStart(err))
 	}
 	reportProgress(ctx, "waiting-for-agent")
 	host, err := wait(ctx, req.HostName)
@@ -193,13 +196,58 @@ func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string,
 	return host, nil
 }
 
+// ErrAgentNotRestored means that a failed Docker setup could not start the
+// previous agent again. ErrRestoreUnconfirmed means that it could not find out.
+var (
+	ErrAgentNotRestored   = errors.New("the previous agent container could not be started again")
+	ErrRestoreUnconfirmed = errors.New("the state of the previous agent container is unknown")
+	// errAgentUntouched marks failures from before the start script, which is the
+	// first to touch the running agent.
+	errAgentUntouched = errors.New("the running agent was not touched")
+)
+
+const agentNotRestoredExit = 47
+
+func exitCode(err error) int {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode()
+	}
+	return -1
+}
+
+// explainStart names the refusals of the start scripts.
+func (req Request) explainStart(err error) error {
+	switch code := exitCode(err); {
+	case code == setupRunningExit:
+		return errors.Join(ErrSetupRunning, err)
+	case code == androidAgentRunningExit && req.AndroidEmulator:
+		return errors.Join(ErrAndroidAgentRunning, err)
+	}
+	return err
+}
+
+// rollbackError says what a failed cleanup means for the previous agent. The
+// Android setup never stops one.
+func (req Request) rollbackError(cause, err error) error {
+	switch {
+	case req.AndroidEmulator:
+		return nil
+	case exitCode(err) == agentNotRestoredExit:
+		return ErrAgentNotRestored
+	case errors.Is(cause, errAgentUntouched):
+		return nil
+	}
+	return ErrRestoreUnconfirmed
+}
+
 func (req Request) startAgent(ctx context.Context, run func(context.Context, string) (string, error), start string) error {
 	if !req.AndroidEmulator {
 		// A remote shell can outlive the local SSH client. Keep the slow pull
 		// separate so a cancelled pull cannot later stage a file or replace
 		// the retry's container after rollback has already finished.
 		if _, err := run(ctx, prepareDockerScript(req)); err != nil {
-			return err
+			return errors.Join(errAgentUntouched, err)
 		}
 	}
 	_, err := run(ctx, start)
@@ -372,23 +420,29 @@ func startScript(req Request, token, attempt string) string {
 	req.RegistryPassword = ""
 	return commonScript(req) + enrollmentContainer(attempt) + `
 umask 077
+# Create the file before waiting for the lock. A rollback removes it first, so a
+# start that gets the lock only after its rollback leaves the agent alone.
 TOKEN_PATH="$(mktemp "${TOKEN_PREFIX}XXXXXXXXXX")"
+trap 'rm -f "$TOKEN_PATH"' 0
+trap 'exit 1' 1 2 15
+lock_agent
+if [ ! -f "$TOKEN_PATH" ]; then echo "This setup was already rolled back" >&2; exit 1; fi
 cleanup_start() {
   status=$?
   if [ "$status" -ne 0 ]; then
     rm -f "$TOKEN_PATH"
     remove_enrolling_agent
+    restore_previous_agent
   fi
 }
 trap cleanup_start 0
-trap 'exit 1' 1 2 15
 ` + writeToken(token) + `
-docker_cmd rm -f runnerhub-agent >/dev/null 2>&1 || true
 args="run -d --name runnerhub-agent --label $ENROLLMENT_LABEL -v /var/run/docker.sock:/var/run/docker.sock -v /var/lib/runnerhub:/var/lib/runnerhub --mount type=bind,src=$TOKEN_PATH,dst=/run/runnerhub-enrollment-token,readonly -e RUNNERHUB_CONTROL_PLANE_URL=$CONTROL -e RUNNERHUB_ENROLLMENT_TOKEN_FILE=/run/runnerhub-enrollment-token -e RUNNERHUB_HOST_NAME=$HOST_NAME -e RUNNERHUB_PROVIDER=docker"
 if [ -n "$UPDATER_IMAGE" ]; then args="$args -e RUNNERHUB_AGENT_UPDATER_IMAGE=$UPDATER_IMAGE"; fi
 if [ "$INSECURE" = true ]; then args="$args -e RUNNERHUB_ALLOW_INSECURE_HTTP=true"; fi
 if [ "$PRIVILEGED" = true ]; then args="$args -e RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true -e RUNNERHUB_CGROUP_ROOT=/sys/fs/cgroup-host --cgroupns=host --cap-add SYS_ADMIN -v /sys/fs/cgroup:/sys/fs/cgroup-host:rw"; fi
 if [ -n "$AGENT_DNS" ]; then args="$args --dns=$AGENT_DNS"; fi
+set_agent_aside
 # Values are validated/quoted before reaching this shell; use positional expansion only for fixed option shapes.
 docker_cmd $args "$IMAGE" >/dev/null
 `
@@ -398,6 +452,7 @@ func finalizeScript(req Request, attempt string) string {
 	req.RegistryUsername = ""
 	req.RegistryPassword = ""
 	return commonScript(req) + enrollmentContainer(attempt) + `
+lock_agent
 remove_enrollment_files
 ensure_docker
 remove_enrolling_agent
@@ -407,9 +462,18 @@ if [ "$INSECURE" = true ]; then args="$args -e RUNNERHUB_ALLOW_INSECURE_HTTP=tru
 if [ "$PRIVILEGED" = true ]; then args="$args -e RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true -e RUNNERHUB_CGROUP_ROOT=/sys/fs/cgroup-host --cgroupns=host --cap-add SYS_ADMIN -v /sys/fs/cgroup:/sys/fs/cgroup-host:rw"; fi
 if [ -n "$AGENT_DNS" ]; then args="$args --dns=$AGENT_DNS"; fi
 docker_cmd $args "$IMAGE" >/dev/null
+find_previous_agent
+# The next setup removes a container that is left behind here.
+if [ -n "$previous" ]; then docker_cmd rm -f "$previous" >/dev/null || true; fi
 `
 }
 
+// The agent that a setup replaces is renamed and stopped, not deleted, until
+// the new one is confirmed and has restarted without its token. Its new name
+// records whether it was running, so that a later setup can also restore it
+// after this one was killed. It is renamed before it is stopped, and started
+// before it gets its name back, so that this record is never lost.
+//
 // VM-backed Docker may open the bind source after docker run returns.
 // Keep it until finalize or rollback, scoped to the same attempt as the
 // container. Match the mktemp suffix even if the start shell was killed.
@@ -423,13 +487,75 @@ remove_enrolling_agent() {
   id="$(docker_cmd ps -aq --no-trunc --filter "label=$ENROLLMENT_LABEL" --filter 'name=^/runnerhub-agent$')"
   if [ -n "$id" ]; then docker_cmd rm -f "$id" >/dev/null; fi
 }
+# A start shell can outlive its SSH connection. Make rollback and the next setup
+# wait for it, without leaving a lock file. The lock ends with the shell and the
+# command it is running. Without flock, a rollback still stops a late start by
+# removing its token file.
+lock_agent() {
+  if ! command -v flock >/dev/null 2>&1 || [ ! -r "${HOME:-/nonexistent}" ]; then return 0; fi
+  exec 9<"$HOME"
+  locked=0
+  flock -E 75 -w 40 9 2>/dev/null || locked=$?
+  if [ "$locked" = 75 ]; then
+    echo "Another setup is still running on this machine" >&2
+    exit ` + strconv.Itoa(setupRunningExit) + `
+  fi
+}
+container_id() { docker_cmd ps -aq --no-trunc --filter "name=^/$1\$"; }
+find_previous_agent() {
+  previous_running=true
+  previous="$(container_id runnerhub-agent-previous)"
+  if [ -z "$previous" ]; then
+    previous_running=false
+    previous="$(container_id runnerhub-agent-previous-stopped)"
+  fi
+}
+# Resolve an unfinished setup. A running agent without an enrollment label is
+# confirmed, so the previous one is redundant. A stopped one is a failed restart.
+# One that is still enrolling belongs to another setup: only the next start, with
+# the argument "all", removes it.
+settle_agents() {
+  current="$(container_id runnerhub-agent)"
+  find_previous_agent
+  if [ -z "$current" ] || [ -z "$previous" ]; then return 0; fi
+  state="$(docker_cmd inspect -f '{{.State.Running}} {{index .Config.Labels "io.runnerhub.enrollment"}}' "$current")"
+  case "$state" in
+  "true ")
+    docker_cmd rm -f "$previous" >/dev/null
+    previous="" ;;
+  *)
+    if [ "$state" != "false " ] && [ "${1:-}" != all ]; then return 0; fi
+    docker_cmd rm -f "$current" >/dev/null
+    current="" ;;
+  esac
+}
+set_agent_aside() {
+  settle_agents all
+  if [ -n "$current" ]; then
+    aside=runnerhub-agent-previous
+    state="$(docker_cmd inspect -f '{{.State.Running}}' "$current")"
+    if [ "$state" != true ]; then aside=runnerhub-agent-previous-stopped; fi
+    docker_cmd rename "$current" "$aside"
+    previous="$current"
+  fi
+  if [ -n "$previous" ]; then docker_cmd stop --time 30 "$previous" >/dev/null; fi
+}
+restore_previous_agent() {
+  settle_agents
+  if [ -z "$previous" ] || [ -n "$current" ]; then return 0; fi
+  if [ "$previous_running" = false ] || docker_cmd start "$previous" >/dev/null; then
+    if docker_cmd rename "$previous" runnerhub-agent; then return 0; fi
+  fi
+  echo "The previous agent container could not be restored" >&2
+  exit ` + strconv.Itoa(agentNotRestoredExit) + `
+}
 `
 }
 
 func cleanupScript(req Request, attempt string) string {
 	req.RegistryUsername = ""
 	req.RegistryPassword = ""
-	return commonScript(req) + enrollmentContainer(attempt) + "remove_enrollment_files\nremove_enrolling_agent\n"
+	return commonScript(req) + enrollmentContainer(attempt) + "remove_enrollment_files\nlock_agent\nremove_enrolling_agent\nrestore_previous_agent\n"
 }
 
 // The agent trims whitespace. Use a here-document so even shells with an

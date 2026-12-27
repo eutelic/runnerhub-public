@@ -57,6 +57,16 @@ func (s *SQLite) upsertHost(_ context.Context, v core.Host, setDomain bool) erro
 		v.WakeAttempt = old.WakeAttempt
 		v.LastAutoWake = old.LastAutoWake
 		v.WokeAt = old.WokeAt
+		v.IdleSleep = old.IdleSleep
+		v.WakeVerified = old.WakeVerified
+		v.WakeVerifiedMachine = old.WakeVerifiedMachine
+		v.Sleep = old.Sleep
+		v.SleepEnded = old.SleepEnded
+		v.IdleSleepStoppedAt = old.IdleSleepStoppedAt
+		v.IdleSleepStoppedReason = old.IdleSleepStoppedReason
+		v.WakeUnproven = old.WakeUnproven
+		v.MachineClock = old.MachineClock
+		v.Rejoin = old.Rejoin
 		// Quarantined lost-worker entries change only through the release and
 		// resolve paths, never through a stale heartbeat or enrollment snapshot.
 		v.PendingLostCleanup = old.PendingLostCleanup
@@ -113,6 +123,17 @@ func (s *SQLite) UpsertPool(_ context.Context, v core.RunnerPool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pools[v.ID] = v
+	return nil
+}
+
+// UpsertPools implements PoolBatchWriter.
+func (s *SQLite) UpsertPools(_ context.Context, pools []core.RunnerPool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range pools {
+		v.TrustClass = v.EffectiveTrust()
+		s.pools[v.ID] = v
+	}
 	return nil
 }
 func (s *SQLite) GetPool(_ context.Context, id string) (core.RunnerPool, error) {
@@ -341,6 +362,18 @@ func (s *SQLite) expireUndeliveredCreates(now time.Time) {
 		rec.Command = agent.Command{ID: id, WorkerID: rec.Command.WorkerID, Type: rec.Command.Type}
 		s.commands[id] = rec
 	}
+}
+
+func (s *SQLite) CountPendingCommands(_ context.Context, hostID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, rec := range s.commands {
+		if rec.HostID == hostID && rec.AckedAt.IsZero() {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *SQLite) GetCommand(_ context.Context, id string) (CommandRecord, error) {

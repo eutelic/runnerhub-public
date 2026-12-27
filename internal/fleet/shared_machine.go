@@ -33,27 +33,20 @@ func liveForSharedMachine(h core.Host) bool {
 	return (h.State == core.HostOnline || h.State == core.HostDraining) && len(h.MachineFingerprints) > 0
 }
 
-// sameMachineEvidence links two hosts only when they share at least one
-// fingerprint and no source they both report disagrees. A cloned OS image can
-// share /etc/machine-id across VMs whose DMI UUIDs differ; that contradiction
-// vetoes the link.
-func sameMachineEvidence(a, b core.Host) bool {
+// SeparateMachines reports whether two hosts are known to be different
+// machines: a fingerprint source they both report has different hashes. False
+// also means that there is nothing to compare.
+func SeparateMachines(a, b core.Host) bool {
 	bySource := map[string]string{}
 	for _, f := range a.MachineFingerprints {
 		bySource[f.Source] = f.Hash
 	}
-	shared := false
 	for _, f := range b.MachineFingerprints {
-		hash, ok := bySource[f.Source]
-		if !ok {
-			continue
+		if hash, ok := bySource[f.Source]; ok && hash != f.Hash {
+			return true
 		}
-		if hash != f.Hash {
-			return false
-		}
-		shared = true
 	}
-	return shared
+	return false
 }
 
 // groupEvidence checks a linked component as a whole. Pairwise checks alone
@@ -120,7 +113,7 @@ func SharedMachineGroups(hosts []core.Host) []SharedMachineGroup {
 	}
 	for i := range live {
 		for j := i + 1; j < len(live); j++ {
-			if sameMachineEvidence(live[i], live[j]) {
+			if core.SameMachine(live[i].MachineFingerprints, live[j].MachineFingerprints) {
 				u.parent[u.find(j)] = u.find(i)
 			}
 		}

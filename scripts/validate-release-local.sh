@@ -127,6 +127,7 @@ for script in deploy/truenas/*.sh; do
   bash -n "$script"
 done
 python3 scripts/test_start_docker_json.py
+bash scripts/test-start-docker.sh
 python3 scripts/test_development_compose_health.py
 
 step 'Run persistent secret lifecycle tests'
@@ -147,11 +148,11 @@ openssl genrsa -out "$keyfile" 2048 >/dev/null 2>&1
 printf '%s\n' 'local-github-client-secret' > "$clientsecretfile"
 chmod 0600 "$clientsecretfile"
 printf '%s\n' \
-  'RUNNERHUB_ENROLLMENT_TOKEN=local-enrollment' \
+  'RUNNERHUB_ENROLLMENT_TOKEN=local-enrollment-0123' \
   'RUNNERHUB_AGENT_SECRET=local-agent-secret-012345678901234567890123456789' \
-  'RUNNERHUB_ADMIN_KEY=local-admin' \
-  'RUNNERHUB_SCALESET_KEY=local-scaler' \
-  'RUNNERHUB_API_KEYS=local-admin:admin:local-admin,local-scaler:scaler:scaleset-listener' \
+  'RUNNERHUB_ADMIN_KEY=local-admin-key-0123' \
+  'RUNNERHUB_SCALESET_KEY=local-scaler-key-0123' \
+  'RUNNERHUB_API_KEYS=local-admin-key-0123:admin:local-admin,local-scaler-key-0123:scaler:scaleset-listener' \
   'RUNNERHUB_GITHUB_APP_ID=123456789' \
   'RUNNERHUB_GITHUB_APP_CLIENT_ID=Iv1.local' \
   'RUNNERHUB_GITHUB_APP_INSTALLATION_ID=12345678' \

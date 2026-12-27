@@ -93,6 +93,9 @@ type Host struct {
 	// EnrolledBy is the audit name of whoever started the SSH enrollment. It is
 	// empty for agents that joined with the shared enrollment token.
 	EnrolledBy string `json:"enrolledBy,omitempty"`
+	// RenewedBy is the audit name of whoever last ran a machine setup that gave
+	// this host a new credential after its old one had expired.
+	RenewedBy string `json:"renewedBy,omitempty"`
 	// CPUOvercommitPercent is an admin setting: schedulable CPU as a
 	// percentage of physical CPU. Zero means 100. Read it via CPUOvercommit.
 	CPUOvercommitPercent int `json:"cpuOvercommitPercent,omitempty"`
@@ -112,10 +115,29 @@ type Host struct {
 	LastAutoWake *AutoWakeRecord `json:"lastAutoWake,omitempty"`
 	// WokeAt is the first heartbeat after the latest wake request.
 	WokeAt time.Time `json:"wokeAt,omitzero"`
-	// Unavailable is the effect of the schedule and maintenance window right
-	// now. The store derives it from its clock on every read and never saves
+	// IdleSleep is an admin setting; nil means the host is never put to sleep.
+	// WakeVerified is the condition for it, and Sleep the latest request.
+	IdleSleep    *IdleSleepSettings `json:"idleSleep,omitempty"`
+	WakeVerified *WakeVerification  `json:"wakeVerified,omitempty"`
+	Sleep        *SleepRequest      `json:"sleep,omitempty"`
+	SleepEnded   *SleepEnding       `json:"sleepEnded,omitempty"`
+	// IdleSleepStoppedAt is when a failed wake turned IdleSleep off.
+	IdleSleepStoppedAt time.Time `json:"idleSleepStoppedAt,omitzero"`
+	// IdleSleepStoppedReason is how that wake failed.
+	IdleSleepStoppedReason string `json:"idleSleepStoppedReason,omitempty"`
+	// WakeVerifiedMachine is the machine that woke. Like MachineFingerprints,
+	// it is never serialized in API responses.
+	WakeVerifiedMachine []MachineFingerprint `json:"-"`
+	WakeUnproven        *UnprovenWake        `json:"-"`
+	MachineClock        *SeenMachineClock    `json:"-"`
+	// Unavailable is the effect of the schedule, maintenance window and a sleep
+	// request right now. The store derives it from its clock on every read and never saves
 	// it; nil means they allow new work.
 	Unavailable *HostUnavailability `json:"unavailable,omitempty"`
+	// HeldRunners says why the runner that this host supplies gets no workers, by
+	// isolation mode; see HoldRefusedRunners. The store derives it on the reads
+	// that feed placement.
+	HeldRunners map[IsolationMode]string `json:"-"`
 	// MachineFingerprints is agent-reported evidence of the underlying
 	// machine; see MachineFingerprint. It is never serialized in API
 	// responses: the store persists it through its own host record, and
@@ -123,9 +145,13 @@ type Host struct {
 	MachineFingerprints []MachineFingerprint `json:"-"`
 	// Agent credential generation and overlap/revocation state are persisted
 	// through hostRecord and never serialized in API responses.
-	TokenGeneration         int64     `json:"-"`
-	PreviousTokenGeneration int64     `json:"-"`
-	PreviousTokenExpiresAt  time.Time `json:"-"`
+	TokenGeneration         int64 `json:"-"`
+	PreviousTokenGeneration int64 `json:"-"`
+	// PreviousTokenExpiresAt is when the previous generation stops working. The
+	// expiry baked into its token is PreviousTokenExpiry; it is zero if an older
+	// release recorded the generation.
+	PreviousTokenExpiresAt time.Time `json:"-"`
+	PreviousTokenExpiry    time.Time `json:"-"`
 	// TokenExpiresAt is the expiry baked into the current generation's token;
 	// TokenUsedAt is when that generation was first presented to authenticate.
 	// Together they let the control plane re-deliver the identical current
@@ -133,6 +159,19 @@ type Host struct {
 	TokenExpiresAt       time.Time `json:"-"`
 	TokenUsedAt          time.Time `json:"-"`
 	CredentialsRevokedAt time.Time `json:"-"`
+	// Rejoin lets a host that RunnerHub put to sleep come back although its
+	// credential has expired.
+	Rejoin *RejoinCredential `json:"-"`
+}
+
+// RejoinCredential extends the credential that a host held when it was allowed
+// to sleep. Only one of the fields is set.
+type RejoinCredential struct {
+	// Since is when it was allowed to sleep. The next heartbeat clears it.
+	Since time.Time `json:"since,omitzero"`
+	// Generation is the token generation that the host has rejoined with. It is
+	// only good for fetching the same new token again.
+	Generation int64 `json:"generation,omitempty"`
 }
 
 // LostWorkerCleanup reserves physical resources after host loss or an
@@ -176,6 +215,7 @@ type RunnerPool struct {
 	Resources            Resources         `json:"resources"`
 	MinIdle              int               `json:"minIdle"`
 	MaxIdleAgeSeconds    int               `json:"maxIdleAgeSeconds,omitempty"`
+	AdaptiveWarmMax      int               `json:"adaptiveWarmMax,omitempty"`
 	MaxConcurrency       int               `json:"maxConcurrency"`
 	RunnerGroupID        int64             `json:"runnerGroupId"`
 	GitHubInstallationID int64             `json:"githubInstallationId,omitempty"`
@@ -186,6 +226,21 @@ type RunnerPool struct {
 	AllowedWorkflows     []string          `json:"allowedWorkflows,omitempty"`
 	AutoTuneResources    bool              `json:"autoTuneResources,omitempty"`
 	LearningResetAt      time.Time         `json:"learningResetAt,omitempty"`
+	// GitHubRepositoryIDs maps the lower-case owner/name of the pool's
+	// repositories to GitHub's ID, which survives a rename or transfer. Only the
+	// control plane sets it. Pools saved by an older version have none.
+	GitHubRepositoryIDs map[string]int64 `json:"githubRepositoryIds,omitempty"`
+	// AdmissionWeight is an admin setting: workers per turn under admission
+	// fairness. Zero means 1. Read it via AdmissionTurnSize.
+	AdmissionWeight int `json:"admissionWeight,omitempty"`
+}
+
+const MaxAdmissionWeight = 10
+
+// AdmissionTurnSize is how many workers the pool may start before it moves to
+// the back of the fair-admission order.
+func (p RunnerPool) AdmissionTurnSize() int {
+	return max(1, min(p.AdmissionWeight, MaxAdmissionWeight))
 }
 
 // GitHubDeregistrationRetry tracks an outstanding GitHub registration separately
@@ -241,6 +296,9 @@ type Worker struct {
 	FailedAt             time.Time   `json:"failedAt,omitempty"`
 	State                WorkerState `json:"state"`
 	FailureReason        string      `json:"failureReason,omitempty"`
+	// RefusedRunnerVersion is set when GitHub refused the worker's runner
+	// because that version is no longer supported.
+	RefusedRunnerVersion string `json:"refusedRunnerVersion,omitempty"`
 	// ForcedUpdateAt is when a forced agent update cancelled the worker. It is
 	// kept apart from FailedAt, which counts as a failure in metrics and health.
 	ForcedUpdateAt time.Time `json:"forcedUpdateAt,omitzero"`
@@ -281,11 +339,14 @@ type Worker struct {
 	GitHubStartedAt time.Time `json:"githubStartedAt,omitzero"`
 	// AcquiredAt is GitHub's scaleSetAssignTime for the job, reported by the
 	// scale-set listener. It is zero for older records and non-scale-set workers.
-	AcquiredAt     time.Time `json:"acquiredAt,omitempty"`
-	StartedAt      time.Time `json:"startedAt,omitempty"`
-	CompletedAt    time.Time `json:"completedAt,omitempty"`
-	JobResult      string    `json:"jobResult,omitempty"`
-	CleanupOutcome string    `json:"cleanupOutcome,omitempty"` // see CleanupOutcome* constants
+	AcquiredAt time.Time `json:"acquiredAt,omitempty"`
+	StartedAt  time.Time `json:"startedAt,omitempty"`
+	// StartedAtEstimated marks a StartedAt that SettleJobStart worked out,
+	// because the job's start was not reported before the job ended.
+	StartedAtEstimated bool      `json:"startedAtEstimated,omitempty"`
+	CompletedAt        time.Time `json:"completedAt,omitempty"`
+	JobResult          string    `json:"jobResult,omitempty"`
+	CleanupOutcome     string    `json:"cleanupOutcome,omitempty"` // see CleanupOutcome* constants
 	// CleanupError is the latest provider delete error. It is kept apart from
 	// FailureReason/FailedAt, which describe the job or worker failure and must
 	// survive a failing cleanup. CleanupRetry schedules the next delete.
@@ -299,8 +360,13 @@ type Worker struct {
 	// running or not. ProviderGoneAt is the one that set ProviderGoneBeforeCleanup,
 	// if the job had no result yet. Together they show whether the worker was
 	// already gone when its host came back from an outage.
-	ProviderSeenAt                     time.Time            `json:"providerSeenAt,omitzero"`
-	ProviderGoneAt                     time.Time            `json:"providerGoneAt,omitzero"`
+	ProviderSeenAt time.Time `json:"providerSeenAt,omitzero"`
+	ProviderGoneAt time.Time `json:"providerGoneAt,omitzero"`
+	// AgentHeardAt is when the host's agent last reported on this worker: the
+	// result of a command, failed or not, or a sign that a command is still
+	// running. It says nothing about the worker itself, only that the agent was
+	// alive. It can be up to 15 seconds behind while heartbeats arrive.
+	AgentHeardAt                       time.Time            `json:"agentHeardAt,omitzero"`
 	ValidationAnalysisVersion          string               `json:"validationAnalysisVersion,omitempty"`
 	ValidationDefinitionHash           string               `json:"validationDefinitionHash,omitempty"`
 	ValidationInputHash                string               `json:"validationInputHash,omitempty"`

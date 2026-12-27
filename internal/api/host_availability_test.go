@@ -243,7 +243,7 @@ func TestOfflineAlertWaitsForMaintenanceToEnd(t *testing.T) {
 
 func TestPrometheusHostScheduleAvailable(t *testing.T) {
 	var p prometheusText
-	writeHostMetrics(&p, []core.Host{{ID: "h", Name: "nas", State: core.HostOnline, Unavailable: &core.HostUnavailability{Kind: core.UnavailableSchedule}}}, nil)
+	writeHostMetrics(&p, []core.Host{{ID: "h", Name: "nas", State: core.HostOnline, Unavailable: &core.HostUnavailability{Kind: core.UnavailableSchedule}}}, nil, time.Now())
 	if want := `runnerhub_host_schedule_available{host_id="h",host="nas"} 0`; !strings.Contains(p.String(), want) {
 		t.Fatalf("missing %s in:\n%s", want, p.String())
 	}

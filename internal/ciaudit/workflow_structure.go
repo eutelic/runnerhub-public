@@ -52,6 +52,10 @@ type WorkflowAdvisory struct {
 	JobID      string   `json:"jobId,omitempty"`
 	Subject    string   `json:"subject,omitempty"`
 	Evidence   []string `json:"evidence"`
+	// Patch is set only when the change is certain. Otherwise PatchUnavailable
+	// says why. Both are empty on structures stored before patches existed.
+	Patch            *WorkflowPatch `json:"patch,omitempty"`
+	PatchUnavailable string         `json:"patchUnavailable,omitempty"`
 }
 
 // WorkflowStructure is the deterministic static model of one workflow file at

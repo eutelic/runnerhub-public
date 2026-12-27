@@ -193,7 +193,8 @@ func validateScaleWorkerJITConfig(pool core.RunnerPool, in createScaleWorkerRequ
 
 // validateJITBinding ties a registration to the pool. GitHub's scale-set JIT
 // payload names its scale set but carries no gitHubUrl, so the URL is checked
-// only when present. Without it the payload cannot show which repository or
+// only when present. Its server URLs name an opaque tenant, which cannot be
+// compared with the pool. Without a gitHubUrl the payload cannot show which repository or
 // organization issued it: that rests on the listener's own GitHub credentials,
 // the runner ID and name above, and the scope check in scaleAdmission.
 func validateJITBinding(runner jitRunnerPayload, pool core.RunnerPool) error {
@@ -224,6 +225,8 @@ func validateJITGitHubScope(rawURL string, scope core.GitHubScope) error {
 	segments := strings.Split(trimmedPath, "/")
 	switch scope.Kind {
 	case core.ScopeRepository:
+		// The host is not compared: a listener may register with GitHub
+		// Enterprise Server, and only the listener knows its address.
 		if len(segments) != 2 || !strings.EqualFold(segments[0], scope.Owner) || !strings.EqualFold(segments[1], scope.Repository) {
 			return fmt.Errorf("jitConfig scope %q does not match pool repository %s/%s", trimmedPath, scope.Owner, scope.Repository)
 		}

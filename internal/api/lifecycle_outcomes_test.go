@@ -502,19 +502,20 @@ func TestVanishedWorkerWithFailedDeleteStillRecordsJobOutcome(t *testing.T) {
 	if len(cmds) != 1 {
 		t.Fatalf("want one delete, got %+v", cmds)
 	}
+	const cleanupError = "systemd aggregate cleanup is pending"
 	// The idempotent delete fails before JobCompleted arrives; its error goes
 	// to CleanupError and never replaces FailureReason.
 	if err := svc.HandleAgentResult(ctx, "host-1", agent.CommandResult{CommandID: cmds[0].ID, WorkerID: "worker-o", OK: false,
-		SafeError: "remove sidecar network: device busy"}); err != nil {
+		SafeError: cleanupError}); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := st.GetWorker(ctx, "worker-o")
-	if before.State != core.WorkerCleanupPending || before.FailureReason != providerDisappearedBeforeCleanup || before.CleanupError != "remove sidecar network: device busy" || !before.ProviderGoneBeforeCleanup {
+	if before.State != core.WorkerCleanupPending || before.FailureReason != providerDisappearedBeforeCleanup || before.CleanupError != cleanupError || !before.ProviderGoneBeforeCleanup {
 		t.Fatalf("setup %+v", before)
 	}
 	postScaleEvent(t, svc, outcomeCompletedEvent)
 	got, _ := st.GetWorker(ctx, "worker-o")
-	if got.JobResult != "succeeded" || got.CleanupOutcome != core.CleanupOutcomeFailed || got.CleanupError != "remove sidecar network: device busy" || got.FailureReason == "remove sidecar network: device busy" {
+	if got.JobResult != "succeeded" || got.CleanupOutcome != core.CleanupOutcomeFailed || got.CleanupError != cleanupError || got.FailureReason == cleanupError {
 		t.Fatalf("job outcome must be recorded and the cleanup error kept: %+v", got)
 	}
 	if tl := workerTimeline(t, st, "worker-o"); tl.JobOutcome != "succeeded" || tl.CleanupOutcome != core.CleanupOutcomeFailed {

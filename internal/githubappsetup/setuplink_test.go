@@ -3,6 +3,7 @@ package githubappsetup
 import (
 	"bytes"
 	"errors"
+	"html"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -385,5 +386,42 @@ func TestPersonalAppRejectsUnusableOwner(t *testing.T) {
 		if _, ok, _ := Load(dir); ok {
 			t.Errorf("owner %q: App saved", owner)
 		}
+	}
+}
+
+func TestMembersPermissionIsAskedForOnlyWhenChosen(t *testing.T) {
+	m, _ := newTestManager(t, newFakeGitHub(t), nil)
+	for _, tc := range []struct {
+		account, org, members string
+		started, asked        bool
+	}{
+		{accountOrganization, "my-org", "", true, false},
+		{accountOrganization, "my-org", "read", true, true},
+		{accountPersonal, "", "", true, false},
+		{accountPersonal, "", "read", false, false},
+		{accountOrganization, "my-org", "write", false, false},
+	} {
+		form := url.Values{"admin_key": {"admin-key"}, "account": {tc.account}, "org": {tc.org}}
+		if tc.members != "" {
+			form.Set("members", tc.members)
+		}
+		rec, state, _ := submit(m, form)
+		body := html.UnescapeString(rec.Body.String())
+		if (state != "") != tc.started || strings.Contains(body, `"members":`) != tc.asked {
+			t.Errorf("%+v: %d, started=%v, body %s", tc, rec.Code, state != "", body)
+		}
+		if strings.Contains(body, `"members":`) && !strings.Contains(body, `"members":"read"`) {
+			t.Errorf("%+v: asked for more than read", tc)
+		}
+	}
+	// Off by default, and a rejected form keeps the choice.
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, SetupPath, nil))
+	if body := rec.Body.String(); !strings.Contains(body, `name="members" value="read">`) {
+		t.Error("the choice is missing or on by default")
+	}
+	rec, _, _ = submit(m, url.Values{"admin_key": {"admin-key"}, "account": {accountOrganization}, "members": {"read"}})
+	if !strings.Contains(rec.Body.String(), `name="members" value="read" checked>`) {
+		t.Error("a rejected form lost the choice")
 	}
 }

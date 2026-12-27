@@ -415,3 +415,44 @@ func TestProviderDeleteSummaryDuringPruning(t *testing.T) {
 		}
 	}
 }
+
+// Records written while the clock was a year ahead must not push out new ones.
+func TestRowLimitsIgnoreFutureDates(t *testing.T) {
+	ctx := t.Context()
+	s, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, at := range []time.Time{now.Add(-3 * time.Hour), now.AddDate(1, 0, -1), now.AddDate(1, 0, 0), now.Add(-2 * time.Hour), now.Add(-time.Hour), now.Add(time.Minute)} {
+		id := fmt.Sprint(i)
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO provider_delete_results(command_id,observed_at) VALUES(?,?)`, id, at.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertWorker(ctx, core.Worker{ID: id, State: core.WorkerDeleted, JobDiagnostics: &core.JobDiagnostics{RunnerLog: "tail", CapturedAt: at}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func(query string) (out string) {
+		t.Helper()
+		if err := s.db.QueryRowContext(ctx, query).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		rows                 int
+		results, diagnostics string
+	}{{5, "1,2,3,4,5", "0,2,3,4,5"}, {4, "2,3,4,5", "0,3,4,5"}, {3, "3,4,5", "3,4,5"}, {2, "4,5", "4,5"}} {
+		if _, err := s.PruneRetention(ctx, now, RetentionOptions{DeleteResultMaxRows: tc.rows, JobDiagnosticsMaxRows: tc.rows}); err != nil {
+			t.Fatal(err)
+		}
+		if got := left(`SELECT group_concat(command_id) FROM (SELECT command_id FROM provider_delete_results ORDER BY command_id)`); got != tc.results {
+			t.Errorf("limit %d: delete results %s, want %s", tc.rows, got, tc.results)
+		}
+		if got := left(`SELECT group_concat(id) FROM (SELECT id FROM workers WHERE json_extract(data,'$.jobDiagnostics') IS NOT NULL ORDER BY id)`); got != tc.diagnostics {
+			t.Errorf("limit %d: diagnostics %s, want %s", tc.rows, got, tc.diagnostics)
+		}
+	}
+}

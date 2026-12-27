@@ -71,8 +71,17 @@ func validateRunnerPool(pool RunnerPool, validateMinIdle, validateMaxIdleAge boo
 	if validateMinIdle && pool.MinIdle > MaxWarmRunners {
 		return fmt.Errorf("min idle cannot exceed %d", MaxWarmRunners)
 	}
+	if pool.AdaptiveWarmMax < 0 || pool.AdaptiveWarmMax > MaxWarmRunners {
+		return fmt.Errorf("adaptive warm max must be between 0 and %d", MaxWarmRunners)
+	}
+	if pool.AdaptiveWarmMax > 0 && pool.AdaptiveWarmMax < min(pool.MinIdle, MaxWarmRunners) {
+		return errors.New("adaptive warm max cannot be below min idle")
+	}
 	if validateMaxIdleAge && pool.MaxIdleAgeSeconds != 0 && pool.MaxIdleAgeSeconds != pool.IdleLifetimeSeconds() {
 		return fmt.Errorf("max idle age must be zero or between %d and %d seconds", MinWarmIdleSeconds, MaxWarmIdleSeconds)
+	}
+	if pool.AdmissionWeight < 0 || pool.AdmissionWeight > MaxAdmissionWeight {
+		return fmt.Errorf("admission weight must be between 1 and %d", MaxAdmissionWeight)
 	}
 	if pool.RunnerGroupID <= 0 {
 		return errors.New("runner group id must be positive")

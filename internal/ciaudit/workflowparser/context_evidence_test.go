@@ -21,6 +21,8 @@ func TestPurposeEvidence(t *testing.T) {
 		{"release", "on: push", "    steps: [{run: gh release create v1}]", PurposeDeployment, "deployment"},
 		{"pages", "on: push", "    steps:\n      - uses: actions/deploy-pages" + pin, PurposeDeployment, "publication"},
 		{"buildx", "on: push", "    steps: [{run: docker buildx build .}]", PurposeBuild, "build"},
+		{"combined output option", "on: push", "    steps: [{run: 'docker buildx build -qo type=registry .'}]", PurposeUnknown, "insufficient"},
+		{"short option with an o in its value", "on: push", "    steps: [{run: docker build -fold/Dockerfile -qtfoo .}]", PurposeBuild, "build"},
 		{"buildx push", "on: push", "    steps: [{run: docker buildx build --push .}]", PurposeDeployment, "deployment"},
 		{"command override", "on: push", "    steps: [{run: go test -exec=deploy ./...}]", PurposeUnknown, "unmodeled"},
 		{"conditional publish", "on: push", image + "          push: ${{ github.event_name == 'push' }}", PurposeUnknown, "unresolved"},

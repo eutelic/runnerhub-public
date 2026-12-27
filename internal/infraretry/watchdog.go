@@ -18,6 +18,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -107,10 +108,12 @@ type Watchdog struct {
 	Repositories map[string]bool // lower-case "owner/repo" that may be re-run
 	Now          func() time.Time
 
+	clockBack   bool                 // the clock was set back since the previous scan
 	started     time.Time            // first scan of this process, or since it was last suspended
 	lastNow     time.Time            // latest use of the clock
 	scanStarted time.Time            // started, as the previous scan first saw it
 	resets      int                  // scans in a row that found started changed
+	clockBacks  int                  // how many of those followed a clock set back
 	resetNoted  time.Time            // when that was last put in the audit log
 	nextCheck   map[string]time.Time // loss ID -> next GitHub read
 	pausedUntil time.Time            // GitHub rate-limit retry time
@@ -122,7 +125,7 @@ func (w *Watchdog) Run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		if err := w.Once(ctx); err != nil && ctx.Err() == nil {
-			_ = w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "error", SafeDetail: truncate(err.Error())})
+			_ = w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "error", SafeDetail: truncate(publicerr.Reason("infrastructure retry scan", err))})
 		}
 		select {
 		case <-ctx.Done():
@@ -143,27 +146,39 @@ func (w *Watchdog) now() time.Time {
 	now = now.Round(0).UTC()
 	if gap := now.Sub(w.lastNow); w.started.IsZero() || gap > maxGap || gap < 0 {
 		w.started = now
+		w.clockBack = w.clockBack || gap < 0
 	}
 	w.lastNow = now
 	return now
 }
 
-// noteResets tells the operator when scans are always so slow or far apart that
-// host silence never counts, because the watchdog is then idle.
+// noteResets tells the operator when scans are always so slow or far apart, or
+// the clock is set back so often, that host silence never counts, because the
+// watchdog is then idle.
 func (w *Watchdog) noteResets(ctx context.Context, now time.Time) error {
 	changed := !w.scanStarted.IsZero() && !w.scanStarted.Equal(w.started)
-	w.scanStarted = w.started
+	clockBack := w.clockBack
+	w.scanStarted, w.clockBack = w.started, false
 	if !changed {
-		w.resets = 0
+		w.resets, w.clockBacks = 0, 0
 		return nil
 	}
 	w.resets++
+	if clockBack {
+		w.clockBacks++
+	}
 	if w.resets < repeatedResets || !w.resetNoted.IsZero() && now.Sub(w.resetNoted) < resetNoteInterval {
 		return nil
 	}
 	w.resetNoted = now
-	return w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "delayed",
-		SafeDetail: fmt.Sprintf("the last %d scans were each delayed by more than %s, so offline hosts are not treated as lost. Check whether RunnerHub is overloaded or often suspended", w.resets, maxGap)})
+	detail := fmt.Sprintf("the last %d scans were each delayed by more than %s, so offline hosts are not treated as lost. Check whether RunnerHub is overloaded or often suspended", w.resets, maxGap)
+	switch {
+	case w.clockBacks == w.resets:
+		detail = fmt.Sprintf("the system clock was set back before each of the last %d scans, so offline hosts are not treated as lost. Check the time synchronization of the machine that runs RunnerHub", w.resets)
+	case w.clockBacks > 0:
+		detail = fmt.Sprintf("of the last %d scans, %d followed a system clock that was set back and the others were delayed by more than %s, so offline hosts are not treated as lost. Check the time synchronization of the machine that runs RunnerHub, and whether it is overloaded or often suspended", w.resets, w.clockBacks, maxGap)
+	}
+	return w.Store.AppendAudit(ctx, core.AuditEvent{Actor: actor, Action: "scan", ResourceType: "system", Result: "delayed", SafeDetail: detail})
 }
 
 // Once records new losses, then decides about the recorded ones. It sends at
@@ -212,16 +227,28 @@ func (w *Watchdog) Once(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// settleOld closes re-runs that a stopped process was sending, and drops
-// expired records. An interrupted request is never repeated.
+// settleOld corrects dates in the future, closes re-runs that a stopped process
+// was sending, and drops expired records. An interrupted request is never
+// repeated. Records don't expire while the clock is not trusted, or their runs
+// could be re-run once more.
 func (w *Watchdog) settleOld(ctx context.Context, records []store.InfraRetry) error {
+	now := w.now()
+	listened, err := store.ListenedFor(ctx, w.Store, now)
+	if err != nil {
+		listened = 0 // observe reports it.
+	}
 	for _, r := range records {
+		if store.CorrectDates(now, listened, &r.ClockCheckedAt, &r.UncorrectedAt, &r.UpdatedAt) {
+			if err := w.Store.UpdateInfraRetry(ctx, r); err != nil {
+				return err
+			}
+		}
 		switch {
 		case r.State == stateSending:
 			if err := w.finish(ctx, r, stateUnknown, "RunnerHub stopped while asking GitHub to re-run the job. Check the run and re-run it yourself if needed"); err != nil {
 				return err
 			}
-		case r.State != stateWatching && w.now().Sub(r.UpdatedAt) > retention:
+		case r.State != stateWatching && listened >= store.CleanupListening && now.Sub(r.UpdatedAt) > retention && now.Sub(r.UncorrectedAt) > retention:
 			if err := w.Store.DeleteInfraRetry(ctx, r.ID); err != nil {
 				return err
 			}
@@ -257,13 +284,17 @@ func (w *Watchdog) observe(ctx context.Context, records []store.InfraRetry, host
 	for _, r := range records {
 		known[r.ID] = true
 	}
+	heard := make(map[string]time.Time, len(hosts))
+	for id, host := range hosts {
+		heard[id] = lastHeard(host, workers)
+	}
 	for _, wk := range workers {
 		id := "worker/" + wk.ID
 		if known[id] {
 			continue
 		}
 		host, ok := hosts[wk.HostID]
-		evidence, lostAt, lost := lossOf(wk, host, ok, since, now)
+		evidence, lostAt, lost := lossOf(wk, host, ok, heard[wk.HostID], since, now)
 		if !lost || now.Sub(lostAt) > maxLossAge {
 			continue
 		}
@@ -321,7 +352,7 @@ func (w *Watchdog) decide(ctx context.Context, l store.InfraRetry, records []sto
 		if at := githubrunner.RateLimitRetryAt(err); !at.IsZero() {
 			w.pausedUntil = at
 		}
-		return false, w.keepWaiting(ctx, l, "GitHub could not be read"+githubrunner.StatusClass(err), "GitHub could not be read, so nothing was done: "+err.Error())
+		return false, w.keepWaiting(ctx, l, "GitHub could not be read"+githubrunner.StatusClass(err), "GitHub could not be read, so nothing was done: "+publicerr.Reason("infrastructure retry "+l.ID, err))
 	}
 	switch {
 	case v == skip:
@@ -358,7 +389,7 @@ func (w *Watchdog) localBlock(ctx context.Context, l store.InfraRetry, records [
 	}
 	if w.now().Sub(l.LostAt) > maxLossAge {
 		reason := "still undecided " + maxLossAge.String() + " after the loss"
-		if l.Detail != "" {
+		if l.Detail != "" && !publicerr.Reveals(l.Detail) { // An older version saved raw errors.
 			reason += "; last: " + l.Detail
 		}
 		return reason, nil
@@ -399,8 +430,11 @@ func (w *Watchdog) stillLost(ctx context.Context, l *store.InfraRetry) (core.Wor
 	if !known || host.State == core.HostArchived {
 		return wk, skip, "the host was archived or removed, so RunnerHub can't tell whether it came back", nil
 	}
-	// An agent whose heartbeats fail can still report on its workers.
-	heard := later(host.LastSeenAt, wk.ProviderSeenAt)
+	workers, err := w.Store.ListWorkersForWindow(ctx, w.now().Add(-lossWindow))
+	if err != nil {
+		return wk, wait, "", err
+	}
+	heard := lastHeard(host, append(workers, wk))
 	if l.HostBackAt.IsZero() && host.State == core.HostOffline && !heard.After(l.LostAt) {
 		// Silence counts only while RunnerHub was there to listen.
 		since, err := w.listeningSince(ctx)
@@ -543,13 +577,17 @@ func (w *Watchdog) send(ctx context.Context, l store.InfraRetry) error {
 		return errors.Join(err, w.release(ctx, r))
 	}
 	err = w.GitHub.RerunWorkflowJob(ctx, repoScope(l.Repo), l.JobID)
+	reason := ""
+	if err != nil {
+		reason = strings.TrimSuffix(publicerr.Reason("infrastructure retry "+r.ID, err), ".")
+	}
 	var refusal *githubrunner.RunActionRejected
 	retryAt := githubrunner.RateLimitRetryAt(err)
 	switch {
 	case err == nil:
 		err = w.finish(ctx, r, stateRequested, "GitHub accepted the re-run of this job")
 	case !errors.As(err, &refusal):
-		err = w.finish(ctx, r, stateUnknown, "the re-run may have happened: "+err.Error()+". Check the run and re-run it yourself if needed")
+		err = w.finish(ctx, r, stateUnknown, "the re-run may have happened: "+reason+". Check the run and re-run it yourself if needed")
 	case !retryAt.IsZero():
 		// Refused outright, so it is safe to send again later.
 		w.pausedUntil = retryAt
@@ -557,7 +595,7 @@ func (w *Watchdog) send(ctx context.Context, l store.InfraRetry) error {
 	case ctx.Err() != nil:
 		return w.release(ctx, r) // Never sent: the next process may try.
 	default:
-		err = w.finish(ctx, r, stateRejected, "GitHub refused the re-run: "+err.Error())
+		err = w.finish(ctx, r, stateRejected, "GitHub refused the re-run: "+reason)
 	}
 	return errors.Join(err, w.save(ctx, l, stateHandled, "see "+r.ID))
 }

@@ -85,3 +85,24 @@ func TestPoolRuntimeHealthIgnoresOldFailuresInRecentCount(t *testing.T) {
 		t.Fatalf("health=%+v", h)
 	}
 }
+
+// RunnerHub stores "completed" if GitHub's message names no result.
+func TestPoolRuntimeHealthCountsACrashWithoutAJobResult(t *testing.T) {
+	now := time.Now().UTC()
+	worker := core.Worker{
+		PoolID: "p", State: core.WorkerDeleted, StartedAt: now.Add(-2 * time.Minute),
+		FailedAt: now.Add(-time.Minute), FailureReason: "container exited (exit code 137)",
+		CompletedAt: now.Add(-30 * time.Second), JobResult: "completed",
+	}
+	if h := PoolRuntimeHealth("p", []core.Worker{worker}, now); h.RecentFailures != 1 || h.LastFailureReason != worker.FailureReason {
+		t.Fatalf("health=%+v", h)
+	}
+	worker.FailedAt = worker.CompletedAt.Add(time.Second) // Clean-up failed.
+	if h := PoolRuntimeHealth("p", []core.Worker{worker}, now); h.RecentFailures != 0 {
+		t.Fatalf("health after a failed clean-up=%+v", h)
+	}
+	worker.FailedAt, worker.FailureReason = time.Time{}, ""
+	if h := PoolRuntimeHealth("p", []core.Worker{worker}, now); h.RecentFailures != 0 || h.State != "healthy" {
+		t.Fatalf("health without a crash=%+v", h)
+	}
+}

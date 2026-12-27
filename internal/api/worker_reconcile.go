@@ -137,7 +137,9 @@ func (s *Service) reconcileGitHubCompletedWorker(w http.ResponseWriter, r *http.
 		latest.FailureReason = "GitHub job completed with " + job.Conclusion + "; state reconciled by administrator"
 		latest.FailedAt = now
 	}
-	latest.CompletedAt = normalizeCompletionTime(latest.StartedAt, job.CompletedAt, now)
+	latest.CompletedAt = job.CompletedAt
+	latest.SettleJobStart(job.StartedAt)
+	latest.CompletedAt = normalizeCompletionTime(latest.StartedAt, latest.CompletedAt, now)
 	if latest.CompletedAt.IsZero() {
 		latest.CompletedAt = now
 	}

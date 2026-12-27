@@ -13,16 +13,6 @@ import (
 	"time"
 )
 
-func safeAgentUpdateTerminal(state string) bool {
-	// Unknown, review and timed-out swaps block retries across restarts.
-	switch state {
-	case "succeeded", "rolled-back", "aborted-before-swap":
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *SQLite) migrateAgentUpdateLeases(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS agent_update_leases (
     host_id TEXT PRIMARY KEY, operation_id TEXT NOT NULL,
@@ -60,7 +50,7 @@ func (s *SQLite) BeginAgentUpdateLease(ctx context.Context, l AgentUpdateLease) 
 		if prior.OperationID == l.OperationID {
 			return prior, true, nil
 		}
-		if !safeAgentUpdateTerminal(prior.State) {
+		if !AgentUpdateEnded(prior.State) {
 			return prior, false, ErrAgentUpdateBusy
 		}
 	}

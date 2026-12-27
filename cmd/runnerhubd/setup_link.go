@@ -62,7 +62,7 @@ func setupLink(args []string, getenv func(string) string, now time.Time) (string
 			return "", fmt.Errorf("a GitHub App is already configured through %s; remove every GitHub App setting to create one from the dashboard", name)
 		}
 	}
-	dir, publicURL := get("RUNNERHUB_GITHUB_APP_DIR"), get("RUNNERHUB_PUBLIC_URL")
+	dir, publicURL := get("RUNNERHUB_GITHUB_APP_DIR"), publicURLFrom(getenv)
 	if dir == "" {
 		return "", errors.New("RUNNERHUB_GITHUB_APP_DIR is not set, so RunnerHub cannot save a GitHub App")
 	}

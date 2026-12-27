@@ -10,6 +10,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/hostinfo"
 	"github.com/eutelic/runnerhub/internal/provider"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"io"
 	"log"
 	"math/big"
@@ -67,6 +68,10 @@ type ClientConfig struct {
 	SendWakePacket func(ctx context.Context, mac string) error
 	// JobDiagnostics is nil unless the host opted in.
 	JobDiagnostics JobDiagnosticsCollector
+	// Sleep is nil unless the host opted in.
+	Sleep *SleepConfig
+	// MachineClock reads the machine's clock for heartbeats; nil reports none.
+	MachineClock func() *core.MachineClock
 }
 type storedCredential struct {
 	HostID string `json:"hostId"`
@@ -85,6 +90,7 @@ type Client struct {
 	acceptsHostCPU        bool
 	acceptsJobDiagnostics bool
 	acceptsMirrorAudit    bool
+	acceptsMachineClock   bool
 	// capturedJobs holds the provider IDs of workers whose capture the control
 	// plane already has, until they are deleted.
 	capturedJobs map[string]struct{}
@@ -99,6 +105,12 @@ type Client struct {
 	// stays authoritative (the server has already moved on) and persistence
 	// is retried at the start of every heartbeat.
 	credentialUnsaved bool
+	// rejected is the stored credential the control plane refused. Enrollment
+	// presents it so that machine setup does not create a second identity.
+	rejected storedCredential
+	// rejoinSettled is set by the first accepted heartbeat, which carried the
+	// rejoin proof if there was one to give.
+	rejoinSettled bool
 
 	hbMu sync.Mutex
 
@@ -115,7 +127,7 @@ func NewClient(cfg ClientConfig, providers map[string]provider.Provider) (*Clien
 		return nil, errors.New("control plane url must contain scheme, host, and optional path")
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && (cfg.AllowInsecureHTTP || loopbackHost(u.Hostname()))) {
-		return nil, errors.New("control plane url must use https; set AllowInsecureHTTP only on a separately protected network")
+		return nil, errors.New("control plane url must use https; to use http, only on a separately protected network, set RUNNERHUB_ALLOW_INSECURE_HTTP=true")
 	}
 	cfg.ControlPlaneURL = strings.TrimRight(cfg.ControlPlaneURL, "/")
 	h := cfg.HTTPClient
@@ -157,9 +169,23 @@ func (c *Client) hasCredentials() bool {
 
 func (c *Client) clearCredentials() {
 	c.mu.Lock()
+	if c.hostID != "" && c.token != "" {
+		c.rejected = storedCredential{HostID: c.hostID, Token: c.token}
+	}
 	c.hostID, c.token = "", ""
 	c.credentialUnsaved = false
 	c.mu.Unlock()
+}
+
+// rejoinProof returns the proof for heartbeats of an agent that started with
+// both a stored credential and an enrollment token, until one is accepted.
+func (c *Client) rejoinProof() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.rejoinSettled || c.hostID == "" || strings.TrimSpace(c.cfg.EnrollmentToken) == "" {
+		return ""
+	}
+	return RejoinProof(c.cfg.EnrollmentToken, c.hostID)
 }
 
 func (c *Client) pollInterval() time.Duration {
@@ -490,9 +516,9 @@ func (c *Client) executeLeasedCommand(
 	}
 	if err := c.runCommand(ctx, p, cmd, provider.Capabilities{}); err != nil && ctx.Err() == nil {
 		// A control plane that was rolled back answers 401 to the result of a
-		// wake command, because it does not know the type. If the credential
-		// really is revoked, the next heartbeat finds out.
-		if isUnauthorizedError(err) && cmd.Type != CommandWakeHost {
+		// wake or sleep command, because it does not know the type. If the
+		// credential really is revoked, the next heartbeat finds out.
+		if isUnauthorizedError(err) && cmd.Type != CommandWakeHost && cmd.Type != CommandSleepHost {
 			reportFatal(err)
 			return
 		}
@@ -501,12 +527,15 @@ func (c *Client) executeLeasedCommand(
 }
 
 func (c *Client) enroll(ctx context.Context, p provider.Provider) error {
-	cap, err := p.Capabilities(ctx)
+	cap, err := c.capabilities(ctx, p)
 	if err != nil {
 		return err
 	}
+	c.mu.Lock()
+	rejected := c.rejected
+	c.mu.Unlock()
 	var enrolled EnrollResponse
-	if err := c.do(ctx, http.MethodPost, "/api/v1/agent/enroll", EnrollRequest{Name: c.cfg.Name, Provider: c.cfg.Provider, Capabilities: cap, AgentVersion: c.cfg.AgentVersion, PlacementDomainID: c.cfg.PlacementDomainID}, &enrolled, c.cfg.EnrollmentToken); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/api/v1/agent/enroll", EnrollRequest{Name: c.cfg.Name, Provider: c.cfg.Provider, Capabilities: cap, AgentVersion: c.cfg.AgentVersion, PlacementDomainID: c.cfg.PlacementDomainID, StoredHostID: rejected.HostID, StoredToken: rejected.Token}, &enrolled, c.cfg.EnrollmentToken); err != nil {
 		return err
 	}
 	if enrolled.HostID == "" || enrolled.AgentToken == "" {
@@ -514,6 +543,7 @@ func (c *Client) enroll(ctx context.Context, p provider.Provider) error {
 	}
 	c.mu.Lock()
 	c.hostID, c.token = enrolled.HostID, enrolled.AgentToken
+	c.rejected = storedCredential{}
 	c.lastResourceAuditAt = time.Time{}
 	if c.cfg.PollInterval <= 0 && enrolled.PollIntervalSeconds > 0 {
 		c.poll = time.Duration(enrolled.PollIntervalSeconds) * time.Second
@@ -536,7 +566,7 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	defer c.hbMu.Unlock()
 
 	c.persistPendingCredential()
-	cap, err := p.Capabilities(ctx)
+	cap, err := c.capabilities(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -546,12 +576,16 @@ func (c *Client) sendHeartbeat(ctx context.Context, p provider.Provider) error {
 	acceptsAudit := c.acceptsResourceAudit
 	acceptsHostCPU := c.acceptsHostCPU
 	acceptsMirrorAudit := c.acceptsMirrorAudit
+	acceptsClock := c.acceptsMachineClock
 	lastAuditAt := c.lastResourceAuditAt
 	c.mu.Unlock()
 
 	heartbeat := Heartbeat{HostID: hostID, At: time.Now().UTC(), AgentVersion: c.cfg.AgentVersion, Capabilities: cap}
 	if acceptsFingerprints {
 		heartbeat.MachineFingerprints = c.cfg.MachineFingerprints
+	}
+	if acceptsClock && c.cfg.MachineClock != nil {
+		heartbeat.MachineClock = c.cfg.MachineClock()
 	}
 	if acceptsAudit && cap.ResourceAudit != nil && cap.ResourceAudit.CollectedAt.After(lastAuditAt) {
 		heartbeat.ResourceAudit = cap.ResourceAudit
@@ -829,6 +863,14 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if enroll, ok := body.(EnrollRequest); ok && enroll.StoredHostID != "" {
+		req.Header.Set(StoredCredentialHeader, enroll.StoredHostID+":"+enroll.StoredToken)
+	}
+	if path == "/api/v1/agent/heartbeat" {
+		if proof := c.rejoinProof(); proof != "" {
+			req.Header.Set(RejoinProofHeader, proof)
+		}
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -840,12 +882,20 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 		c.mu.Lock()
 		c.acceptsResourceAudit = resp.Header.Get(ResourceAuditHeader) == "1"
 		c.acceptsMirrorAudit = resp.Header.Get(RegistryMirrorAuditHeader) == "1"
+		c.acceptsMachineClock = resp.Header.Get(MachineClockHeader) == "1"
 		c.acceptsHostCPU = resp.Header.Get(HostCPUHeader) == "1"
 		c.acceptsJobDiagnostics = resp.Header.Get(JobDiagnosticsHeader) == "1"
 		c.acceptsMachineFingerprints = resp.Header.Get(MachineFingerprintHeader) == "1"
 		c.acceptsCommandConcurrency = resp.Header.Get(CommandConcurrencyHeader) == "1"
 		if !c.acceptsResourceAudit {
 			c.lastResourceAuditAt = time.Time{}
+		}
+		if resp.StatusCode < 300 {
+			c.rejoinSettled = true
+			if resp.Header.Get(RejoinProofHeader) == "1" {
+				// Machine setup has spent its one-time token.
+				c.cfg.EnrollmentToken = ""
+			}
 		}
 		c.mu.Unlock()
 		if c.cfg.EgressChecker != nil && resp.Header.Get(EgressCheckHeader) == "1" {
@@ -986,7 +1036,8 @@ func shouldTightenCredentialDir(dir string) bool {
 	}
 }
 func safe(err error) string {
-	s := err.Error()
+	// The control plane shows viewers a fixed reason, and logs this text.
+	s := publicerr.Redact(err.Error())
 	if len(s) > 512 {
 		s = s[:512]
 	}

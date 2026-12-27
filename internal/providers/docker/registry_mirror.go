@@ -573,8 +573,8 @@ func (p *Provider) registryMirrorForWorker(ctx context.Context, s provider.Worke
 	if !p.cfg.RegistryMirror.Enabled || s.Isolation != core.IsolationContainerDinD {
 		return workerRegistryMirror{}
 	}
-	if s.EgressPolicy != "" {
-		// Its own firewall rules would drop everything it sends to the mirror.
+	if s.EgressPolicy != "" || p.cfg.IsolateWorkers {
+		// The mirror is on the default bridge, which this worker cannot reach.
 		return workerRegistryMirror{}
 	}
 	if status, _ := p.registryMirrorStatus(); status != registryMirrorHealthy {

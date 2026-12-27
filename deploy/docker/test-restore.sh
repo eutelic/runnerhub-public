@@ -45,8 +45,8 @@ start() {
     -e RUNNERHUB_BACKUP_DIR=/backups \
     -e RUNNERHUB_ENROLLMENT_TOKEN=test-enrollment-token \
     -e RUNNERHUB_AGENT_SECRET=test-agent-secret-012345678901234567890123456789 \
-    -e RUNNERHUB_ADMIN_KEY=test-admin \
-    -e RUNNERHUB_SCALESET_KEY=test-scaler \
+    -e RUNNERHUB_ADMIN_KEY=test-admin-key-0123 \
+    -e RUNNERHUB_SCALESET_KEY=test-scaler-key-0123 \
     "$image" >/dev/null
   for _ in $(seq 1 60); do
     if docker exec "$name" curl --fail --silent http://127.0.0.1:8080/healthz >/dev/null 2>&1; then return; fi
@@ -65,7 +65,7 @@ enroll() {
   docker exec "$name" curl --fail --silent -o /dev/null -H 'Authorization: Bearer test-enrollment-token' \
     --json "{\"name\":\"$1\",\"provider\":\"docker\"}" http://127.0.0.1:8080/api/v1/agent/enroll || fail "could not enroll $1"
 }
-hosts() { docker exec "$name" curl --fail --silent -H 'Authorization: Bearer test-admin' http://127.0.0.1:8080/api/v1/hosts; }
+hosts() { docker exec "$name" curl --fail --silent -H 'Authorization: Bearer test-admin-key-0123' http://127.0.0.1:8080/api/v1/hosts; }
 
 start
 enroll before

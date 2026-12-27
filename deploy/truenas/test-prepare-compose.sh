@@ -48,6 +48,12 @@ grep -Fq 'public-url: &public-url http://truenas.local:8787' "$trusted"
 grep -Fq 'published: "8787"' "$trusted"
 grep -Fq 'pool-isolation: &pool-isolation container-trusted' "$trusted"
 grep -Fq 'allow-privileged-workers: &allow-privileged-workers "false"' "$trusted"
+# The generator's defaults must match the images the binaries ship with.
+for name in DefaultRunnerImage DefaultDinDImage; do
+  image="$(sed -n "s/^const $name = \"\(.*\)\"$/\1/p" "$repo_root/internal/images/images.go")"
+  [ -n "$image" ]
+  grep -Fq -- " $image" "$trusted"
+done
 
 publisher="$tmp/publisher.yaml"
 bash "$prepare" \

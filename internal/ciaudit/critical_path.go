@@ -131,7 +131,7 @@ func longestPath(jobs map[string]CriticalJob, removed map[string]bool) (float64,
 
 // AttemptJobDurations returns execution seconds keyed by GitHub job name for
 // one workflow attempt. It fails closed when any job is incomplete, lacks a
-// unique GitHub job identity, or ended in a state other than success/failure.
+// unique GitHub job identity, has only an estimated start, or ended in a state other than success/failure.
 func AttemptJobDurations(workers []core.Worker) (map[string]float64, bool) {
 	names := make(map[string]float64, len(workers))
 	ids := make(map[int64]bool, len(workers))
@@ -149,7 +149,7 @@ func AttemptJobDurations(workers []core.Worker) (map[string]float64, bool) {
 		default:
 			return nil, false
 		}
-		if worker.StartedAt.IsZero() || worker.CompletedAt.IsZero() || worker.CompletedAt.Before(worker.StartedAt) {
+		if worker.StartedAtEstimated || worker.StartedAt.IsZero() || worker.CompletedAt.IsZero() || worker.CompletedAt.Before(worker.StartedAt) {
 			return nil, false
 		}
 		ids[id] = true

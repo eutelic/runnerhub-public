@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -546,9 +547,10 @@ func (l *logBuffer) tail(n int) string {
 // listenerProcess supervises the real listener binary the way the container
 // restart policy does: any exit it did not ask for is counted and restarted.
 type listenerProcess struct {
-	t    *testing.T
-	args []string
-	log  logBuffer
+	t     *testing.T
+	args  []string
+	state string // Its state directory.
+	log   logBuffer
 
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -564,6 +566,30 @@ func (l *listenerProcess) start() {
 	l.done = make(chan struct{})
 	l.spawnLocked()
 	go l.supervise(l.done)
+}
+
+// ageRequestNotes makes the noted requests for runners look older.
+func (l *listenerProcess) ageRequestNotes(by time.Duration) {
+	l.t.Helper()
+	notes, err := filepath.Glob(filepath.Join(l.state, "*", "*.requested"))
+	if err != nil || len(notes) == 0 {
+		l.t.Fatalf("no noted requests: %v", err)
+	}
+	for _, path := range notes {
+		var note map[string]any
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(raw, &note)
+		}
+		if err == nil {
+			note["askedAt"] = time.Now().Add(-by)
+			raw, _ = json.Marshal(note)
+			err = os.WriteFile(path, raw, 0o600)
+		}
+		if err != nil {
+			l.t.Fatal(err)
+		}
+	}
 }
 
 func (l *listenerProcess) spawnLocked() {
@@ -650,7 +676,7 @@ func newFleet(t *testing.T, slots ...int64) *fleet {
 	if err := os.Mkdir(state, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	f.listener = &listenerProcess{t: t, args: []string{
+	f.listener = &listenerProcess{t: t, state: state, args: []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir,
 		"RUNNERHUB_GITHUB_URL=" + gh.server.URL + "/" + testOwner + "/" + testRepo, "RUNNERHUB_GITHUB_TOKEN=test",
 		"RUNNERHUB_SCALESET_NAME=" + scaleSet, "RUNNERHUB_POOL_ID=" + poolID, "RUNNERHUB_CONTROL_URL=http://" + f.cp.addr,
@@ -759,7 +785,7 @@ func (f *fleet) describe() string {
 	var b bytes.Buffer
 	b.WriteString(f.gh.describe())
 	for _, w := range f.cp.workers() {
-		fmt.Fprintf(&b, "worker %s host=%s state=%s job=%q result=%q reason=%q\n", w.ID, w.HostID, w.State, w.JobName, w.JobResult, w.FailureReason)
+		fmt.Fprintf(&b, "worker %s runner=%s host=%s state=%s job=%q result=%q reason=%q\n", w.ID, w.RunnerName, w.HostID, w.State, w.JobName, w.JobResult, w.FailureReason)
 	}
 	for _, m := range f.machines {
 		fmt.Fprintf(&b, "%s: %d containers, %d created\n", m.name, m.count(), m.creates())

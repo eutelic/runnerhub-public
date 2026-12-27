@@ -29,7 +29,10 @@ func TestReadPrivateSecretRejectsUntrustedPathsAndFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	worldReadable := filepath.Join(dir, "world-readable")
-	if err := os.WriteFile(worldReadable, []byte("secret"), 0o644); err != nil {
+	if err := os.WriteFile(worldReadable, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(worldReadable, 0o644); err != nil { // Test the unsafe mode even with a restrictive umask.
 		t.Fatal(err)
 	}
 	symlink := filepath.Join(dir, "linked")

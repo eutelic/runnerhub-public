@@ -11,8 +11,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eutelic/runnerhub/internal/githubrunner"
 )
 
 // The control service reaches its existing standalone deployer over the saved
@@ -90,12 +93,18 @@ func (m *BootstrapManager) ManagedApps(ctx context.Context) ([]ManagedApp, error
 	if err := json.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("invalid deployer app listing: %w", err)
 	}
+	for _, app := range result.Apps {
+		// An older deployer sends its raw errors.
+		if app.LastDeployment != nil {
+			app.LastDeployment.Detail = publicDeploymentDetail(app.LastDeployment.Detail)
+		}
+	}
 	return result.Apps, nil
 }
 
 func (m *BootstrapManager) SetManagedApp(ctx context.Context, app string, enabled bool) error {
 	if !appNamePattern.MatchString(app) || len(app) > 40 {
-		return errors.New("invalid TrueNAS app name")
+		return errInvalidManagedApp
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -106,7 +115,7 @@ func (m *BootstrapManager) SetManagedApp(ctx context.Context, app string, enable
 
 func (m *BootstrapManager) RedeployManagedApp(ctx context.Context, app string) error {
 	if !appNamePattern.MatchString(app) || len(app) > 40 {
-		return errors.New("invalid TrueNAS app name")
+		return errInvalidManagedApp
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute+latestCatalogTimeout+30*time.Second)
 	defer cancel()
@@ -123,6 +132,47 @@ type managedStatusError struct {
 func (e managedStatusError) Error() string {
 	return fmt.Sprintf("standalone deployer returned HTTP %d: %s", e.status, e.detail)
 }
+
+// PublicManagedFailure describes a failed deployer request without its detail,
+// which can hold addresses and server paths.
+func PublicManagedFailure(err error) string {
+	if errors.Is(err, errInvalidManagedApp) {
+		return errInvalidManagedApp.Error()
+	}
+	var status managedStatusError
+	if !errors.As(err, &status) {
+		return "the standalone deployer could not be reached or did not answer; check that it is installed and running, then see the RunnerHub server log"
+	}
+	reason := "the standalone deployer refused or failed the request; see the RunnerHub server log"
+	switch status.status {
+	case http.StatusUnauthorized:
+		reason = "the standalone deployer rejected RunnerHub's credential; check that both use the same setup and that their clocks agree"
+	case http.StatusForbidden:
+		reason = "the app is protected or is not enabled for redeploy"
+	case http.StatusNotFound:
+		reason = "the standalone deployer cannot find the app or is too old for this request; if the app exists, redeploy runnerhub-deployer to update it"
+	case http.StatusConflict:
+		reason = "the app is busy, is not running the expected image, or could not be checked in TrueNAS; refresh its status"
+	case http.StatusBadGateway:
+		reason = "TrueNAS did not complete the request; check the app and its job log in TrueNAS"
+	}
+	return fmt.Sprintf("%s (HTTP %d)", reason, status.status)
+}
+
+// isPublicManagedFailure reports whether text came from PublicManagedFailure.
+func isPublicManagedFailure(text string) bool {
+	if text == PublicManagedFailure(nil) || text == errInvalidManagedApp.Error() {
+		return true
+	}
+	at := strings.LastIndex(text, " (HTTP ")
+	if at < 0 {
+		return false
+	}
+	status, err := strconv.Atoi(strings.TrimSuffix(text[at+len(" (HTTP "):], ")"))
+	return err == nil && text == PublicManagedFailure(managedStatusError{status: status})
+}
+
+var errInvalidManagedApp = errors.New("invalid TrueNAS app name")
 
 // ManagedActionStatus distinguishes pre-pull refusals from service failures.
 // A deployer authentication failure is between services, not a browser 401.
@@ -145,17 +195,21 @@ var ErrAutoRedeployNotStarted = errors.New("automatic redeploy was not started")
 
 // RedeployManagedAppLatest asks the standalone deployer to pull :latest for
 // an automatic publication. The deployer rechecks, under its per-app lock,
-// that the app still runs exactly image before pulling. Refusals that happen
-// before any pull wrap ErrAutoRedeployNotStarted.
-func (m *BootstrapManager) RedeployManagedAppLatest(ctx context.Context, app, image string) error {
+// that the app still runs exactly the rule's image before pulling. Refusals
+// that happen before any pull wrap ErrAutoRedeployNotStarted. The publication
+// is sent only so the deployer's audit log can name it.
+func (m *BootstrapManager) RedeployManagedAppLatest(ctx context.Context, rule AutoPublishRule, meta githubrunner.WorkflowRunMetadata) error {
+	app := rule.App
 	if !appNamePattern.MatchString(app) || len(app) > 40 {
-		return errors.New("invalid TrueNAS app name")
+		return errInvalidManagedApp
 	}
 	// The deployer may spend latestCatalogTimeout rechecking under the lock
 	// before its 10-minute pull; leave room for both plus the response.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute+latestCatalogTimeout+30*time.Second)
 	defer cancel()
-	body, err := json.Marshal(map[string]string{"image": image})
+	body, err := json.Marshal(latestRedeployRequest{
+		Image: rule.Image, Repository: rule.Repository, SHA: meta.HeadSHA, RunID: strconv.FormatInt(meta.ID, 10),
+	})
 	if err != nil {
 		return err
 	}
@@ -166,9 +220,9 @@ func (m *BootstrapManager) RedeployManagedAppLatest(ctx context.Context, app, im
 		case http.StatusNotFound:
 			// Unknown action on a deployer from before redeploy-latest, or the
 			// app vanished; either way nothing was pulled.
-			return fmt.Errorf("%w: the standalone deployer does not support automatic :latest redeploys or cannot find the app; redeploy runnerhub-deployer to upgrade it (%v)", ErrAutoRedeployNotStarted, err)
+			return fmt.Errorf("%w: the standalone deployer does not support automatic :latest redeploys or cannot find the app; redeploy runnerhub-deployer to upgrade it (%w)", ErrAutoRedeployNotStarted, err)
 		case http.StatusBadRequest, http.StatusForbidden, http.StatusConflict:
-			return fmt.Errorf("%w: %v", ErrAutoRedeployNotStarted, err)
+			return fmt.Errorf("%w: %w", ErrAutoRedeployNotStarted, err)
 		}
 	}
 	return err

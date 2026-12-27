@@ -214,7 +214,9 @@ func TestOrganizationOnboardingPublicRepository(t *testing.T) {
 		}
 		in.TrustClass, in.Isolation, in.EgressPolicy, in.ScaleSetName = core.TrustUntrusted, core.IsolationVMProvider, "untrusted-ci", "runnerhub-untrusted-app"
 	}
-	if pools, err := db.ListPools(t.Context()); err != nil || len(pools) != 1 || pools[0].TrustClass != core.TrustUntrusted || !pools[0].ScaleSetDisabled {
+	// An update that leaves out the trust class must not make the pool trusted.
+	orgRequest(t, svc, orgRoute, `{"organization":"acme","installationId":7,"scaleSetName":"runnerhub-untrusted-app","allowedRepositories":["acme/app"],"maxConcurrency":5}`, 202)
+	if pools, err := db.ListPools(t.Context()); err != nil || len(pools) != 1 || pools[0].MaxConcurrency != 5 || pools[0].TrustClass != core.TrustUntrusted || !pools[0].ScaleSetDisabled {
 		t.Fatalf("unexpected pools: %+v %v", pools, err)
 	}
 }

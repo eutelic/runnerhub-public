@@ -1,6 +1,6 @@
 # GitHub Runner Scale Set adapter
 
-`scaleset/` is intentionally a nested module because GitHub's standalone `actions/scaleset` client has a newer Go requirement than the core RunnerHub module. Production and CI builds currently use Go 1.26 for both modules.
+`scaleset/` is intentionally a nested module because GitHub's standalone `actions/scaleset` client has a newer Go requirement than the core RunnerHub module. Production and CI builds currently use Go 1.26.12 for the core module and Go 1.27.5 for `scaleset/`.
 
 The adapter creates or reuses a GitHub runner scale set, opens the GitHub message session over outbound HTTPS, scales from the authoritative desired runner count, asks GitHub for JIT configs, and posts those configs to RunnerHub's provider-neutral worker API. Job-started/completed events are fed back to the RunnerHub lifecycle state machine with repository, workflow, job and timing metadata.
 
@@ -10,7 +10,7 @@ The Docker image has a dedicated `scaleset` target and the Compose file exposes 
 
 ```bash
 bash scripts/init-docker-env.sh
-# Fill in GitHub App client ID, installation ID, PEM path and repository URL.
+# Fill in the GitHub App ID, client ID, App slug, installation ID, PEM path and repository URL.
 bash scripts/start-docker.sh
 ```
 

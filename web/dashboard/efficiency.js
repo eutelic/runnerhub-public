@@ -60,7 +60,7 @@ function renderOptimizerCoverage(optimizer){
   }).join('')+'</div>';
 }
 
-function renderEfficiencyHotspots(hotspots){
+function renderEfficiencyHotspots(hotspots,repository=''){
   if(!Array.isArray(hotspots)||!hotspots.length)return '';
   const rows=hotspots.map(h=>{
     const failed=h.failedJobs?h.failedJobs+' ('+efficiencySeconds(h.failedRunnerSeconds)+')':'0';
@@ -71,7 +71,7 @@ function renderEfficiencyHotspots(hotspots){
   }).join('');
   return '<div class="resource-note"><strong>Runner-time hotspots</strong>'+
     '<div class="muted small">Where this repository spends runner time. A ranking of optimization targets, not a waste claim.</div>'+
-    '<div class="table-wrap"><table><thead><tr><th>Workflow · job</th><th>Jobs</th><th>Runner time · share</th><th>p50 / p95</th><th>Failed</th><th>CPU used</th></tr></thead><tbody>'+
+    '<div class="table-wrap" tabindex="0" role="region" aria-label="'+esc('Jobs by runner time, '+repository)+'" data-focus-key="'+esc('table:jobs-by-runner-time:'+repository)+'"><table><thead><tr><th>Workflow · job</th><th>Jobs</th><th>Runner time · share</th><th>p50 / p95</th><th>Failed</th><th>CPU used</th></tr></thead><tbody>'+
     rows+'</tbody></table></div></div>';
 }
 
@@ -140,7 +140,8 @@ function efficiencyExclusionLabel(reason){
     'unresolved-context':'Referenced GitHub context is unavailable',
     'workflow-not-classified':'Workflow semantics are not classified',
     'side-effecting-workflow':'Publish/deploy workflow is not reusable validation',
-    'unverified-checkout-tree':'Cannot verify which code this event checked out'
+    'unverified-checkout-tree':'Cannot verify which code this event checked out',
+    'movable-checkout-ref':'Checks out a ref or repository that can move'
   };
   return labels[reason]||reason;
 }
@@ -173,7 +174,8 @@ const efficiencyOffCriticalPath='not on the execution critical path';
 const efficiencyQueueUnmeasured='queue effects not measured';
 
 // Execution critical path effect of one finding, never folded into its compute
-// savings. Queueing is excluded, so zero is not proof of no wall-clock effect.
+// savings. Queueing is excluded, so zero is not proof that the run
+// would not finish sooner.
 function efficiencyLatencyText(finding){
   const saved=finding?.criticalPathSavingsSeconds;
   if(saved!==undefined&&saved!==null){
@@ -188,7 +190,7 @@ function renderEfficiencyCriticalPath(path,waste){
   if(!path||!Number(path.findings))return '';
   const measured=path.savingsSeconds!==undefined&&path.savingsSeconds!==null;
   const unmeasured=Object.entries(path.unmeasured||{}).sort((a,b)=>Number(b[1])-Number(a[1]));
-  return '<div class="resource-note"><strong>Provably avoidable work: compute and wall clock</strong>'+
+  return '<div class="resource-note"><strong>Provably avoidable work: compute and execution critical path</strong>'+
     '<div class="small">Compute: '+esc(efficiencySeconds(waste?.provablyAvoidable?.runnerSeconds))+' runner time</div>'+
     '<div class="small">Execution critical path: '+(measured
       ? (Number(path.savingsSeconds)===0
@@ -200,6 +202,32 @@ function renderEfficiencyCriticalPath(path,waste){
     '<div class="muted small">'+esc(String(path.measuredFindings))+' of '+esc(String(path.findings))+' findings measured. Queue effects are not measured.'+
     (unmeasured.length?' Not measured: '+unmeasured.map(([reason,count])=>esc(String(count))+' '+esc(efficiencyLatencyReason(reason))).join(' · '):'')+
     '</div></div>';
+}
+
+function renderEfficiencyPatch(finding,kind){
+  if(finding.patch?.diff){
+    return '<details><summary class="small">Suggested patch for lines '+esc(String(finding.patch.startLine))+'–'+esc(String(finding.patch.endLine))+
+      ' (not applied, review it first)</summary><pre>'+esc(finding.patch.diff)+'</pre></details>';
+  }
+  if(finding.patchAdvisoryId)return '<div class="small">Suggested patch: see '+esc(finding.patchAdvisoryId)+'</div>';
+  // Most runtime findings have no patch by type. Only say so where one is possible.
+  return finding.patchUnavailable&&(kind==='advisory'||finding.detectorId==='superseded-validation')
+    ? '<div class="muted small">No patch: '+esc(finding.patchUnavailable)+'</div>'
+    : '';
+}
+
+function renderEfficiencyRealized(entries){
+  if(!Array.isArray(entries)||!entries.length)return '';
+  const group=g=>esc(String(g?.runs||0))+' runs, '+esc(String(g?.supersededRuns||0))+' superseded, '+
+    esc(efficiencySeconds(g?.obsoleteRunnerSeconds))+' obsolete runner time';
+  return '<div class="resource-note"><strong>Realized savings</strong>'+
+    '<div class="muted small">Pull request runs with the old workflow file against runs with the fixed one, in this window. A difference between two groups, not proof of the cause.</div>'+
+    entries.map(e=>'<div class="small">'+esc(e.workflowPath)+' · '+(e.savingsPerRunSeconds===undefined||e.savingsPerRunSeconds===null
+      ? 'no claim: '+esc(e.unavailable||'not measured')
+      : esc(efficiencySeconds(e.savingsPerRunSeconds))+' less obsolete runner time per run ('+
+        esc(String(Number((100*Number(e.chance)).toFixed(2))))+'% of random splits of these runs show as much)')+
+      '<div class="muted small">Before: '+group(e.before)+' · After: '+group(e.after)+'</div></div>').join('')+
+    '</div>';
 }
 
 function renderEfficiencyFinding(finding,kind){
@@ -215,6 +243,7 @@ function renderEfficiencyFinding(finding,kind){
     '<div class="muted small">'+(finding.evidence||[]).map(esc).join(' · ')+'</div>'+
     (reason?'<div class="muted small">'+esc(reason)+'</div>':'')+
     (finding.suggestedFix?'<div class="small"><strong>Fix:</strong> '+esc(finding.suggestedFix)+'</div>':'')+
+    renderEfficiencyPatch(finding,kind)+
     (finding.id?'<div class="muted small">'+esc(finding.id)+'</div>':'')+
     '</div>';
 }
@@ -264,8 +293,9 @@ function renderCIEfficiency(items){
       queueText
     ];
   });
-  let html='<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Jobs</th><th>Validation identity</th><th>Provably avoidable</th><th>Confirmed waste</th><th>Potential</th><th>Queue p95 · samples</th></tr></thead><tbody>'+
-    rows.map(row=>'<tr>'+row.map(cell=>'<td>'+esc(cell)+'</td>').join('')+'</tr>').join('')+
+  let html='<div class="table-wrap" tabindex="0" role="region" aria-label="CI efficiency by repository" data-focus-key="table:ci-efficiency-by-repository"><table><thead><tr><th>Repository</th><th>Jobs</th><th>Validation identity</th><th>Provably avoidable</th><th>Confirmed waste</th><th>Potential</th><th>Queue p95 · samples</th></tr></thead><tbody>'+
+    rows.map(([name,...cells])=>'<tr><td><div class="cell-wrap">'+esc(name)+'</div></td>'+
+      cells.map(cell=>'<td>'+esc(cell)+'</td>').join('')+'</tr>').join('')+
     '</tbody></table></div>';
   for(const item of items){
     if(item.error){
@@ -331,7 +361,8 @@ function renderCIEfficiency(items){
     }else{
       for(const finding of findings)html+=renderEfficiencyFinding(finding,'finding');
     }
-    html+=renderEfficiencyHotspots(d.hotspots);
+    html+=renderEfficiencyRealized(d.realizedSavings);
+    html+=renderEfficiencyHotspots(d.hotspots,item.repository);
     html+=renderEfficiencyRightsizing(d.rightsizing);
     html+=renderEfficiencyWorkflows(d.workflows,d.advisories);
     html+='</div></details>';
@@ -379,7 +410,7 @@ function renderQueueLatency(data,error){
       queueLatencyBottleneck(summary)
     ];
   });
-  html+='<div class="table-wrap"><table><thead><tr><th>Pool</th><th>Jobs</th><th>Complete evidence</th><th>Queue → start p50 / p90 / p95 / p99 · samples</th><th>Top bottleneck</th></tr></thead><tbody>'+
+  html+='<div class="table-wrap" tabindex="0" role="region" aria-label="Queue latency by pool" data-focus-key="table:queue-latency-by-pool"><table><thead><tr><th>Pool</th><th>Jobs</th><th>Complete evidence</th><th>Queue → start p50 / p90 / p95 / p99 · samples</th><th>Top bottleneck</th></tr></thead><tbody>'+
     rows.map(row=>'<tr>'+row.map(cell=>'<td>'+esc(cell)+'</td>').join('')+'</tr>').join('')+
     '</tbody></table></div>'+
     '<div class="muted small">Stages without recorded evidence are unavailable, not zero. Use runnerhub_latency or GET /api/v1/latency for per-stage and per-repository detail.</div>';

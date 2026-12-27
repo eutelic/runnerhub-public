@@ -18,9 +18,10 @@ func TestStuckJobActionsAreClaimedOnceAndDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
-	newer := StuckJobAction{ID: "b", Kind: StuckJobRerun, State: "cancelling", CreatedAt: at.Add(time.Hour), UpdatedAt: at.Add(time.Hour)}
-	older := StuckJobAction{ID: "a", Kind: StuckJobRefresh, State: "requested", CreatedAt: at, UpdatedAt: at}
-	for _, a := range []StuckJobAction{newer, older} {
+	newer := StuckJobAction{ID: "b", Kind: StuckJobRerun, State: "cancelling", CreatedAt: at, UpdatedAt: at}
+	// Written first, when the clock was ahead.
+	older := StuckJobAction{ID: "a", Kind: StuckJobRefresh, State: "requested", CreatedAt: at.Add(time.Hour), UpdatedAt: at.Add(time.Hour)}
+	for _, a := range []StuckJobAction{older, newer} {
 		if ok, err := st.ClaimStuckJobAction(ctx, a); err != nil || !ok {
 			t.Fatalf("claim %s: %v %v", a.ID, ok, err)
 		}

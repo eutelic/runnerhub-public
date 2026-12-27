@@ -23,6 +23,19 @@ func TestUpgradeLegacyDefault(t *testing.T) {
 	if !changed || got != DefaultRunnerImage {
 		t.Fatalf("got=%q changed=%v", got, changed)
 	}
+	for retired := range retiredDefaultRunnerImages {
+		if err := ValidatePinned(retired); err != nil || retired == DefaultRunnerImage {
+			t.Fatalf("%q must be an earlier pinned default: %v", retired, err)
+		}
+		if got, changed := UpgradeLegacyDefault(retired); !changed || got != DefaultRunnerImage {
+			t.Fatalf("%q: got=%q changed=%v", retired, got, changed)
+		}
+		// Only the exact built-in image is replaced, never a mirror or a copy.
+		mirror := "registry.example/" + retired
+		if got := ReplaceRetired(mirror); got != mirror {
+			t.Fatalf("mirror was replaced: %q", got)
+		}
+	}
 	custom := "ghcr.io/acme/custom:latest"
 	got, changed = UpgradeLegacyDefault(custom)
 	if changed || got != custom {

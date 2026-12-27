@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,8 @@ type fakeGitHub struct {
 	paths map[string]string // API path -> JSON body, or a failure such as "!503" or "!rate"
 	calls map[string]int
 	hook  func(path string) // runs before each answer, without the lock
+	// documented answers take precedence over paths.
+	documented map[string]documentedResponse
 }
 
 func (g *fakeGitHub) set(path, body string) {
@@ -53,6 +56,9 @@ func (g *fakeGitHub) RoundTrip(r *http.Request) (*http.Response, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.calls[r.URL.Path]++
+	if doc, ok := g.documented[r.URL.Path]; ok {
+		return doc.response(r), nil
+	}
 	body, ok := g.paths[r.URL.Path]
 	switch {
 	case r.URL.Path == "/login/oauth/access_token" && !ok:
@@ -966,8 +972,11 @@ func lastCheck(m *Manager, sid string) time.Duration {
 }
 
 func TestUnverifiedHigherGrantIsAskedAgainSoon(t *testing.T) {
-	soon := accessRecheckInterval - tokenRefreshBackoff
 	for _, outage := range []string{"!503", "!net", "!rate"} {
+		soon := accessRecheckInterval - tokenRefreshBackoff
+		if outage == "!rate" {
+			soon = accessRecheckInterval - rateLimitPause
+		}
 		m, gh, _ := grantManager(t, userGrant("viewer"), teamGrant("admin"))
 		gh.set(memberPath, outage)
 		cookie, _ := signIn(t, m)
@@ -1080,16 +1089,32 @@ func TestAbandonedRequestStopsWaitingForAccess(t *testing.T) {
 
 func TestRateLimitPauseFollowsRetryAfter(t *testing.T) {
 	for retryAfter, want := range map[string]time.Duration{
-		"":      tokenRefreshBackoff,
+		"":      rateLimitPause,
 		"5":     tokenRefreshBackoff,
 		"120":   2 * time.Minute,
 		"86400": accessRecheckInterval,
-		"-1":    tokenRefreshBackoff,
-		"soon":  tokenRefreshBackoff,
+		"-1":    rateLimitPause,
+		"soon":  rateLimitPause,
 	} {
 		if got := retryPause(&githubAPIError{StatusCode: 429, RetryAfter: retryAfter}); got != want {
 			t.Errorf("Retry-After %q: pause = %v, want %v", retryAfter, got, want)
 		}
+	}
+	// Without Retry-After, an exhausted limit names the time it resets.
+	for reset, want := range map[string]time.Duration{
+		strconv.FormatInt(time.Now().Add(5*time.Minute).Unix(), 10): 5 * time.Minute,
+		strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10):     accessRecheckInterval,
+		strconv.FormatInt(time.Now().Add(-time.Hour).Unix(), 10):    tokenRefreshBackoff,
+		"9223372036854775807":  accessRecheckInterval,
+		"-9223372036854775808": tokenRefreshBackoff,
+		"":                     rateLimitPause,
+	} {
+		if got := retryPause(&githubAPIError{StatusCode: 403, RateRemaining: "0", RateReset: reset}); got < want-2*time.Second || got > want+2*time.Second {
+			t.Errorf("reset %q: pause = %v, want about %v", reset, got, want)
+		}
+	}
+	if got := retryPause(&githubAPIError{StatusCode: 503}); got != tokenRefreshBackoff {
+		t.Errorf("GitHub failure: pause = %v", got)
 	}
 	if got := retryPause(errors.New("connection refused")); got != tokenRefreshBackoff {
 		t.Errorf("network error: pause = %v", got)

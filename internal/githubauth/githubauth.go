@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +44,9 @@ const (
 	maxDiscoveryPages = 50
 	// repositoriesPage is the dashboard view listing connected repositories.
 	repositoriesPage = "/#repositories-section"
+	// maxLoginStates bounds sign-ins that were started but not finished.
+	// Anyone can start one, so the oldest makes room for a new one.
+	maxLoginStates = 4096
 )
 
 type Config struct {
@@ -169,6 +174,11 @@ type Installation struct {
 	AccountType       string `json:"accountType,omitempty"`
 	ActionsPermission string `json:"actionsPermission,omitempty"`
 	PermissionsKnown  bool   `json:"permissionsKnown,omitempty"`
+
+	// For membershipProblem; not part of the API.
+	accountID         int64
+	membersPermission string
+	suspended         bool
 }
 
 type ConnectedRepository struct {
@@ -319,10 +329,16 @@ func (m *Manager) startLogin(w http.ResponseWriter, r *http.Request, pending log
 	}
 	m.mu.Lock()
 	now := time.Now()
+	oldest := ""
 	for id, old := range m.states {
 		if !now.Before(old.expiresAt) {
 			delete(m.states, id)
+		} else if oldest == "" || old.expiresAt.Before(m.states[oldest].expiresAt) {
+			oldest = id
 		}
+	}
+	if len(m.states) >= maxLoginStates {
+		delete(m.states, oldest)
 	}
 	pending.expiresAt, pending.binding = now.Add(10*time.Minute), binding
 	m.states[state] = pending
@@ -337,9 +353,17 @@ func (m *Manager) startLogin(w http.ResponseWriter, r *http.Request, pending log
 	http.Redirect(w, r, "https://github.com/login/oauth/authorize?"+q.Encode(), http.StatusFound)
 }
 
+// maxLoginCodeBytes is far above the 20 characters of GitHub's codes.
+const maxLoginCodeBytes = 1 << 10
+
 func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	if len(code) > maxLoginCodeBytes {
+		http.Error(w, "invalid github login code", http.StatusBadRequest)
+		return
+	}
+	code = strings.TrimSpace(code)
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
-	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	pending, valid := m.consumeState(state)
 	bound := m.bindingMatches(r, pending)
 	m.clearScopedCookie(w, oauthBindingCookie)
@@ -372,7 +396,7 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
+		http.Error(w, ownershipRefusal(err), http.StatusForbidden)
 		return
 	}
 	if grant {
@@ -411,11 +435,24 @@ func (m *Manager) finishLogin(w http.ResponseWriter, r *http.Request, s session,
 	}
 	s.Token, s.RefreshToken, s.CSRF = tokens.AccessToken, tokens.RefreshToken, csrf
 	s.ExpiresAt, s.TokenExpiresAt, s.RefreshExpiresAt = expiresAt, tokens.AccessExpiresAt, tokens.RefreshExpiresAt
+	// The new cookie replaces this browser's old one, so nobody could use or
+	// sign out of the old session, and its GitHub token would stay on disk.
+	oldSID := ""
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		oldSID = c.Value
+	}
 	m.mu.Lock()
+	old, replaced := m.sessions[oldSID]
+	delete(m.sessions, oldSID)
 	m.sessions[sid] = s
 	persistErr := m.persistSessionsLocked()
 	if persistErr != nil {
 		delete(m.sessions, sid)
+		if replaced {
+			m.sessions[oldSID] = old
+		}
+	} else {
+		delete(m.refreshBackoff, oldSID)
 	}
 	m.mu.Unlock()
 	if persistErr != nil {
@@ -571,12 +608,13 @@ func (m *Manager) Status(r *http.Request) Status {
 	return out
 }
 
+// The clones are never nil, so that an empty list is sent as [] and not null.
 func cloneInstallations(items []Installation) []Installation {
-	return append([]Installation(nil), items...)
+	return append([]Installation{}, items...)
 }
 
 func cloneRepositories(items []ConnectedRepository) []ConnectedRepository {
-	return append([]ConnectedRepository(nil), items...)
+	return append([]ConnectedRepository{}, items...)
 }
 
 // discoveryKey separates cached GitHub answers by account. A login can move to
@@ -930,7 +968,7 @@ func (m *Manager) exchangeCode(r *http.Request, code string) (oauthTokens, error
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
-	return m.doOAuthTokenRequest(req, "exchange")
+	return m.doOAuthTokenRequest(req, "exchange", m.clientSecret, code)
 }
 
 func (m *Manager) refreshAccessToken(ctx context.Context, refreshToken string) (oauthTokens, error) {
@@ -945,25 +983,99 @@ func (m *Manager) refreshAccessToken(ctx context.Context, refreshToken string) (
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return m.doOAuthTokenRequest(req, "refresh")
+	return m.doOAuthTokenRequest(req, "refresh", m.clientSecret, refreshToken)
 }
 
-func (m *Manager) doOAuthTokenRequest(req *http.Request, operation string) (oauthTokens, error) {
+var percentEscape = regexp.MustCompile(`%[0-9A-F]{2}`)
+
+// redactSecrets removes what a request carried from the answer to it, which a
+// proxy in between may echo, in any of the echoedForms. The caller passes our
+// own secret first: a visitor chooses the login code, and one that overlaps the
+// secret in the text must not leave part of it behind.
+func redactSecrets(text string, secrets []string) string {
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		forms := echoedForms(secret)
+		// Longest first, so that no form leaves part of a longer one behind.
+		slices.SortFunc(forms, func(a, b string) int { return len(b) - len(a) })
+		var pairs []string
+		for _, form := range forms {
+			pairs = append(pairs, form, "[REDACTED]")
+		}
+		// One pass for all forms: a code such as "E" also occurs in "[REDACTED]",
+		// so a pass for each form would double the text every time.
+		text = strings.NewReplacer(pairs...).Replace(text)
+	}
+	return text
+}
+
+// echoedForms lists how a secret can come back: percent-encoded as in a form or
+// a path, with either case of hex digits, or as it is or escaped in JSON once or
+// twice, each also with "/" written as "\/".
+func echoedForms(secret string) []string {
+	var forms []string
+	for _, form := range []string{url.QueryEscape(secret), url.PathEscape(secret)} {
+		forms = append(forms, form, percentEscape.ReplaceAllStringFunc(form, strings.ToLower))
+	}
+	for _, html := range []bool{true, false} {
+		once := jsonEscaped(secret, html)
+		for _, form := range []string{secret, once, jsonEscaped(once, html)} {
+			forms = append(forms, form, strings.ReplaceAll(form, "/", `\/`))
+		}
+	}
+	return forms
+}
+
+// jsonEscaped is value as written between the quotes of a JSON string. Encoders
+// differ in whether they escape <, > and &.
+func jsonEscaped(value string, html bool) string {
+	var b strings.Builder
+	encoder := json.NewEncoder(&b)
+	encoder.SetEscapeHTML(html)
+	_ = encoder.Encode(value) // A string always encodes.
+	return strings.TrimSuffix(strings.TrimPrefix(b.String(), `"`), "\"\n")
+}
+
+// oauthRefusal is GitHub's refusal of a token request. Only the log gets its
+// answer.
+type oauthRefusal struct {
+	status int
+	text   string
+}
+
+func (e *oauthRefusal) Error() string { return e.text }
+
+func (e *oauthRefusal) PublicReason() string {
+	return fmt.Sprintf("GitHub refused the sign-in (HTTP %d); sign in again", e.status)
+}
+
+func (m *Manager) doOAuthTokenRequest(req *http.Request, operation string, secrets ...string) (oauthTokens, error) {
 	resp, err := m.http.Do(req)
 	if err != nil {
 		return oauthTokens{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// Another success status may carry the tokens themselves.
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return oauthTokens{}, fmt.Errorf("github oauth %s returned %d", operation, resp.StatusCode)
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return oauthTokens{}, fmt.Errorf("github oauth %s returned %d: %s", operation, resp.StatusCode, strings.TrimSpace(string(msg)))
+		text := redactSecrets(strings.TrimSpace(string(msg)), secrets)
+		// Cut after redacting, so that no part of a secret is left at the end.
+		if len(text) > 512 {
+			text = text[:512]
+		}
+		return oauthTokens{}, &oauthRefusal{resp.StatusCode, fmt.Sprintf("github oauth %s returned %d: %s", operation, resp.StatusCode, text)}
 	}
 	var out oauthTokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return oauthTokens{}, err
+	if err := decodeAnswer(resp.Body, maxTokenAnswerBytes, &out); err != nil {
+		return oauthTokens{}, fmt.Errorf("github oauth %s: %w", operation, err)
 	}
 	if out.Error != "" {
-		return oauthTokens{}, fmt.Errorf("github oauth: %s: %s", out.Error, out.Description)
+		return oauthTokens{}, fmt.Errorf("github oauth: %s: %s", redactSecrets(out.Error, secrets), redactSecrets(out.Description, secrets))
 	}
 	if strings.TrimSpace(out.AccessToken) == "" {
 		return oauthTokens{}, errors.New("github oauth returned an empty access token")
@@ -1001,7 +1113,9 @@ func (m *Manager) installations(ctx context.Context, token string) ([]Installati
 			Installations []struct {
 				ID          int64             `json:"id"`
 				Permissions map[string]string `json:"permissions"`
+				SuspendedAt string            `json:"suspended_at"`
 				Account     struct {
+					ID    int64  `json:"id"`
 					Login string `json:"login"`
 					Type  string `json:"type"`
 				} `json:"account"`
@@ -1018,6 +1132,9 @@ func (m *Manager) installations(ctx context.Context, token string) ([]Installati
 					AccountType:       item.Account.Type,
 					ActionsPermission: item.Permissions["actions"],
 					PermissionsKnown:  item.Permissions != nil,
+					accountID:         item.Account.ID,
+					membersPermission: item.Permissions["members"],
+					suspended:         item.SuspendedAt != "",
 				})
 			}
 		}
@@ -1076,10 +1193,26 @@ type githubAPIError struct {
 	RateRemaining       string
 	RateReset           string
 	RetryAfter          string
+	// SSORequired means the organization enforces SAML single sign-on and this
+	// token was not authorized for it.
+	SSORequired bool
 }
 
 func (e *githubAPIError) Error() string {
 	return fmt.Sprintf("github api returned %d: %s", e.StatusCode, e.Message)
+}
+
+// PublicReason leaves out GitHub's own message.
+func (e *githubAPIError) PublicReason() string {
+	switch {
+	case e.StatusCode == http.StatusUnauthorized:
+		return "GitHub no longer accepts this sign-in (HTTP 401); sign in again"
+	case e.rateLimited():
+		return fmt.Sprintf("GitHub is rate limiting RunnerHub (HTTP %d); try again later", e.StatusCode)
+	case e.StatusCode == http.StatusForbidden || e.StatusCode == http.StatusNotFound:
+		return fmt.Sprintf("GitHub denied access (HTTP %d); check the GitHub App's installation and permissions", e.StatusCode)
+	}
+	return fmt.Sprintf("GitHub returned HTTP %d; try again later", e.StatusCode)
 }
 
 // Keep only bounded, printable permission names and levels. This header is
@@ -1148,9 +1281,26 @@ func (m *Manager) apiGETCtx(ctx context.Context, token, path string, out any) er
 			RateRemaining:       resp.Header.Get("X-RateLimit-Remaining"),
 			RateReset:           resp.Header.Get("X-RateLimit-Reset"),
 			RetryAfter:          resp.Header.Get("Retry-After"),
+			SSORequired:         strings.HasPrefix(strings.TrimSpace(resp.Header.Get("X-GitHub-SSO")), "required"),
 		}
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return decodeAnswer(resp.Body, maxAPIAnswerBytes, out)
+}
+
+const (
+	maxTokenAnswerBytes = 64 << 10
+	// maxAPIAnswerBytes leaves ample room for a full page of repositories or jobs.
+	maxAPIAnswerBytes = 32 << 20
+)
+
+// decodeAnswer decodes GitHub's JSON answer, but reads no more than limit bytes.
+func decodeAnswer(body io.Reader, limit int64, out any) error {
+	limited := &io.LimitedReader{R: body, N: limit + 1}
+	err := json.NewDecoder(limited).Decode(out)
+	if limited.N <= 0 {
+		return fmt.Errorf("GitHub's answer is longer than %d bytes", limit)
+	}
+	return err
 }
 
 func (s session) usable(sid string, now time.Time) bool {

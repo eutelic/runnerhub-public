@@ -101,7 +101,7 @@ func deregistrationDue(w *core.Worker) time.Time {
 func (r *Reconciler) releaseUnassigned(ctx context.Context, releaser store.LostHostWorkerReleaser, w *core.Worker, host core.Host) error {
 	// Saved before asking: if GitHub's answer can't be saved, not even a restart
 	// makes this worker releasable again.
-	claimed, err := r.claimGitHubDeregistration(ctx, w, r.Now(), true)
+	claimed, err := r.claimGitHubDeregistration(ctx, w, r.Now(), true, githubDeregistrationMaxDelay)
 	if err != nil || claimed == nil {
 		return err
 	}

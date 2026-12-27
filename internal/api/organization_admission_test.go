@@ -107,12 +107,13 @@ func TestOrganizationPreflightRestartDrainAndRollback(t *testing.T) {
 	}
 	p.HostSelector = map[string]string{"os": "linux"}
 	p.Image = "custom"
+	p.AdmissionWeight = 3
 	if err := db.UpsertPool(ctx, p); err != nil {
 		t.Fatal(err)
 	}
 	orgRequest(t, svc, orgRoute, strings.Replace(orgEnable, `"enabled":true`, `"maxConcurrency":4,"enabled":true`, 1), 202)
 	p, err = db.GetPool(ctx, p.ID)
-	if err != nil || p.MaxConcurrency != 4 || p.HostSelector["os"] != "linux" || p.Image != "custom" {
+	if err != nil || p.MaxConcurrency != 4 || p.HostSelector["os"] != "linux" || p.Image != "custom" || p.AdmissionWeight != 3 {
 		t.Fatalf("update %+v %v", p, err)
 	}
 	worker := core.Worker{ID: "busy", PoolID: p.ID, Scope: p.Scope, Repository: "acme/app", State: core.WorkerBusy}
@@ -210,7 +211,11 @@ func TestOrganizationAdmissionRechecksGroupAndPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 		orgConfigs(t, svc, 0)
-		orgRequest(t, svc, route, orgJIT(t, ""), 403)
+		want := 403
+		if bad.ScaleSetDisabled {
+			want = 409 // The listener may have asked for admission before the disable.
+		}
+		orgRequest(t, svc, route, orgJIT(t, ""), want)
 		orgRequest(t, svc, "/api/v1/pools/pool-org/scale-admission", `{"target":1}`, 403)
 	}
 	if err := db.UpsertPool(t.Context(), p); err != nil {

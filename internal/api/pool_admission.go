@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 )
 
@@ -20,6 +21,8 @@ const admissionDemandTTL = 3 * time.Minute
 type admissionIntent struct {
 	scheduler.AdmissionDemand
 	expires time.Time
+	// admitted counts the workers started in the current turn.
+	admitted int
 }
 
 type scaleAdmissionResponse struct {
@@ -82,7 +85,7 @@ func (s *Service) scaleAdmission(w http.ResponseWriter, r *http.Request) {
 	}
 	out := scaleAdmissionResponse{Enabled: s.AdmissionFairness}
 	if err := s.requireAdmissionOpen(ctx); err != nil {
-		out.Reasons = []string{truncate(err.Error())}
+		out.Reasons = []string{truncate(publicerr.Reason("scale admission for pool "+poolID, err))}
 		writeJSON(w, 200, out)
 		return
 	}
@@ -93,9 +96,16 @@ func (s *Service) scaleAdmission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
+	if err := s.requireAcceptedRunner(ctx, pool, now); err != nil {
+		// It must not hold a turn that a pool with a working image could use.
+		delete(s.admissionIntents, poolID)
+		out.Reasons = []string{truncate(err.Error())}
+		writeJSON(w, 200, out)
+		return
+	}
 	if in.Warm {
 		if _, err := s.selectWarmHost(ctx, pool, now); err != nil {
-			out.Reasons = []string{truncate(err.Error())}
+			out.Reasons = []string{truncate(publicerr.Reason("scale admission for pool "+poolID, err))}
 		} else {
 			out.Verified, out.Healthy = bound, true
 		}
@@ -153,7 +163,7 @@ func (s *Service) recordAdmissionIntent(poolID string, target int, now time.Time
 	}
 	intent := s.admissionIntents[poolID]
 	if !now.Before(intent.expires) {
-		intent.WaitingSince = now
+		intent.WaitingSince, intent.admitted = now, 0
 	}
 	intent.Target = target
 	intent.expires = now.Add(admissionDemandTTL)
@@ -179,9 +189,17 @@ func (s *Service) liveAdmissionDemand(now time.Time) map[string]scheduler.Admiss
 	return live
 }
 
-func (s *Service) advanceAdmissionTurn(poolID string, now time.Time) {
-	if intent, ok := s.admissionIntents[poolID]; ok {
-		intent.WaitingSince = now
-		s.admissionIntents[poolID] = intent
+// advanceAdmissionTurn counts a committed worker. The pool keeps its place
+// until its turn is used up, then moves to the back. Every turn is finite, so
+// a weight cannot starve another pool.
+func (s *Service) advanceAdmissionTurn(pool core.RunnerPool, now time.Time) {
+	intent, ok := s.admissionIntents[pool.ID]
+	if !ok {
+		return
 	}
+	intent.admitted++
+	if !s.AdmissionFairness || intent.admitted >= pool.AdmissionTurnSize() {
+		intent.WaitingSince, intent.admitted = now, 0
+	}
+	s.admissionIntents[pool.ID] = intent
 }

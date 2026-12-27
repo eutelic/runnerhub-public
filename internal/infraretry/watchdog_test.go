@@ -16,6 +16,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
+	"github.com/eutelic/runnerhub/internal/store/storetest"
 )
 
 type step struct {
@@ -62,7 +63,7 @@ func (g *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(k, v)
 		}
 		w.WriteHeader(code)
-		fmt.Fprint(w, `{"message":"no"}`)
+		fmt.Fprint(w, `{"message":"from 10.9.8.7 at /run/private"}`)
 	}
 	switch {
 	case r.Method == http.MethodPost && strings.HasPrefix(path, "jobs/") && strings.HasSuffix(path, "/rerun"):
@@ -309,12 +310,25 @@ func (r *rig) events() []core.AuditEvent {
 	return got
 }
 
-// wantLast checks the newest audit event.
+// answerPrivately refuses with text that viewers must not see.
+func answerPrivately(w http.ResponseWriter, status int) {
+	w.WriteHeader(status)
+	fmt.Fprint(w, `{"message":"from 10.9.8.7 at /run/private"}`)
+}
+
+// wantLast checks the newest audit event, and that none shows a raw answer.
 func (r *rig) wantLast(result, text string) {
 	r.Helper()
 	got := r.events()
 	if len(got) == 0 || got[0].Result != result || !strings.Contains(got[0].SafeDetail, text) {
 		r.Fatalf("want last event %s mentioning %q, got %+v", result, text, got)
+	}
+	all, err := r.db.ListInfraRetries(context.Background())
+	r.must(err)
+	for _, private := range []string{"10.9.8.7", "/run/private", "127.0.0.1"} {
+		if shown := fmt.Sprintf("%+v %+v", got, all); strings.Contains(shown, private) {
+			r.Errorf("%q leaked: %s", private, shown)
+		}
 	}
 }
 
@@ -658,6 +672,42 @@ func TestInspectionsWithoutHeartbeatsAreNotSilence(t *testing.T) {
 		crash(r)
 		r.wantLast("skipped", "nothing proves that the worker was already gone")
 	})
+	// The agent cannot say anything about the worker, but it is alive.
+	t.Run("failed inspections", func(t *testing.T) {
+		r := newRig(t)
+		r.setHost(core.HostOffline, r.t0)
+		for range 10 {
+			r.now = r.now.Add(20 * time.Second)
+			r.edit(func(w *core.Worker) { w.AgentHeardAt = r.now })
+			r.tick(10 * time.Second)
+			if got := r.records(store.InfraRetryLoss); len(got) != 0 {
+				t.Fatalf("records %+v", got)
+			}
+		}
+	})
+	t.Run("failed inspection after the loss was recorded", func(t *testing.T) {
+		r := newRig(t)
+		r.goOffline()
+		r.edit(func(w *core.Worker) { w.AgentHeardAt = r.now })
+		r.githubFails()
+		for range 20 {
+			r.tick(30 * time.Second)
+			r.wantPosts(0)
+		}
+		r.wantLast("skipped", "")
+	})
+	t.Run("of another worker on the host", func(t *testing.T) {
+		r := newRig(t)
+		r.goOffline()
+		r.must(r.db.UpsertWorker(t.Context(), core.Worker{ID: "w2", HostID: "h", State: core.WorkerBusy, AgentHeardAt: r.now}))
+		r.must(r.db.UpsertWorker(t.Context(), core.Worker{ID: "w3", HostID: "other", State: core.WorkerBusy, AgentHeardAt: r.now.Add(time.Hour)}))
+		r.githubFails()
+		for range 20 {
+			r.tick(30 * time.Second)
+			r.wantPosts(0)
+		}
+		r.wantLast("skipped", "")
+	})
 	t.Run("until the host went silent", func(t *testing.T) {
 		r := newRig(t)
 		r.now = r.now.Add(30 * time.Second)
@@ -701,6 +751,31 @@ func TestRepeatedDelaysAreReported(t *testing.T) {
 	r.suspend(resetNoteInterval)
 	if got := r.events(); len(got) != 2 {
 		t.Fatalf("events %+v, want two", got)
+	}
+}
+
+func TestClockSetBackIsNotReportedAsADelay(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gaps []time.Duration
+		want string
+	}{
+		"delays": {[]time.Duration{time.Minute, time.Minute, time.Minute, time.Minute, time.Minute}, "the last 5 scans were each delayed by more than 45s"},
+		"clock":  {[]time.Duration{-time.Second, -time.Hour, -time.Second, -time.Second, -time.Second}, "the system clock was set back before each of the last 5 scans"},
+		"both":   {[]time.Duration{time.Minute, -time.Second, time.Minute, -time.Second, time.Minute}, "of the last 5 scans, 2 followed a system clock that was set back"},
+		// An earlier streak that ended leaves nothing behind.
+		"clock, then delays": {[]time.Duration{-time.Second, 0, time.Minute, time.Minute, time.Minute, time.Minute, time.Minute}, "the last 5 scans were each delayed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.tick(0)
+			for _, gap := range tc.gaps {
+				r.suspend(gap)
+			}
+			if got := r.events(); len(got) != 1 {
+				t.Fatalf("events %+v, want one", got)
+			}
+			r.wantLast("delayed", tc.want)
+		})
 	}
 }
 
@@ -1090,9 +1165,9 @@ func TestRefusedRerunIsFinal(t *testing.T) {
 	r.goOffline()
 	r.tick(8 * time.Minute)
 	r.githubFails()
-	r.gh.onRerun = func(w http.ResponseWriter) { w.WriteHeader(http.StatusConflict) }
+	r.gh.onRerun = func(w http.ResponseWriter) { answerPrivately(w, http.StatusConflict) }
 	r.tick(3 * time.Minute)
-	r.wantLast("rejected", "GitHub refused the re-run")
+	r.wantLast("rejected", "GitHub refused the re-run: the run may be too old to re-run, or still active (HTTP 409)")
 	r.restart()
 	r.tick(time.Hour)
 	r.wantPosts(1)
@@ -1103,7 +1178,7 @@ func TestUnknownOutcomeIsNeverRepeated(t *testing.T) {
 	r.goOffline()
 	r.tick(8 * time.Minute)
 	r.githubFails()
-	r.gh.onRerun = func(w http.ResponseWriter) { w.WriteHeader(http.StatusBadGateway) }
+	r.gh.onRerun = func(w http.ResponseWriter) { answerPrivately(w, http.StatusBadGateway) }
 	r.tick(3 * time.Minute)
 	r.wantLast("unknown", "may have happened")
 	r.restart()
@@ -1203,19 +1278,22 @@ func TestHourlyLimits(t *testing.T) {
 	for name, tc := range map[string]struct {
 		repo   string
 		count  int
+		ahead  int // years that the clock was ahead when these were recorded
 		reason string
 	}{
-		"repository": {"o/r", hourlyPerRepository, "limit for this repository"},
-		"fleet":      {"o/other", hourlyFleet, "limit for all repositories"},
+		"repository":  {"o/r", hourlyPerRepository, 0, "limit for this repository"},
+		"fleet":       {"o/other", hourlyFleet, 0, "limit for all repositories"},
+		"wrong clock": {"o/r", hourlyPerRepository, 1, "limit for this repository"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
 			r.goOffline()
 			r.tick(8 * time.Minute)
 			r.githubFails()
+			at := r.now.AddDate(tc.ahead, 0, 0)
 			for i := range tc.count {
 				ok, err := r.db.ClaimInfraRetry(t.Context(), store.InfraRetry{ID: fmt.Sprintf("run/%s/%d", tc.repo, 100+i), Kind: store.InfraRetryRerun,
-					State: stateRequested, Repo: tc.repo, RunID: int64(100 + i), CreatedAt: r.now, UpdatedAt: r.now})
+					State: stateRequested, Repo: tc.repo, RunID: int64(100 + i), CreatedAt: at, UpdatedAt: at})
 				if err != nil || !ok {
 					t.Fatal(ok, err)
 				}
@@ -1224,6 +1302,12 @@ func TestHourlyLimits(t *testing.T) {
 			r.tick(3 * time.Minute)
 			r.wantPosts(0)
 			r.wantLast("waiting", tc.reason)
+			r.restart()
+			for _, a := range r.records(store.InfraRetryRerun) {
+				if a.UpdatedAt.After(r.now) {
+					t.Fatalf("%s still has a date in the future, so it would count again: %s", a.ID, a.UpdatedAt)
+				}
+			}
 			r.tick(time.Hour)
 			r.wantPosts(1)
 		})
@@ -1258,10 +1342,72 @@ func TestRecordsExpire(t *testing.T) {
 	r.goOffline()
 	r.edit(func(w *core.Worker) { w.State, w.JobResult = core.WorkerDeleted, "failed" })
 	r.now = r.now.Add(retention + time.Hour)
+	for _, left := range []int{1, 0} {
+		r.must(r.w.Once(t.Context()))
+		if got := r.records(store.InfraRetryLoss); len(got) != left {
+			t.Fatalf("want %d records, got %+v", left, got)
+		}
+		storetest.Listened(t, r.db, r.now, store.CleanupListening)
+	}
+}
+
+// The clock was behind when the record's right date was corrected. Once it is
+// right again, the record looks a year old but is not.
+func TestClockBehindDoesNotExpireRecords(t *testing.T) {
+	r := newRig(t)
+	r.repos = nil
+	r.restart()
+	r.goOffline()
+	r.edit(func(w *core.Worker) { w.State, w.JobResult = core.WorkerDeleted, "failed" })
 	r.must(r.w.Once(t.Context()))
-	if got := r.records(store.InfraRetryLoss); len(got) != 0 {
+	written := r.now
+	r.now = written.AddDate(-1, 0, 0)
+	storetest.Listened(t, r.db, r.now, store.CleanupListening)
+	r.must(r.w.Once(t.Context()))
+	for _, step := range []struct {
+		after time.Duration
+		left  int
+	}{{24 * time.Hour, 1}, {retention + time.Hour, 0}} {
+		r.now = written.Add(step.after)
+		storetest.Listened(t, r.db, r.now, store.CleanupListening)
+		r.must(r.w.Once(t.Context()))
+		if got := r.records(store.InfraRetryLoss); len(got) != step.left {
+			t.Fatalf("after %s: want %d records, got %+v", step.after, step.left, got)
+		}
+	}
+}
+
+// A clock that jumps ahead and back must not make RunnerHub forget its re-run.
+func TestClockJumpCannotCauseASecondRerun(t *testing.T) {
+	r := newRig(t)
+	r.goOffline()
+	r.tick(8 * time.Minute)
+	r.githubFails()
+	r.tick(3 * time.Minute)
+	r.wantPosts(1)
+
+	right := r.now
+	r.now = r.now.AddDate(1, 0, 0)
+	r.must(r.w.Once(t.Context()))
+	storetest.Listened(t, r.db, r.now, 0)
+	r.now = r.now.Add(5 * time.Hour)
+	storetest.Listened(t, r.db, r.now, 5*time.Hour)
+	r.must(r.w.Once(t.Context()))
+	r.now = right.Add(time.Minute)
+	r.must(r.w.Once(t.Context()))
+	if got := r.records(store.InfraRetryRerun); len(got) != 1 {
 		t.Fatalf("records %+v", got)
 	}
+
+	// The attempt RunnerHub started also loses its host.
+	r.setHost(core.HostOnline, r.now)
+	r.must(r.db.UpsertWorker(t.Context(), core.Worker{ID: "w2", HostID: "h", PoolID: "p", RunnerName: "runner-2", State: core.WorkerBusy,
+		Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: "o", Repository: "r"}, WorkflowRunID: 7, JobName: "build", CreatedAt: r.now, StartedAt: r.now}))
+	r.tick(time.Minute)
+	r.setHost(core.HostOffline, r.now)
+	r.tick(2 * time.Minute)
+	r.wantLast("skipped", "already used this run's one automatic re-run")
+	r.wantPosts(1)
 }
 
 func TestParseConfig(t *testing.T) {
@@ -1280,5 +1426,42 @@ func TestParseConfig(t *testing.T) {
 		if _, err := parse(bad[0], bad[1]); err == nil || !strings.Contains(err.Error(), "RUNNERHUB_INFRA_RETRY") {
 			t.Errorf("%v: %v", bad, err)
 		}
+	}
+}
+
+func TestRetryRecordsExpireBeforeWorkers(t *testing.T) {
+	if retention >= store.MinHistoryRetention || lossWindow >= store.MinHistoryRetention {
+		t.Fatal("workers may be deleted while retries still read them")
+	}
+}
+
+// A host only sleeps without workers, so its silence loses no job: not while it
+// sleeps, not while it wakes, and not once it is back.
+func TestSleepingHostIsNotLost(t *testing.T) {
+	r := newRig(t)
+	r.edit(func(w *core.Worker) { w.State, w.CompletedAt, w.AgentHeardAt = core.WorkerDeleted, r.now, r.now })
+	host := core.Host{ID: "h", Name: "h", State: core.HostOffline, LastSeenAt: r.t0, Sleep: &core.SleepRequest{RequestedAt: r.t0, AcceptedAt: r.t0}}
+	scan := func(step string) {
+		t.Helper()
+		r.must(r.db.UpsertHost(t.Context(), host))
+		r.tick(5 * time.Minute)
+		if got := r.records(store.InfraRetryLoss); len(got) != 0 {
+			t.Fatalf("%s: records %+v", step, got)
+		}
+	}
+	scan("asleep")
+	host.WakeAttempt = &core.WakeAttempt{RequestedAt: r.now, SentAt: r.now, Deadline: r.now.Add(10 * time.Minute)}
+	scan("waking")
+	host.WakeAttempt, host.Sleep, host.State, host.LastSeenAt = nil, nil, core.HostOnline, r.now
+	scan("awake")
+
+	// The job that woke it is lost if the host then really goes away.
+	started := r.now
+	r.must(r.db.UpsertWorker(t.Context(), core.Worker{ID: "w2", HostID: "h", RunnerName: "runner-2", State: core.WorkerBusy,
+		Repository: "o/r", WorkflowRunID: 7, CreatedAt: started, StartedAt: started, UpdatedAt: started}))
+	r.setHost(core.HostOffline, started)
+	r.tick(5 * time.Minute)
+	if got := r.records(store.InfraRetryLoss); len(got) != 1 || got[0].WorkerID != "w2" {
+		t.Fatalf("records %+v, want the loss of w2", got)
 	}
 }

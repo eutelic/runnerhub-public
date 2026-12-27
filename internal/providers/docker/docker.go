@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/hostinfo"
@@ -80,7 +81,11 @@ type Config struct {
 	BudgetContainers bool
 	// EgressDNS lists the IPv4 resolvers of internet-only workers, which cannot
 	// reach a resolver on the LAN (RUNNERHUB_EGRESS_DNS).
-	EgressDNS      []string
+	EgressDNS []string
+	// IsolateWorkers gives every open worker a bridge network of its own, so
+	// that jobs cannot reach each other's containers
+	// (RUNNERHUB_DOCKER_ISOLATE_WORKERS).
+	IsolateWorkers bool
 	RegistryMirror RegistryMirrorConfig
 }
 
@@ -92,6 +97,7 @@ type Provider struct {
 	egress        *egressState
 	resourceAudit *resourceAuditCache
 	mirror        registryMirrorState
+	networksSwept atomic.Int64 // when unused worker networks were last removed
 	// Overridden by tests of the job diagnostics path.
 	stream       streamFunc
 	redactJobLog func(raw string, known []string) (string, bool, error)
@@ -146,9 +152,13 @@ func newWithRunner(cfg Config, r CommandRunner) (*Provider, error) {
 		return nil, err
 	}
 	a := map[string]struct{}{}
+	allowed := make([]string, 0, len(cfg.AllowedImages))
 	for _, i := range cfg.AllowedImages {
+		i = images.ReplaceRetired(i)
+		allowed = append(allowed, i)
 		a[i] = struct{}{}
 	}
+	cfg.AllowedImages = allowed
 	return &Provider{cfg: cfg, run: r, allowed: a, aggregate: newAggregateState(), egress: newEgressState(cfg.StateDir), stream: streamCommand, redactJobLog: redactJobLog}, nil
 }
 
@@ -158,6 +168,7 @@ func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, err
 	}
 	p.retryDinDStartupCleanup(ctx)
 	p.maintainRegistryMirror(ctx)
+	p.sweepWorkerNetworks(ctx)
 	isolationModes := []core.IsolationMode{core.IsolationContainerTrusted}
 	features := map[string]bool{
 		"ephemeral":        true,
@@ -194,6 +205,9 @@ func (p *Provider) Capabilities(ctx context.Context) (provider.Capabilities, err
 		if p.cfg.RegistryMirror.Enabled {
 			labels["docker.registry-mirror"], _ = p.registryMirrorStatus()
 		}
+	}
+	if reason := p.networksExhausted(); reason != "" && p.cfg.IsolateWorkers {
+		labels[core.WorkerNetworkUnavailableTag] = reason
 	}
 	egress := p.egressCapability()
 	if egress.supported {
@@ -305,6 +319,16 @@ func (p *Provider) workerStateDir(stateWorker string) string {
 	return filepath.Join(p.cfg.StateDir, "workers", stateWorker)
 }
 
+// CountLocalWorkers counts the containers of any RunnerHub worker on this Docker
+// daemon, running or not.
+func (p *Provider) CountLocalWorkers(ctx context.Context) (int, error) {
+	out, err := p.run.Run(ctx, p.cfg.DockerBinary, "ps", "-a", "--filter", "label=io.runnerhub.worker", "--format", "{{.ID}}")
+	if err != nil {
+		return 0, err
+	}
+	return len(strings.Fields(out)), nil
+}
+
 func (p *Provider) Create(ctx context.Context, s provider.WorkerSpec) (provider.WorkerHandle, error) {
 	if err := requireSupported(s); err != nil {
 		return provider.WorkerHandle{}, err
@@ -381,6 +405,8 @@ func (p *Provider) createWorker(ctx context.Context, s provider.WorkerSpec, secr
 	if s.Image == "" {
 		s.Image = images.DefaultRunnerImage
 	}
+	// A control plane that hasn't been updated yet still asks for the old image.
+	s.Image = images.ReplaceRetired(s.Image)
 	if err := p.Validate(ctx, s); err != nil {
 		return "", err
 	}
@@ -532,6 +558,10 @@ func (p *Provider) createDinDWorker(ctx context.Context, s provider.WorkerSpec, 
 	if err != nil {
 		return "", err
 	}
+	dns, err := p.dindDNSArgs(ctx, s)
+	if err != nil {
+		return "", err
+	}
 	name := workerContainerName(s.WorkerID)
 	mirror := p.registryMirrorForWorker(ctx, s, secretDir)
 	runnerArgs := append(p.runnerArgs(s, name, jitPath), mirror.runner...)
@@ -605,7 +635,7 @@ exit 1`
 		"--host=unix://"+dindSocketPath,
 		"--group="+runnerDockerGroup,
 	)
-	dindArgs = append(dindArgs, p.dindDNSArgs(s)...)
+	dindArgs = append(dindArgs, dns...)
 	dindArgs = append(dindArgs, mirror.daemon...)
 	dindArgs = append(dindArgs, "--registry-mirror=https://mirror.gcr.io")
 	dindID, err := p.startDinDContainer(ctx, startup, dindName, "dind", runnerID, dindArgs)
@@ -807,6 +837,11 @@ func (p *Provider) Inspect(ctx context.Context, h provider.WorkerHandle) (provid
 		return provider.WorkerState{State: core.WorkerReady, SafeDetail: "container running", Usage: usage}, nil
 	}
 	code := state.ExitCode
+	// The start script exits 0 after GitHub refused the runner's version, so only
+	// the runner's own output shows it. That text is not kept.
+	if version, refused := core.DetectDeprecatedRunner(p.runnerOutput(ctx, h.ProviderID)); refused {
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: core.DeprecatedRunnerDetail(version), Usage: aggregateUsage}, nil
+	}
 	detail := "container exited"
 	if state.OOMKilled || aggregateOOM {
 		detail += "; OOM killed"
@@ -1102,7 +1137,7 @@ func (p *Provider) deleteIncompleteWorker(ctx context.Context, workerID string) 
 // still has to be removed: then Delete needs the record.
 func (p *Provider) discardWorkerState(ctx context.Context, secretDir string) {
 	if err := p.releaseEgress(ctx, secretDir); err != nil {
-		log.Printf("docker: internet-only egress cleanup pending: %s", sanitizeDiagnostics(err.Error()))
+		log.Printf("docker: worker network cleanup pending: %s", sanitizeDiagnostics(err.Error()))
 		return
 	}
 	_ = os.RemoveAll(secretDir)

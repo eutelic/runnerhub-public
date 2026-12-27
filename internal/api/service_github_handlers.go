@@ -2,21 +2,59 @@ package api
 
 import (
 	"errors"
+	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/githubauth"
 	"net/http"
 	"strings"
 )
 
+// visitorAccess says who the API takes a visitor for and what they may do.
+type visitorAccess struct {
+	Via  auth.Method `json:"via"`
+	User string      `json:"user"`
+	Role string      `json:"role"`
+	// Owner is true for an admin who is not there through an access grant.
+	// Managing access grants also needs the owner's GitHub session.
+	Owner bool `json:"owner"`
+}
+
+// accessOf answers with the credential API requests use, which can differ from
+// the GitHub session, or nil for a visitor the API refuses.
+func (s *Service) accessOf(r *http.Request) *visitorAccess {
+	if s.Auth == nil {
+		return nil
+	}
+	p, via, err := s.Auth.Identify(r)
+	if err != nil {
+		return nil
+	}
+	return &visitorAccess{Via: via, User: firstNonEmpty(p.DisplayName, p.Name), Role: p.Role.Name(), Owner: p.CanActAsOwner()}
+}
+
+// GET /auth/github/status tells the dashboard who is looking. Anyone can ask,
+// so a visitor without access learns only which way to sign in is offered.
 func (s *Service) githubAuthStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	access := s.accessOf(r)
 	if s.GitHubAuth == nil {
 		out := map[string]any{"enabled": false}
+		if access != nil {
+			out["access"], out["ownerOnlyEnrollment"] = access, s.OwnerOnlyEnrollment
+		}
 		if s.GitHubAppSetup != nil {
 			out["setupUrl"] = "/setup/github-app"
 		}
 		writeJSON(w, 200, out)
 		return
 	}
-	writeJSON(w, 200, s.GitHubAuth.Status(r))
+	status := s.GitHubAuth.Status(r)
+	writeJSON(w, 200, struct {
+		githubauth.Status
+		// OwnerOnlyEnrollment lets the dashboard explain why someone who is
+		// not the owner cannot add machines.
+		OwnerOnlyEnrollment bool           `json:"ownerOnlyEnrollment,omitempty"`
+		Access              *visitorAccess `json:"access,omitempty"`
+	}{status, (status.Authenticated || access != nil) && s.OwnerOnlyEnrollment, access})
 }
 func (s *Service) githubLogin(w http.ResponseWriter, r *http.Request) {
 	if s.GitHubAuth == nil {

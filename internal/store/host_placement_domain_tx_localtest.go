@@ -40,6 +40,11 @@ func (s *SQLite) PlacementSnapshot(context.Context) ([]core.Host, []core.Worker,
 	for i := range hosts {
 		hosts[i] = s.withAvailability(hosts[i])
 	}
+	recent := make([]core.Worker, 0, len(s.workers))
+	for _, w := range s.workers {
+		recent = append(recent, w)
+	}
+	core.HoldRefusedRunners(hosts, recent, s.clock())
 	return hosts, workers, nil
 }
 

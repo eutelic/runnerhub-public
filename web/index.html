@@ -27,6 +27,7 @@
     </div>
   </header>
 
+  <div id="sign-in-check" class="data-warning hidden" role="status"></div>
   <main class="dashboard-shell">
     <nav class="page-nav" aria-label="Dashboard sections">
       <a href="#overview-section" data-page="overview">Overview</a>
@@ -88,7 +89,7 @@
         </div>
         <div id="github-queue-summary" aria-live="polite">Not checked. Zero active runners does not mean the GitHub queue is empty.</div>
       </div>
-      <div id="active-runners"></div>
+      <div id="active-runners"><div class="empty">Loading runners…</div></div>
       <div class="muted small workers-note">Step progress counts completed workflow steps, not elapsed time or an estimated percent of total job duration.</div>
 
     </section>
@@ -111,7 +112,7 @@
             <option value="archived">Archived</option>
           </select>
         </label>
-        <div id="hosts"></div>
+        <div id="hosts"><div class="empty">Loading hosts…</div></div>
         <div id="machine-bootstrap-status" class="machine-bootstrap-status" role="status" aria-live="polite"></div>
         <details class="host-operations"><summary>Recent enrollment operations</summary>
           <div id="machine-operations" class="machine-operations" aria-live="off"></div>
@@ -148,6 +149,7 @@
             <label class="check-row"><input id="machine-allow-privileged" type="checkbox"> Allow isolated Docker/publisher runners on this machine</label>
             <div id="machine-duplicate-warning" class="resource-note warn" role="status" aria-live="polite"></div>
             <div id="machine-mode-help" class="resource-note muted">SSH is used only for setup. If sudo needs a password, RunnerHub uses the sudo password above or falls back to the SSH password. Publisher support enables privileged per-job Docker-in-Docker sidecars, not host Docker socket access inside workflow jobs. After enrollment, the machine connects outbound to RunnerHub and stores its own rotating credential.</div>
+            <div id="machine-owner-only" class="data-warning hidden">Only the owner of this RunnerHub can add machines.</div>
             <button id="add-machine">Add machine</button>
           </div>
         </details>
@@ -161,8 +163,8 @@
           </div>
           <span class="muted small">Connected runner pools</span>
         </div>
-        <p class="muted small">Warm runners can start jobs sooner. Each unused ephemeral runner reserves CPU, memory and disk, including any Docker sidecar. Start with one on a busy pool. Set minimum idle to zero to disable the reserve.</p>
-        <div id="pools"></div>
+        <p class="muted small">Warm runners can start jobs sooner. Each unused ephemeral runner reserves CPU, memory and disk, including any Docker sidecar. Start with one on a busy pool. Set minimum idle to zero to disable the reserve. An adaptive maximum lets RunnerHub choose the number from recent jobs.</p>
+        <div id="pools"><div class="empty">Loading pools…</div></div>
       </section>
     </div>
 
@@ -298,17 +300,31 @@
           <div class="resource-grid">
             <label>GitHub organization<select id="org-pool-account"></select></label>
             <label>Runner group<select id="org-pool-group" disabled><option value="">Choose an organization first</option></select></label>
-            <label>Workload class<select id="org-pool-isolation"><option value="container-trusted">Shared standard</option><option value="container-dind">Restricted shared publisher (privileged Docker)</option></select></label>
+            <label>Workload class<select id="org-pool-isolation"><option value="">Keep current (new pool: shared standard)</option><option value="container-trusted">Shared standard</option><option value="container-dind">Restricted shared publisher (privileged Docker)</option></select></label>
             <label>Scale-set label<input id="org-pool-name" value="runnerhub-org" maxlength="63"></label>
-            <label>Max concurrent runners<input id="org-pool-concurrency" type="number" min="1" max="500" value="2"></label>
+            <label>Max concurrent runners<input id="org-pool-concurrency" type="number" min="1" max="500" placeholder="Keep current (new pool: 2)"></label>
           </div>
           <label>Authorized private repositories<select id="org-pool-repositories" multiple size="6"></select></label>
           <div class="resource-note muted">For a shared publisher pool, GitHub runner-group access must stay limited to the selected private repositories, and RunnerHub must have privileged workers enabled with a compatible Docker host.</div>
-          <label>Allowed workflows (optional, comma-separated full refs)<input id="org-pool-workflows" placeholder="acme/app/.github/workflows/ci.yml@main"></label>
+          <label>Allowed workflows (optional, comma-separated full refs; blank keeps the list of an existing pool)<input id="org-pool-workflows" placeholder="acme/app/.github/workflows/ci.yml@main"></label>
+          <div class="resource-note muted">This form cannot remove a workflow limit. To remove it, send <code>"allowedWorkflows": []</code> to the shared pool API, and lift the limit on the GitHub runner group too.</div>
           <div id="org-pool-egress"></div>
           <button type="button" id="org-pool-save">Create / update shared pool</button>
           <div id="org-pool-status" class="status-message" aria-live="polite"></div>
           <div id="org-pool-existing" class="profile-list"></div>
+          <h4>Move repositories between dedicated pools and this shared pool</h4>
+          <p class="resource-note">Uses the organization, label and repositories selected above. A preview shows every change first. Running jobs finish where they are, and workflows and GitHub runner groups are never changed. On GitHub, the runner group must list exactly the shared pool's repositories.</p>
+          <div class="actions">
+            <button type="button" class="secondary" id="org-pool-migrate-shared">Preview move to shared pool</button>
+            <button type="button" class="secondary" id="org-pool-migrate-dedicated">Preview move back to dedicated pools</button>
+          </div>
+          <div id="org-pool-migration" aria-live="polite"></div>
+          <h4>Shared pool demand and wait times</h4>
+          <div class="actions">
+            <label>Window<select id="org-pool-usage-window"><option value="7d">7 days</option><option value="30d">30 days</option></select></label>
+            <button type="button" class="secondary" id="org-pool-usage-load">Load demand and wait times</button>
+          </div>
+          <div id="org-pool-usage" aria-live="polite"></div>
         </div>
       </details>
       <div class="repo-toolbar" role="search">
@@ -365,6 +381,7 @@
         <button id="access-add" type="submit">Add access</button>
       </form>
       <div class="resource-note muted">Organizations and teams need the GitHub App installed there with the organization permission <strong>Members: read</strong>. Membership is checked again at least every 15 minutes.</div>
+      <div id="access-hosts" aria-live="off"></div>
     </section>
 
     <section id="ci-efficiency-section" class="card" data-page-view="activity">
@@ -394,11 +411,11 @@
         <div>
           <div class="section-kicker">Recent history</div>
           <h2>Runner activity</h2>
-          <div class="muted small">Active runners and the most recent jobs. Full worker history is kept in Diagnostics.</div>
+          <div class="muted small">Active runners and the most recent jobs. Search all jobs under Worker history below.</div>
         </div>
         <div id="worker-summary" class="summary-pill subtle"></div>
       </div>
-      <div id="workers"></div>
+      <div id="workers"><div class="empty">Loading runner activity…</div></div>
     </section>
 
     <section id="worker-history-section" class="card" data-page-view="activity">
@@ -410,6 +427,7 @@
         </div>
         <a href="/diagnostics.html" class="button secondary compact">Investigate run</a>
       </div>
+      <p id="history-retention" class="muted small">Finished records are kept until an admin sets RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane. The TrueNAS catalog app has no field for it. Deleting them can't be undone, so make a backup first.</p>
       <form id="history-filter-form" class="history-filters">
         <label>Repository <input id="history-repo" placeholder="owner/repository" autocomplete="off"></label>
         <label>Status <select id="history-state">
@@ -450,7 +468,7 @@
           <input id="owner" aria-label="Repository owner" placeholder="owner">
           <input id="repo" aria-label="Repository name" placeholder="repo">
           <input id="labels" aria-label="Runner labels" placeholder="linux-small">
-          <input id="image" aria-label="Runner image" value="ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4">
+          <input id="image" aria-label="Runner image" value="ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f">
           <select id="isolation" aria-label="Isolation mode">
             <option value="container-trusted">Container (no Docker actions)</option>
             <option value="container-dind">Container + private Docker daemon</option>

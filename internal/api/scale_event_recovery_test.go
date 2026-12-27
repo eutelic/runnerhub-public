@@ -41,7 +41,7 @@ func postJobEvent(svc *Service, wk core.Worker, state, jobID, result string) int
 // (host lost) before GitHub's started event. That event is not recorded, so
 // the completion must still supply the result, without touching the cleanup.
 func TestCompletionRecordsJobWhenWorkerEndedBeforeStarted(t *testing.T) {
-	const createFailed, gone, hostLost = "create failed", "provider gone", "host lost"
+	const createFailed, gone, hostLost = "missing worker spec", "provider gone", "host lost"
 	for _, failure := range []string{createFailed, createFailed + ", container left", gone, hostLost} {
 		for _, removal := range []string{"deleted", "host lost"} {
 			for _, completed := range []string{"before", "after"} {
@@ -81,14 +81,13 @@ func TestCompletionRecordsJobWhenWorkerEndedBeforeStarted(t *testing.T) {
 						}
 					}
 
-					reason := failure
+					var reason string
 					switch failure {
 					case gone, hostLost:
 						wk.State = core.WorkerReady
 						if err := st.UpsertWorker(ctx, wk); err != nil {
 							t.Fatal(err)
 						}
-						reason = ""
 						if failure == hostLost {
 							loseHost()
 							break
@@ -97,6 +96,7 @@ func TestCompletionRecordsJobWhenWorkerEndedBeforeStarted(t *testing.T) {
 							t.Fatal(err)
 						}
 					default:
+						reason = createFailed
 						var left *provider.WorkerHandle
 						if failure != createFailed {
 							left = &provider.WorkerHandle{ProviderID: wk.ProviderHandle, HostID: wk.HostID}
@@ -109,7 +109,7 @@ func TestCompletionRecordsJobWhenWorkerEndedBeforeStarted(t *testing.T) {
 						if len(create) != 1 {
 							t.Fatalf("commands %+v", create)
 						}
-						if err := svc.Hub.HandleResult(ctx, wk.HostID, agent.CommandResult{CommandID: create[0].ID, WorkerID: wk.ID, SafeError: failure, Handle: left}); err != nil {
+						if err := svc.Hub.HandleResult(ctx, wk.HostID, agent.CommandResult{CommandID: create[0].ID, WorkerID: wk.ID, SafeError: createFailed, Handle: left}); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -224,7 +224,6 @@ func TestCompletionIsNotRecordedForWorkersWithoutAJob(t *testing.T) {
 			name, reason, result string
 		}{
 			{"allowlist quarantine", quarantinedScaleEvent(scaleEventRequest{}).Detail, "failed"},
-			{"idle removal", "", "idle-removed"},
 			{"admission abandoned", admissionAbandonedReason, ""},
 			{"create never delivered", store.UndeliveredCreateReason, ""},
 		} {

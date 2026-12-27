@@ -1,9 +1,120 @@
 # Public-repository / untrusted PR execution gate
 
-**Public execution remains blocked.** RunnerHub can stage a disabled untrusted
-organization pool. No current provider can start a worker for it.
-Keep `eutelic/sample-app-public` on GitHub-hosted runners until this
-entire gate is satisfied.
+**Public repositories are not supported. Use GitHub-hosted runners for them**
+(`runs-on: ubuntu-latest`); standard GitHub-hosted runners are free for public
+repositories. There is no plan to change this. The rest of this document says
+why, what happens if a connected repository becomes public, and what a safe
+version would need.
+
+RunnerHub can stage a disabled untrusted organization pool. No current provider
+can start a worker for it.
+
+## Why "trusted events only" is not enough
+
+It is tempting to allow a public repository but run only pushes and pull requests
+from its own members. RunnerHub cannot enforce that:
+
+- GitHub gives a job to any idle runner whose labels match. RunnerHub learns
+  which job it was only after GitHub has assigned it, so a check of the event or
+  the actor comes too late.
+- A pull request from a fork can change the workflow file. It can use the
+  RunnerHub label and drop an `if:` condition that was meant to keep it out.
+- GitHub's approval for outside contributors is a setting that anyone with admin
+  access can loosen. By default it asks only for some contributors, and one
+  approved change is enough to run code.
+- Same-repository events are not all trusted either: `pull_request_target`,
+  `workflow_run` and `issue_comment` workflows can check out or run code from a
+  fork.
+
+## When a connected repository becomes public
+
+New runners are refused as soon as GitHub reports the change. RunnerHub also
+checks the pools it already has, without the listener or an open dashboard:
+
+- A pool with registered runners is checked every minute, any other connected
+  pool every 10 minutes. At most four pools are checked per 15-second pass, so
+  with many pools a check can come later.
+- If GitHub says that the repository is public, RunnerHub removes the pool's idle
+  runners from GitHub, including warm, manually started and still starting ones,
+  and then stops them. At most eight are removed per pass, and the pools take
+  turns. A removal that fails is tried again after 30 seconds, then after longer
+  waits of up to 2 minutes. If GitHub limits the rate, RunnerHub waits as long as
+  GitHub asks before it removes more runners of that owner.
+- For an organization pool the same happens if GitHub says that its runner group
+  allows public repositories or includes one, or that an allowlisted repository
+  is public, whichever repositories the group is open to.
+- A runner group that is only wider among **private** repositories or workflows
+  gets 15 minutes, because you change the group on GitHub before you change the
+  pool. This is a group that includes a repository or workflow that the pool does
+  not allow, or that is not limited to selected repositories or, for a pool with
+  a workflow list, to selected workflows. New runners are refused at once, and a
+  warning asks you to update the pool or correct the group. If GitHub still
+  reports the same extra access after 15 minutes, the alert becomes critical and
+  the idle runners are removed, after those of pools with public access. A
+  removal that fails is tried again after waits of up to 30 minutes. The
+  15 minutes start again when RunnerHub restarts. An error or an unclear answer
+  neither starts nor finishes them. Public access ends them at once.
+- A group that allows less than the pool only blocks new runners.
+- A runner that has a job is not stopped. It takes no other job afterwards,
+  because runners are ephemeral.
+- A critical `runners_exposed` alert says what GitHub reported and names the
+  runners that still have a job. Cancel their runs on GitHub if you do not trust
+  them. Public access always raises its own alert, also if you acknowledged one
+  about a wider group, which then closes. The alert closes once GitHub no longer
+  reports more access than the pool allows. A repository that is private again
+  gets new runners without further action. If a further repository of the pool
+  becomes public, the alert is announced again and an acknowledgment ends. Each
+  repository is announced once per alert.
+- A repository that was renamed is recognized by the ID that RunnerHub saved for
+  it. If GitHub leads from the old name to that repository and it is public, this
+  counts as public access, and its idle runners are removed under the new name.
+  Without a saved ID the answer is unclear.
+  An organization pool that lists the old name keeps an open alert even after the
+  repository is private again. Select the repository in the pool under its new
+  name to settle it.
+- If another repository has taken the old name, RunnerHub cannot tell whether the
+  saved one is public. The answer is unclear, so an open alert stays, but no new
+  one is raised. Connect the pool again to settle it.
+- If GitHub does not answer, limits the rate, or gives an unclear answer, nothing
+  is removed. New runners stay refused meanwhile. A repository with the
+  enterprise visibility "internal" counts as unclear. A pool without a clear
+  answer is checked every minute at most. There is one exception: if GitHub clearly reports public access and
+  only another part of the same check fails or is unclear, RunnerHub acts on the
+  public access.
+- If the GitHub App cannot see a repository that an organization pool allows, for
+  example because it was deleted, RunnerHub cannot tell whether it is public. That
+  makes every answer about the pool unclear, so the 15 minutes do not end. A
+  `pool_repository_not_found` warning names the pool and the repository after
+  five minutes. Remove the repository from the pool, correct its name, or give
+  the App access to it.
+
+**Runners left under a pool's old scope are not checked.** If you point a pool at
+another repository or organization, runners that it registered before stay
+registered there, and RunnerHub does not look at that repository or organization
+any more. They are neither removed nor reported if it becomes public. Remove them
+on GitHub when you change the scope.
+
+For a public repository this closes the gap within about a minute, not at once.
+A job that GitHub assigns in between runs with the access of a trusted job.
+Before you make a repository public, disable its pools and delete the runners it
+still has on GitHub under **Settings → Actions → Runners**.
+
+This was tested with a simulated GitHub, not by making a real repository public.
+
+## Fork pull requests in private repositories
+
+A private repository can also run workflows from fork pull requests, if this was
+turned on in its settings under **Actions → General**. Everyone who can fork the
+repository can then run code on your machines. The onboarding check and the pool
+list warn about it. RunnerHub reads the setting once an hour and needs the GitHub
+App's repository permission **Administration: read**, which is part of the
+read and write access it uses to register repository runners. Without it, they say
+"not checked". The warning never blocks anything.
+
+## What a safe version would need
+
+The sections below describe the untrusted staging pools that exist today and
+what would have to be built and proven before one of them may run anything.
 
 ## Assignment is a security boundary
 
@@ -84,10 +195,11 @@ label to a workflow accepting arbitrary fork commits.
   controller refuses discovery and JIT, the scheduler reports zero compatible
   hosts and every provider rejects untrusted commands, even with the host tag.
 
-Visibility checks cannot revoke credentials already issued or isolate jobs
-already assigned. Drain and deregister runners and stop listeners before
-changing repository visibility or runner-group policy. Live revocation,
-delayed command delivery, guest isolation and rollback still need proof.
+Visibility checks cannot isolate jobs already assigned. Drain and deregister
+runners and stop listeners before changing repository visibility or runner-group
+policy. Idle runners are removed as described
+[above](#when-a-connected-repository-becomes-public). Delayed command delivery,
+guest isolation and rollback still need proof.
 
 ## Required implementation proof
 

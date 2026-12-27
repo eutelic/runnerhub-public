@@ -35,6 +35,13 @@ func hasVerifiedQueueStart(w core.Worker) bool {
 		!w.GitHubStartedAt.Before(w.QueuedAt) && !w.GitHubStartedAt.After(w.StartedAt)
 }
 
+// hasEstimatedQueueStart reports whether queueStart is only an estimate. It is
+// the earliest possible start, so a queue time from it would be too short.
+// Queue figures count such a job as started but do not use it as a sample.
+func hasEstimatedQueueStart(w core.Worker) bool {
+	return w.StartedAtEstimated && !hasVerifiedQueueStart(w)
+}
+
 func summarizeRecentPoolQueue(poolID string, workers []core.Worker, now time.Time) poolQueueEvidence {
 	now = now.UTC()
 	start := now.Add(-poolQueueWindow)
@@ -47,7 +54,7 @@ func summarizeRecentPoolQueue(poolID string, workers []core.Worker, now time.Tim
 			continue
 		}
 		result.StartedJobs++
-		if worker.QueuedAt.IsZero() || worker.QueuedAt.After(started) {
+		if worker.QueuedAt.IsZero() || worker.QueuedAt.After(started) || hasEstimatedQueueStart(worker) {
 			continue
 		}
 		// A measured zero delay is legitimate. Timestamp absence and negative

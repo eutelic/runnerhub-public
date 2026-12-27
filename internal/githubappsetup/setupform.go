@@ -22,6 +22,7 @@ type formState struct {
 	adminKey bool
 	account  string
 	org      string
+	members  bool
 }
 
 // authorizeStart checks the setup link or, as a fallback, the admin key. It
@@ -69,6 +70,22 @@ func parseAccount(form url.Values) (org, problem string) {
 	return org, ""
 }
 
+// parseMembers reports whether the user asked for the organization permission
+// Members: read. Only an organization App can use it: a personal App is private
+// and cannot be installed on an organization.
+func parseMembers(form url.Values, org string) (members bool, problem string) {
+	switch form.Get("members") {
+	case "":
+		return false, ""
+	case "read":
+		if org == "" {
+			return false, "Reading organization members only works with an organization App. Clear that choice, or choose “An organization”."
+		}
+		return true, ""
+	}
+	return false, "Choose whether RunnerHub may read the organization's members."
+}
+
 func (m *Manager) form(w http.ResponseWriter, s formState) {
 	status := http.StatusOK
 	msg := ""
@@ -76,9 +93,12 @@ func (m *Manager) form(w http.ResponseWriter, s formState) {
 		status = http.StatusBadRequest
 		msg = `<p class="error" role="alert">` + htmlEscape(s.problem) + `</p>`
 	}
-	open, personal, organization := "", " checked", ""
+	open, personal, organization, members := "", " checked", "", ""
 	if s.adminKey {
 		open = " open"
+	}
+	if s.members {
+		members = " checked"
 	}
 	if s.account == accountOrganization {
 		personal, organization = "", " checked"
@@ -115,6 +135,9 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
     <div id="org-field"><label>Organization name
       <input id="org" name="org" value="`+htmlEscape(s.org)+`" pattern="[A-Za-z0-9\-]{1,39}">
       <small>Only for an organization App.</small>
+    </label>
+    <label class="choice"><input type="checkbox" id="members" name="members" value="read"`+members+`>Let RunnerHub read the organization's members
+      <small>Only needed if you want to let everyone in the organization or one of its teams sign in to RunnerHub. You can also add this later on GitHub.</small>
     </label></div>
   </fieldset>
   <button type="submit">Create GitHub App</button>
@@ -122,7 +145,7 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
 <p class="muted">GitHub will send you back here; RunnerHub then restarts and you can sign in.</p>
 <script>
 (function(){
-  var get=function(id){return document.getElementById(id)},token=get('setup-token'),org=get('org');
+  var get=function(id){return document.getElementById(id)},token=get('setup-token'),org=get('org'),members=get('members');
   function readLink(){
     if(location.hash.indexOf('#token=')===0){
       token.value=location.hash.slice(7);
@@ -133,7 +156,7 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
   }
   function showOrg(){
     var on=get('organization').checked;
-    get('org-field').hidden=!on;org.disabled=!on;org.required=on;
+    get('org-field').hidden=!on;org.disabled=members.disabled=!on;org.required=on;
   }
   readLink();showOrg();
   addEventListener('hashchange',readLink);

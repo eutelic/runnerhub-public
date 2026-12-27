@@ -315,8 +315,22 @@ var ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$`)
 
 var orgPattern = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 
-// Manifest returns the App manifest RunnerHub asks GitHub to create.
-func (m *Manager) Manifest(name string) map[string]any {
+// Manifest returns the App manifest RunnerHub asks GitHub to create. members
+// adds the organization permission Members: read, which sign-in grants for
+// organizations and teams need.
+func (m *Manager) Manifest(name string, members bool) map[string]any {
+	permissions := map[string]string{
+		"administration": "write",
+		"actions":        "read",
+		"pull_requests":  "read",
+		"metadata":       "read",
+		// Needed for organization runner groups and org-level scale
+		// sets; ignored when the App is installed on a personal account.
+		"organization_self_hosted_runners": "write",
+	}
+	if members {
+		permissions["members"] = "read"
+	}
 	return map[string]any{
 		"name":          name,
 		"url":           m.cfg.PublicURL,
@@ -326,19 +340,11 @@ func (m *Manager) Manifest(name string) map[string]any {
 		"setup_url":     m.cfg.PublicURL + "/auth/github/setup",
 		// Return to RunnerHub after the App is installed or its repository
 		// selection changes, so newly granted repositories appear.
-		"setup_on_update": true,
-		"public":          false,
-		"hook_attributes": map[string]any{"url": m.cfg.PublicURL + "/webhooks/github", "active": false},
-		"default_permissions": map[string]string{
-			"administration": "write",
-			"actions":        "read",
-			"pull_requests":  "read",
-			"metadata":       "read",
-			// Needed for organization runner groups and org-level scale
-			// sets; ignored when the App is installed on a personal account.
-			"organization_self_hosted_runners": "write",
-		},
-		"default_events": []string{},
+		"setup_on_update":     true,
+		"public":              false,
+		"hook_attributes":     map[string]any{"url": m.cfg.PublicURL + "/webhooks/github", "active": false},
+		"default_permissions": permissions,
+		"default_events":      []string{},
 	}
 }
 
@@ -383,7 +389,7 @@ func (m *Manager) start(w http.ResponseWriter, r *http.Request) {
 		m.form(w, formState{problem: "Could not read the form."})
 		return
 	}
-	state := formState{account: r.PostForm.Get("account"), org: strings.TrimSpace(r.PostForm.Get("org"))}
+	state := formState{account: r.PostForm.Get("account"), org: strings.TrimSpace(r.PostForm.Get("org")), members: r.PostForm.Get("members") != ""}
 	link, problem := m.authorizeStart(r.PostForm)
 	if problem != "" {
 		state.adminKey = r.PostForm.Get("admin_key") != ""
@@ -397,8 +403,12 @@ func (m *Manager) start(w http.ResponseWriter, r *http.Request) {
 		state.adminKey = true
 	}
 	org, problem := parseAccount(r.PostForm)
+	var members bool
 	if problem == "" {
-		problem = m.beginSetup(w, org, link)
+		members, problem = parseMembers(r.PostForm, org)
+	}
+	if problem == "" {
+		problem = m.beginSetup(w, org, link, members)
 	}
 	if problem != "" {
 		state.problem = problem
@@ -408,7 +418,7 @@ func (m *Manager) start(w http.ResponseWriter, r *http.Request) {
 
 // beginSetup records a pending setup and sends the browser to GitHub. It
 // writes nothing if it returns a problem.
-func (m *Manager) beginSetup(w http.ResponseWriter, org, link string) (problem string) {
+func (m *Manager) beginSetup(w http.ResponseWriter, org, link string, members bool) (problem string) {
 	if m.saveInProgress() {
 		return "Another setup is saving a GitHub App right now. Wait a minute, then reload."
 	}
@@ -439,7 +449,7 @@ func (m *Manager) beginSetup(w http.ResponseWriter, org, link string) (problem s
 	m.pending[state] = pendingSetup{expires: m.cfg.Now().Add(stateTTL), org: org, link: link, browser: browser}
 	m.mu.Unlock()
 
-	manifest, err := json.Marshal(m.Manifest("RunnerHub " + suffix))
+	manifest, err := json.Marshal(m.Manifest("RunnerHub "+suffix, members))
 	if err != nil {
 		return "Could not build the App manifest."
 	}

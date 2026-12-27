@@ -41,7 +41,7 @@ func (s *Service) sessionRefreshes(ctx context.Context) (map[string]string, erro
 		return nil, err
 	}
 	out := map[string]string{}
-	for _, a := range actions { // oldest first
+	for _, a := range actions { // in the order they were requested
 		if a.Kind == store.StuckJobRefresh {
 			out[a.PoolID] = a.ID
 		}

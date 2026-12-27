@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/fleet"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 )
@@ -183,6 +185,7 @@ type mcpJobDiagnosticsResponse struct {
 	CreatedAt           time.Time        `json:"createdAt,omitzero"`
 	QueuedAt            time.Time        `json:"queuedAt,omitzero"`
 	StartedAt           time.Time        `json:"startedAt,omitzero"`
+	StartedAtEstimated  bool             `json:"startedAtEstimated,omitempty"`
 	CompletedAt         time.Time        `json:"completedAt,omitzero"`
 	FailedAt            time.Time        `json:"failedAt,omitzero"`
 	ProviderExitCode    *int             `json:"providerExitCode,omitempty"`
@@ -222,7 +225,7 @@ func (s *Service) mcpJobDiagnostics(w http.ResponseWriter, r *http.Request) {
 		WorkerID: worker.ID, WorkerState: worker.State, PoolID: worker.PoolID, HostID: worker.HostID,
 		Repository: safeMCPText(repository, 200), WorkflowRunID: worker.WorkflowRunID,
 		WorkflowRunAttempt: worker.WorkflowRunAttempt, JobID: safeMCPText(worker.JobID, 64),
-		CreatedAt: worker.CreatedAt, QueuedAt: worker.QueuedAt, StartedAt: worker.StartedAt,
+		CreatedAt: worker.CreatedAt, QueuedAt: worker.QueuedAt, StartedAt: worker.StartedAt, StartedAtEstimated: worker.StartedAtEstimated,
 		CompletedAt: worker.CompletedAt, FailedAt: worker.FailedAt,
 		ProviderExitCode: worker.ProviderExitCode, ProviderOOMKilled: worker.ProviderOOMKilled,
 		StartupEvidence: workerStartupEvidence(worker), DiagnosticExcerpt: workerDiagnosticExcerpt(worker),
@@ -281,6 +284,7 @@ type mcpHostWorkerEvidence struct {
 	CreatedAt           time.Time        `json:"createdAt,omitzero"`
 	FailedAt            time.Time        `json:"failedAt,omitzero"`
 	StartedAt           time.Time        `json:"startedAt,omitzero"`
+	StartedAtEstimated  bool             `json:"startedAtEstimated,omitempty"`
 	OOMKilled           bool             `json:"oomKilled,omitempty"`
 	ExitCode            *int             `json:"exitCode,omitempty"`
 	DiagnosticsRetained bool             `json:"diagnosticsRetained"`
@@ -344,7 +348,7 @@ func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(fit, func(i, j int) bool { return fit[i].PoolID < fit[j].PoolID })
 	// The placement snapshot omits deleted workers; history keeps them so
 	// retained failure, OOM and startup evidence stays visible.
-	history, err := s.Store.ListWorkers(r.Context())
+	history, err := s.listHostHistory(r.Context(), hostID)
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("could not read host worker history"))
 		return
@@ -369,7 +373,7 @@ func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 		}
 		recent = append(recent, mcpHostWorkerEvidence{
 			WorkerID: worker.ID, State: worker.State, PoolID: worker.PoolID, Repository: safeMCPText(repository, 200),
-			CreatedAt: worker.CreatedAt, FailedAt: worker.FailedAt, StartedAt: worker.StartedAt,
+			CreatedAt: worker.CreatedAt, FailedAt: worker.FailedAt, StartedAt: worker.StartedAt, StartedAtEstimated: worker.StartedAtEstimated,
 			OOMKilled: worker.ProviderOOMKilled, ExitCode: worker.ProviderExitCode,
 			DiagnosticsRetained: worker.ProviderDiagnostics != "", StartupEvidence: workerStartupEvidence(worker),
 		})
@@ -388,7 +392,7 @@ func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 		response.LiveProbe = &probe
 	} else {
 		response.LiveStatus = "unavailable"
-		response.LiveError = safeMCPText(err.Error(), 200)
+		response.LiveError = safeMCPText(publicerr.Reason("host diagnostics for "+host.ID, err), 200)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, response)
@@ -466,6 +470,12 @@ func (s *Service) mcpValidatePool(w http.ResponseWriter, r *http.Request) {
 	configErr := core.ValidateRunnerPoolUpdate(pool, pool)
 	now := time.Now().UTC()
 	health := fleet.PoolHealth(pool, hosts, workers, now)
+	refusals, err := s.runnerRefusals(r.Context(), now)
+	if err != nil {
+		problem(w, http.StatusInternalServerError, errors.New("could not read recent workers"))
+		return
+	}
+	applyRunnerRefusal(pool, refusals, &health, nil, now)
 	accounting := scheduler.SummarizeHosts(hosts, workers)
 	compatibility := make([]mcpPoolHostValidation, 0, len(hosts))
 	for _, host := range hosts {
@@ -537,6 +547,20 @@ func poolHostCapabilityReason(pool core.RunnerPool, host core.Host, capability s
 	return ""
 }
 
+// mcpHostHistoryWorkers is how many workers, the last ones saved, the ten shown
+// are chosen from. Those are ordered by event time, which can be later than the
+// save. So a worker with a recent event is missed if 100 others were saved after
+// it. Finding it would need another index or reading all of the host's workers.
+const mcpHostHistoryWorkers = 100
+
+func (s *Service) listHostHistory(ctx context.Context, hostID string) ([]core.Worker, error) {
+	if indexed, ok := s.Store.(store.HostHistoryReader); ok {
+		return indexed.ListRecentHostWorkers(ctx, hostID, mcpHostHistoryWorkers)
+	}
+	// Compatibility for non-SQLite implementations of Store.
+	return s.Store.ListWorkers(ctx)
+}
+
 func mcpWorkerHistoryTime(worker core.Worker) time.Time {
 	latest := time.Time{}
 	for _, candidate := range []time.Time{worker.FailedAt, worker.CompletedAt, worker.StartedAt, worker.QueuedAt, worker.UpdatedAt, worker.CreatedAt} {
@@ -548,7 +572,7 @@ func mcpWorkerHistoryTime(worker core.Worker) time.Time {
 }
 
 func safeMCPText(value string, maxRunes int) string {
-	value = strings.TrimSpace(value)
+	value = publicerr.Redact(strings.TrimSpace(value))
 	value = mcpAuthorizationPattern.ReplaceAllString(value, "${1}[redacted]")
 	value = mcpBearerPattern.ReplaceAllString(value, "${1}[redacted]")
 	value = mcpCredentialPattern.ReplaceAllString(value, "${1}[redacted]")
@@ -567,15 +591,23 @@ func workerDiagnosticExcerpt(worker core.Worker) string {
 	if !worker.StartedAt.IsZero() || strings.TrimSpace(worker.ProviderDiagnostics) == "" {
 		return ""
 	}
-	lines := strings.Split(strings.ReplaceAll(worker.ProviderDiagnostics, "\x00", ""), "\n")
-	safeLines := make([]string, 0, len(lines))
-	for _, line := range lines {
+	lines := strings.Split(publicerr.StripColor(strings.ReplaceAll(worker.ProviderDiagnostics, "\x00", "")), "\n")
+	started := slices.IndexFunc(lines, func(line string) bool {
 		lower := strings.ToLower(line)
-		if strings.Contains(lower, "running job:") || strings.Contains(lower, "runner.worker") || strings.Contains(lower, "job execution started") {
-			safeLines = append(safeLines, "[job output omitted]")
-			break
-		}
-		safeLines = append(safeLines, safeMCPText(line, 250))
+		return strings.Contains(lower, "running job:") || strings.Contains(lower, "runner.worker") || strings.Contains(lower, "job execution started")
+	})
+	if started >= 0 {
+		lines = lines[:started]
+	}
+	// A key has several lines, so redact before splitting, but never past the
+	// start of the job: that could hide the line that marks it.
+	lines = strings.Split(publicerr.Redact(strings.Join(lines, "\n")), "\n")
+	safeLines := make([]string, 0, len(lines)+1)
+	for _, line := range lines {
+		safeLines = append(safeLines, safeMCPText(publicerr.Mask(line), 250))
+	}
+	if started >= 0 {
+		safeLines = append(safeLines, "[job output omitted]")
 	}
 	if len(safeLines) > 8 {
 		safeLines = safeLines[len(safeLines)-8:]

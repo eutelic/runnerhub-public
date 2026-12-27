@@ -397,6 +397,9 @@ type poolHealthResponse struct {
 	AdmissionFairness bool     `json:"admissionFairness"`
 	WarmAllowed       *bool    `json:"warmAllowed"`
 	MaxIdleAgeSeconds int      `json:"maxIdleAgeSeconds"`
+	// WarmTarget is the adaptive reserve right now. Without it the configured
+	// minimum applies.
+	WarmTarget *int `json:"warmTarget"`
 	// OutdatedEgressWorkers were created under a looser network profile.
 	OutdatedEgressWorkers []string `json:"outdatedEgressWorkers"`
 	// RetireRunners are idle runners on hosts that take no new work now.
@@ -426,6 +429,7 @@ func isRunnerHubConflict(err error) bool {
 type scaleSetRunnerClient interface {
 	GenerateJitRunnerConfig(context.Context, *scaleset.RunnerScaleSetJitRunnerSetting, int) (*scaleset.RunnerScaleSetJitRunnerConfig, error)
 	GetRunner(context.Context, int) (*scaleset.RunnerReference, error)
+	GetRunnerByName(context.Context, string) (*scaleset.RunnerReference, error)
 	RemoveRunner(context.Context, int64) error
 }
 
@@ -631,6 +635,14 @@ type scaler struct {
 	// When each idle runner's removal was last attempted, as a running number.
 	removalTried map[int64]int
 	removalTries int
+
+	nextLostLookup time.Time
+	lastLostLookup string // The path of the note tried last.
+
+	// When this listener first learned that a runner was gone, and when GitHub
+	// last had no message waiting. See idleUntilGone.
+	goneSince     map[int64]time.Time
+	lastEmptyPoll time.Time
 }
 
 func (s *scaler) count() int {
@@ -668,6 +680,7 @@ func (s *scaler) syncWorkers(workers []workerResponse) {
 func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMessage) error {
 	s.jobStats.observe(message, time.Now())
 	if message == nil {
+		s.lastEmptyPoll = time.Now()
 		if s.hasAssignedStats {
 			if _, err := s.HandleDesiredRunnerCount(ctx, s.lastAssignedJobs); err != nil && ctx.Err() == nil {
 				// An empty poll has no acknowledgment to preserve. Keep the
@@ -846,6 +859,9 @@ func (s *scaler) HandleDesiredRunnerCount(ctx context.Context, count int) (int, 
 	minIdle := 0
 	if healthErr == nil && health.WarmAllowed != nil && *health.WarmAllowed {
 		minIdle = s.min
+		if health.WarmTarget != nil {
+			minIdle = min(minIdle, *health.WarmTarget)
+		}
 	}
 	target := desiredRunnerTarget(minIdle, s.max, count)
 	if s.count() >= assignedTarget {
@@ -902,7 +918,12 @@ func (s *scaler) provisionRunners(ctx, preflight context.Context, health poolHea
 		if err := preflight.Err(); err != nil {
 			return s.count(), err
 		}
-		name := s.runnerName(time.Now().UnixNano())
+		now := time.Now()
+		name := s.runnerName(now.UnixNano())
+		request, err := s.journal.noteRequest(name, now)
+		if err != nil {
+			return s.count(), fmt.Errorf("note runner request: %w", err)
+		}
 		jit, err := s.github.GenerateJitRunnerConfig(preflight, &scaleset.RunnerScaleSetJitRunnerSetting{Name: name}, s.scaleSetID)
 		if err != nil {
 			return s.count(), fmt.Errorf("generate jit: %w", err)
@@ -912,7 +933,7 @@ func (s *scaler) provisionRunners(ctx, preflight context.Context, health poolHea
 		}
 
 		runnerID := int64(jit.Runner.ID)
-		wr, err := s.admitRegistration(ctx, registration{Name: name, ID: runnerID}, jit.EncodedJITConfig, !warm && capacity.AdmissionFairness, warm)
+		wr, err := s.admitRegistration(ctx, registration{Name: name, ID: runnerID, request: request}, jit.EncodedJITConfig, !warm && capacity.AdmissionFairness, warm)
 		if err != nil {
 			if !errors.Is(err, errScaleAdmissionUnconfirmed) && isRunnerHubConflict(err) {
 				s.logger.Info("RunnerHub capacity changed before provisioning; cleaned generated GitHub runner and will retry", "pool", s.hub.poolID, "runner", name)
@@ -955,6 +976,7 @@ func (s *scaler) HandleJobStarted(ctx context.Context, info *scaleset.JobStarted
 	started := time.Now().UTC()
 	err := s.hub.event(ctx, scaleEvent{
 		RunnerName:      info.RunnerName,
+		GitHubRunnerID:  int64(info.RunnerID),
 		State:           "busy",
 		Repository:      repoName(info.OwnerName, info.RepositoryName),
 		WorkflowRef:     info.JobWorkflowRef,
@@ -1001,6 +1023,7 @@ func (s *scaler) HandleJobCompleted(ctx context.Context, info *scaleset.JobCompl
 	}
 	if err := s.hub.event(ctx, scaleEvent{
 		RunnerName:      info.RunnerName,
+		GitHubRunnerID:  int64(info.RunnerID),
 		State:           "completed",
 		Repository:      repoName(info.OwnerName, info.RepositoryName),
 		WorkflowRef:     info.JobWorkflowRef,
@@ -1326,6 +1349,9 @@ func main() {
 	}
 	if dynamic {
 		base, err := loadManagerConfig(ctx)
+		if errors.Is(err, context.Canceled) {
+			return // Stopped while waiting for a GitHub App.
+		}
 		if err != nil {
 			slog.Error("configuration", "error", err)
 			os.Exit(2)

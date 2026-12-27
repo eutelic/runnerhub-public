@@ -2,6 +2,7 @@ package pidfile
 
 import (
 	"errors"
+	"os"
 	"testing"
 	"time"
 )
@@ -28,5 +29,29 @@ func TestStableCommandBoundsRetriesAndPropagatesErrors(t *testing.T) {
 	want := errors.New("boom")
 	if _, err := stableCommand(func() (string, error) { return "env", want }, func(time.Duration) {}); !errors.Is(err, want) {
 		t.Fatalf("error not propagated: %v", err)
+	}
+}
+
+func TestAwaitIdentityOutlastsASlowExec(t *testing.T) {
+	calls := 0
+	got, err := awaitIdentity(func() (identity, error) {
+		if calls++; calls < 4 {
+			return identity{}, errIdentityUnavailable
+		}
+		return identity{PID: 7}, nil
+	}, time.Minute)
+	if err != nil || got.PID != 7 || calls != 4 {
+		t.Fatalf("got %+v, %v after %d snapshots", got, err, calls)
+	}
+}
+
+func TestAwaitIdentityIsBoundedAndPropagatesErrors(t *testing.T) {
+	calls := 0
+	unavailable := func() (identity, error) { calls++; return identity{}, errIdentityUnavailable }
+	if _, err := awaitIdentity(unavailable, 0); !errors.Is(err, errIdentityUnavailable) || calls != 1 {
+		t.Fatalf("got %v after %d snapshots", err, calls)
+	}
+	if _, err := awaitIdentity(func() (identity, error) { return identity{}, os.ErrProcessDone }, time.Minute); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("an exited child was not reported: %v", err)
 	}
 }

@@ -93,6 +93,10 @@ func (b *budgetDocker) Run(_ context.Context, _ string, a ...string) (string, er
 		return b.sidecarID + "\n", nil
 	case "logs":
 		return "", nil
+	case "network":
+		if a[1] == "ls" {
+			return "", nil
+		}
 	}
 	b.t.Fatalf("unexpected docker %v", a)
 	return "", nil

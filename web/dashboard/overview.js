@@ -122,6 +122,8 @@ function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress
   const allPools=Array.isArray(pools)?pools:[];
   const allWorkers=Array.isArray(workers)?workers:[];
   const progressByWorker=new Map((Array.isArray(progress)?progress:[]).map(p=>[p.workerId,p]));
+  // null means the list never loaded, which says nothing about any pool.
+  const listenersKnown=statuses!==null,runtimeKnown=runtimeHealth!==null;
   const listenerByPool=new Map((statuses||[]).map(s=>[s.poolId,s]));
   const runtimeByPool=new Map((runtimeHealth||[]).map(s=>[s.poolId,s]));
   const online=currentHosts.filter(h=>String(h.state||'').toLowerCase()==='online').length;
@@ -132,7 +134,8 @@ function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress
   const cards=[
     ['Hosts online',online+' / '+currentHosts.length,'Online compute machines','#compute-section'],
     ['Active runners',String(active.length),busy+' running jobs (GitHub queue separate)','#active-runners-section'],
-    ['Listeners ready',ready+' / '+connected.length,'Connected scale-set listeners','#compute-section'],
+    ['Listeners ready',(listenersKnown?ready:'—')+' / '+connected.length,
+      listenersKnown?'Connected scale-set listeners':'Listener status could not be loaded','#compute-section'],
     ['Runner capacity',String(connected.reduce((n,p)=>n+Math.max(0,Number(p.maxConcurrency)||0),0)),
       'Combined configured concurrency limit','#compute-section']
   ];
@@ -155,6 +158,8 @@ function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress
     notices.push(esc(down)+(down===1?' machine is':' machines are')+' not online; check <a href="#compute-section">Compute</a>.');
   }
   if(!connected.length)notices.push('No connected runner pools. Connect a private repository under <a href="#repositories-section">Repositories</a>.');
+  if(!listenersKnown)notices.push('Listener status could not be loaded.');
+  if(!runtimeKnown)notices.push('Runtime health could not be loaded.');
   for(const pool of connected){
     const name=repoName(pool)+' / '+(pool.scaleSetName||'runnerhub');
     const listener=listenerByPool.get(pool.id);
@@ -163,7 +168,8 @@ function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress
     const concurrencyBlocker=poolConcurrencyBlocker(pool,allWorkers,runtime);
     if(concurrencyBlocker)notices.push('<strong>'+esc(name)+'</strong>: '+esc(concurrencyBlocker)+' <a href="#active-runners-section">Review runners</a>.');
     if(publisherBlocker)notices.push('<strong>'+esc(name)+'</strong>: '+esc(publisherBlocker)+' <a href="#compute-section">Review hosts</a>.');
-    if(listener?.state!=='ready')notices.push('<strong>'+esc(name)+'</strong>: listener '+esc(listener?.state||'unknown')+(listener?.detail?' — '+esc(listener.detail):'')+'. <a href="/diagnostics.html">Inspect readiness</a>.');
+    if(listenersKnown&&listener?.state!=='ready')notices.push('<strong>'+esc(name)+'</strong>: listener '+esc(listener?.state||'unknown')+(listener?.detail?' — '+esc(listener.detail):'')+'. <a href="/diagnostics.html">Inspect readiness</a>.');
+    else if(!runtimeKnown)continue;
     else if(runtime?.state==='degraded'||runtime?.healthy===false)
       notices.push('<strong>'+esc(name)+'</strong>: runtime degraded. <a href="/diagnostics.html">Inspect failure</a>.');
     else if(!runtime||!['healthy','active'].includes(runtime.state))

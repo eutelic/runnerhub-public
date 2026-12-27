@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/provider"
 )
 
@@ -158,5 +159,24 @@ func TestCleanupValidatesAppBeforeMidclt(t *testing.T) {
 	}
 	if len(r.calls) != 1 {
 		t.Fatal("valid historical name rejected")
+	}
+}
+
+func TestCreateReplacesRetiredRunnerImage(t *testing.T) {
+	const retired = "ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4"
+	runner := &captureRunner{}
+	p, err := newWithRunner(Config{Root: t.TempDir(), AllowedImages: []string{retired}}, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Create(context.Background(), provider.WorkerSpec{
+		WorkerID: "worker-1", PoolID: "pool-1", RunnerName: "runner-1",
+		JITConfig: "secret", Image: retired, Isolation: core.IsolationContainerTrusted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(runner.calls[0], " ")
+	if !strings.Contains(got, images.DefaultRunnerImage) || strings.Contains(got, retired) {
+		t.Fatalf("retired image was used: %s", got)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -378,6 +379,70 @@ func TestReconcileDetectsEquivalentValidationAcrossDifferentCommitSHAs(t *testin
 	}
 }
 
+// Only GitHub's own success makes a job proof for a later one. The runner
+// listener reports it as "succeeded".
+func TestReconcileCertifiesOnlyExplicitSuccess(t *testing.T) {
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+	for result, want := range map[string]bool{
+		"succeeded": true, "success": true,
+		"completed": false, "": false, "failed": false, "failure": false, "canceled": false, "cancelled": false,
+	} {
+		t.Run("result "+result, func(t *testing.T) {
+			st := reconcileSameTreeRuns(t, "push", "push", func(_ *store.SQLite, workers []core.Worker) {
+				workers[0].JobResult = result
+				if !want {
+					workers[1].JobResult = "failed" // Leaves no certificate of its own.
+				}
+			})
+			second, err := st.GetWorker(t.Context(), "second-job")
+			if err != nil || second.ValidationKey == "" {
+				t.Fatalf("second job = %+v, %v", second, err)
+			}
+			certificate, err := st.GetCIValidationCertificate(t.Context(), "eutelic/runnerhub", second.ValidationKey)
+			if want && (err != nil || certificate.Result != "success") || !want && !errors.Is(err, store.ErrNotFound) {
+				t.Errorf("certificate = %+v, %v", certificate, err)
+			}
+			findings, err := st.ListCIFindings(t.Context(), "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := slices.ContainsFunc(findings, func(finding ciaudit.Finding) bool {
+				return finding.JobID == "second-job" && finding.DetectorID == "equivalent-validation"
+			})
+			if found != want {
+				t.Errorf("equivalent finding = %v, want %v: %+v", found, want, findings)
+			}
+		})
+	}
+}
+
+// A failed job was not equal to the one that passed, and an estimated start
+// would overstate the saved time.
+func TestReconcileReportsOnlyMeasuredSuccessAsAvoidable(t *testing.T) {
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		second func(*core.Worker)
+		want   bool
+	}{
+		"succeeded":       {func(w *core.Worker) { w.JobResult = "succeeded" }, true},
+		"failed":          {func(w *core.Worker) { w.JobResult = "failed" }, false},
+		"cancelled":       {func(w *core.Worker) { w.JobResult = "canceled" }, false},
+		"no result":       {func(w *core.Worker) { w.JobResult = "completed" }, false},
+		"estimated start": {func(w *core.Worker) { w.StartedAtEstimated = true }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := reconcileSameTreeRuns(t, "push", "push", func(_ *store.SQLite, workers []core.Worker) { tc.second(&workers[1]) })
+			findings, err := st.ListCIFindings(t.Context(), "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found := slices.ContainsFunc(findings, func(f ciaudit.Finding) bool { return f.DetectorID == "equivalent-validation" }); found != tc.want {
+				t.Errorf("equivalent finding = %v, want %v: %+v", found, tc.want, findings)
+			}
+		})
+	}
+}
+
 // A pull_request run tests a merge with its base, not the head tree, so it must
 // neither issue nor match a certificate, whichever run comes first.
 func TestReconcileDoesNotCompareRunsWithUnverifiedCheckout(t *testing.T) {
@@ -414,6 +479,44 @@ func TestReconcileDoesNotCompareRunsWithUnverifiedCheckout(t *testing.T) {
 				if finding.DetectorID == "equivalent-validation" {
 					t.Fatalf("unexpected finding: %+v", finding)
 				}
+			}
+		})
+	}
+}
+
+// The second job may have tested newer code of the named ref.
+func TestReconcileDoesNotReuseMovableCheckout(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 9, 23, 13, 0, 0, 0, time.UTC)
+	const checkout = "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803\n"
+	for _, tc := range []struct {
+		with     string
+		excluded string
+		findings int
+	}{
+		{"ref: release", validationExclusionMovableCheckout, 0},
+		{"repository: other/project", validationExclusionMovableCheckout, 0},
+		{"ref: d23441a48e516b6c34aea4fa41551a30e30af803", "", 1},
+	} {
+		t.Run(tc.with, func(t *testing.T) {
+			workflow := strings.Replace(sameTreeWorkflow, checkout, checkout+"        with:\n          "+tc.with+"\n", 1)
+			st := reconcileSameTreeWorkflow(t, workflow, "push", "push")
+			worker, err := st.GetWorker(ctx, "second-job")
+			if err != nil || worker.ValidationExclusionReason != tc.excluded || (worker.ValidationKey == "") != (tc.excluded != "") {
+				t.Fatalf("exclusion = %q, key = %q, err = %v", worker.ValidationExclusionReason, worker.ValidationKey, err)
+			}
+			findings, err := st.ListCIFindings(ctx, "eutelic/runnerhub", now.Add(-24*time.Hour), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			count := 0
+			for _, finding := range findings {
+				if finding.DetectorID == "equivalent-validation" {
+					count++
+				}
+			}
+			if count != tc.findings {
+				t.Fatalf("findings = %+v, want %d equivalent-validation", findings, tc.findings)
 			}
 		})
 	}
@@ -543,8 +646,27 @@ func TestChecksOutHeadTree(t *testing.T) {
 	}
 }
 
+const sameTreeWorkflow = `name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: runnerhub
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - run: go test ./...
+`
+
 // reconcileSameTreeRuns reconciles two runs of one job over the same head tree.
 func reconcileSameTreeRuns(t *testing.T, firstEvent, secondEvent string, seed ...func(*store.SQLite, []core.Worker)) *store.SQLite {
+	t.Helper()
+	return reconcileSameTreeWorkflow(t, sameTreeWorkflow, firstEvent, secondEvent, seed...)
+}
+
+func reconcileSameTreeWorkflow(t *testing.T, workflow, firstEvent, secondEvent string, seed ...func(*store.SQLite, []core.Worker)) *store.SQLite {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(":memory:")
@@ -587,19 +709,6 @@ func reconcileSameTreeRuns(t *testing.T, firstEvent, secondEvent string, seed ..
 		}
 	}
 
-	const workflow = `name: ci
-on:
-  push:
-  pull_request:
-permissions:
-  contents: read
-jobs:
-  test:
-    runs-on: runnerhub
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - run: go test ./...
-`
 	firstRun := githubrunner.WorkflowRunMetadata{
 		ID: 501, Attempt: 1, Name: "ci", Path: ".github/workflows/ci.yml",
 		Event: firstEvent, Status: "completed", Conclusion: "success",
@@ -933,6 +1042,7 @@ func TestCachedWorkerIdentityRequiresImplicitConditionAnalysis(t *testing.T) {
 	}{
 		{"ci-efficiency-v1", false}, // Could omit context referenced by an unwrapped if condition.
 		{"ci-efficiency-v3", false}, // Used the head tree for pull_request runs.
+		{"ci-efficiency-v4", false}, // Accepted checkouts of a ref that can move.
 		{ciaudit.AnalyzerVersion, true},
 	} {
 		id := ciaudit.ValidationIdentity{AnalyzerVersion: tc.version, DefinitionHash: "definition",
@@ -1067,4 +1177,20 @@ jobs:
 		t.Fatalf("cached pass unexpectedly failed: %v", err)
 	}
 	checkState("cached pass")
+}
+
+func TestMatchedJobReplacesEstimatedStart(t *testing.T) {
+	end := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	job := githubrunner.WorkflowJob{ID: 42, Name: "smoke", RunnerName: "runner", StartedAt: end.Add(-time.Minute), CompletedAt: end}
+	for _, estimated := range []bool{true, false} {
+		w := core.Worker{JobID: "42", JobName: "smoke", JobResult: "success", RunnerName: "runner", WorkflowRunID: 7, WorkflowRunAttempt: 1,
+			CreatedAt: end.Add(-5 * time.Minute), StartedAt: end.Add(-3 * time.Minute), StartedAtEstimated: estimated, CompletedAt: end}
+		want := w.StartedAt
+		if estimated {
+			want = job.StartedAt
+		}
+		if changed := applyWorkerAttempt(&w, 1, &job); changed != estimated || !w.StartedAt.Equal(want) || w.StartedAtEstimated {
+			t.Errorf("estimated=%v: changed=%v start %v, want %v", estimated, changed, w.StartedAt, want)
+		}
+	}
 }

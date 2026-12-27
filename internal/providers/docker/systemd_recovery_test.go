@@ -44,7 +44,7 @@ func (r *systemdRecoveryRunner) Run(ctx context.Context, _ string, args ...strin
 		return "28.0.0", nil
 	case "info":
 		return "2|systemd", nil
-	case "ps":
+	case "ps", "network":
 		return "", nil
 	case "create":
 		label := args[slices.Index(args, "--label")+1]

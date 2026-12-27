@@ -32,6 +32,8 @@ type jobTimelineStage struct {
 	At     *time.Time `json:"at,omitempty"`
 	Source string     `json:"source"`
 	Note   string     `json:"note,omitempty"`
+	// Estimated marks a time that was worked out, not reported.
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 type jobTimelineEvent struct {
@@ -152,6 +154,11 @@ func buildJobTimelineStages(wk core.Worker, records store.WorkerTimelineRecords)
 		// A later listener callback can supply a more precise queue time.
 		queueSource = "github"
 	}
+	start := timelineStage("started", "GitHub job started", source, started, "")
+	if hasEstimatedQueueStart(wk) {
+		start.Estimated = true
+		start.Note = "Estimated. RunnerHub did not learn of the start before the job ended. The job started at this time or later."
+	}
 	acquired := timelineStage("acquired", "GitHub assigned job to scale set", "github-via-listener", wk.AcquiredAt, "")
 	if acquired.At == nil {
 		acquired.Status = stageNotReported
@@ -172,7 +179,7 @@ func buildJobTimelineStages(wk core.Worker, records store.WorkerTimelineRecords)
 	stages = append(stages,
 		timelineStage("registration-started", "Runner registration started", "runnerhub-control", wk.RegistrationStartedAt, ""),
 		timelineStage("registered", "Runner observed online before job start", "runnerhub-control", registeredAt, registrationNote),
-		timelineStage("started", "GitHub job started", source, started, ""),
+		start,
 		timelineStage("completed", "Worker completion recorded", "worker-record", wk.CompletedAt, ""),
 	)
 	if recordedAt(wk.FailedAt) != nil {
@@ -332,7 +339,7 @@ func classifyScaleEvent(e core.AuditEvent) (string, string) {
 	class := tokens["class"]
 	if e.Result == "ok" && timelineScaleStates[head] {
 		if class == scaleEventOutcomeRecovered {
-			return class, "Listener reported job " + head + " after the provider worker was already gone; the job outcome was recorded."
+			return class, "Listener reported job " + head + " after its worker was already gone or removed as idle; the job outcome was recorded."
 		}
 		return "listener-callback", "Listener reported job " + head + "."
 	}

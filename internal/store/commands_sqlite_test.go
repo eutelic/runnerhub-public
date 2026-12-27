@@ -409,8 +409,14 @@ VALUES(?,?,?,'create','{}',?,?,?,?)`, row.id, row.host, row.id, stamp, row.attem
 	if err := st.AckCommand(ctx, "acked", now.Add(25*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.GetCommand(ctx, "lost"); err != ErrNotFound {
-		t.Fatalf("expected pruned command, got %v", err)
+	for id, want := range map[string]error{"lost": nil, "acked": ErrNotFound, "undelivered": ErrNotFound, "removed": ErrNotFound, "archived": ErrNotFound} {
+		if _, err := st.GetCommand(ctx, id); err != want {
+			t.Errorf("command %s: %v, want %v", id, err, want)
+		}
+	}
+	// Earlier versions pruned an open create too.
+	if _, err := st.db.ExecContext(ctx, "DELETE FROM agent_commands WHERE id='lost'"); err != nil {
+		t.Fatal(err)
 	}
 	workers, err := st.ListDeletedWorkersWithUnconfirmedCreate(ctx)
 	if err != nil || len(workers) != 1 || workers[0].ID != "lost" || !workers[0].UnconfirmedCreate {

@@ -39,12 +39,16 @@ cleanup() {
     echo "[fail] $scenario: could not stop the test services; state kept in $tmp" >&2
     exit 1
   fi
+  for network in "${created_networks[@]}"; do
+    docker network rm "$network" >/dev/null || status=1
+  done
   if [ -d "$root" ] && ! as_root 'rm -rf /state/*' || ! rm -rf "$tmp"; then
     echo "[fail] $scenario: could not remove test state in $tmp" >&2
     exit 1
   fi
   exit "$status"
 }
+created_networks=()
 trap cleanup EXIT
 
 mkdir -p "$root"
@@ -55,6 +59,10 @@ text = open(source).read()
 text = re.sub(r"(?m)^name: .*$", f"name: {project}", text, count=1)
 text = re.sub(r"(?m)^    name: [0-9a-f]+_default$", f"    name: {project}_default", text)
 text = re.sub(r"(RUNNERHUB_PUBLIC_URL: http://127\.0\.0\.1):\d+", rf"\1:{port}", text)
+# The template's network name is fixed, so keep concurrent runs apart.
+text, shared = re.subn(r"ix-internal-[a-z0-9-]+-runnerhub-net", f"{project}-internal", text)
+if not shared:
+    sys.exit("unexpected rendered compose: no shared RunnerHub network")
 text = text.replace("/opt/tests/mnt/runnerhub", root)
 text, images = re.subn(r"image: ghcr\.io/eutelic/runnerhub-([a-z]+):\S+", rf"image: {prefix}-\1", text)
 text, ports = re.subn(r'published: "\d+"', f'published: "{port}"', text)
@@ -67,7 +75,7 @@ PY
 services="runnerhub-agent runnerhub-control runnerhub-init"
 has_scaleset=false
 case "$scenario" in
-  basic) ;;
+  basic|control-network) ;;
   github-dashboard|github-host-path) has_scaleset=true; services="$services runnerhub-scaleset" ;;
   *) echo "unknown scenario: $scenario" >&2; exit 1 ;;
 esac
@@ -75,6 +83,31 @@ test "$(compose config --services | sort | xargs)" = "$services" || {
   echo "[fail] $scenario: expected services: $services" >&2
   exit 1
 }
+# Networks a user added to the app must exist before it starts.
+external="$(compose config --format json | python3 -c '
+import json, sys
+for network in json.load(sys.stdin).get("networks", {}).values():
+    if network.get("external"):
+        print(network["name"])
+')"
+for network in $external; do
+  docker network inspect "$network" >/dev/null 2>&1 && continue
+  docker network create "$network" >/dev/null
+  created_networks+=("$network")
+done
+if [ "$scenario" = control-network ]; then
+  compose config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+attached = {name: set(s.get("networks") or {}) for name, s in config["services"].items()}
+shared = attached["runnerhub-control"] & attached["runnerhub-agent"]
+extra = attached["runnerhub-control"] - attached["runnerhub-agent"]
+if len(shared) != 1 or len(extra) != 1:
+    sys.exit(f"[fail] unexpected networks: {attached}")
+if config["networks"][shared.pop()].get("internal"):
+    sys.exit("[fail] the shared network blocks outbound access")
+'
+fi
 compose config --format json | python3 -c '
 import json, sys
 services = json.load(sys.stdin)["services"]
@@ -85,6 +118,18 @@ for name, service in services.items():
     if not {"no-new-privileges=true", "no-new-privileges:true"} & set(service.get("security_opt") or []):
         sys.exit(f"[fail] {name} may gain privileges")
 '
+if [ "$scenario" = github-host-path ]; then
+  # The optional form fields must reach the control plane.
+  compose config --format json | python3 -c '
+import json, sys
+control = json.load(sys.stdin)["services"]["runnerhub-control"]
+env = control["environment"]
+if env.get("TZ") != "Europe/London" or env.get("RUNNERHUB_CATALOG_CI_EXTRA") != "extra":
+    sys.exit("[fail] timezone or additional environment variable is missing")
+if not any(v["target"] == "/mnt/extra" and v.get("read_only") for v in control["volumes"]):
+    sys.exit("[fail] additional storage is not mounted")
+'
+fi
 container_ids() { compose ps -q | sort; }
 
 wait_healthy() {
@@ -104,7 +149,14 @@ first_ids="$(container_ids)"
 echo "[ ok ] $scenario: clean install is healthy"
 
 if [ "$scenario" = github-dashboard ]; then
-  # Setup must accept the admin key the install notes tell the user to read.
+  # The install notes tell the user to print a setup link in the control container.
+  link="$(compose exec -T runnerhub-control runnerhub-setup-link 2>"$tmp/link.log")" || true
+  [[ "$link" =~ ^"$url"/setup/github-app#token=[0-9a-f]{64}$ ]] || {
+    cat "$tmp/link.log" >&2
+    echo "[fail] $scenario: no setup link" >&2
+    exit 1
+  }
+  # The form still accepts the admin key.
   # Capture output before matching it: grep -q stops reading at the first match,
   # and pipefail then reports the command that was still writing as failed.
   page="$(curl --fail --silent "$url/setup/github-app")"
@@ -119,7 +171,7 @@ if [ "$scenario" = github-dashboard ]; then
   page="$(submit "$key")"
   grep -q 'github.com/settings/apps/new' <<<"$page"
   grep -q "$url/setup/github-app/callback" <<<"$page"
-  echo "[ ok ] $scenario: dashboard setup accepts the generated admin key"
+  echo "[ ok ] $scenario: a setup link prints and the generated admin key works"
 
   # Stand in for GitHub's reply: save an App the way setup does, then restart.
   openssl genrsa 2048 2>/dev/null | as_root 'cat > /state/github-app/private-key.pem'

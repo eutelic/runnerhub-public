@@ -5,6 +5,7 @@ function loadHiddenRepoAccounts(){
     return new Set((Array.isArray(value)?value:[]).map(x=>String(x).toLowerCase()).filter(Boolean));
   }catch{return new Set()}
 }
+function showAllRepoAccounts(){hiddenRepoAccounts.clear();try{localStorage.removeItem('runnerhub-hidden-repo-accounts')}catch{}}
 function repoAccountVisible(account){return !hiddenRepoAccounts.has(String(account||'').toLowerCase())}
 function setRepoAccountVisibility(account,visible){
   const key=String(account||'').toLowerCase();
@@ -46,7 +47,10 @@ function readEgress(panel){
   return policy==='open'?{egressPolicy:policy}:{egressPolicy:policy,egressAllow:allow};
 }
 
-function resourceEditor(repo,pool){
+// shared is set when an organization pool serves the repository; the form then
+// edits that pool, not a dedicated pool that a move left disabled.
+function resourceEditor(repo,pool,shared){
+  pool=shared||pool;
   const connected=Boolean(pool);
   const cpu=pool?.resources?.cpuMillis?cpuCores(pool.resources.cpuMillis):2.5;
   const memory=pool?.resources?.memoryBytes?gib(pool.resources.memoryBytes):4;
@@ -54,7 +58,8 @@ function resourceEditor(repo,pool){
   const action=connected?'Update settings':'Connect runner';
   const poolAttr=pool?' data-pool-id="'+esc(pool.id)+'"':'';
   return '<details class="repo-config">'+
-    '<summary>'+esc(connected?'Configure runner resources':'Connect standard runner')+'</summary>'+
+    '<summary>'+esc(shared?'Configure shared pool resources':connected?'Configure runner resources':'Connect standard runner')+'</summary>'+
+    (shared?'<div class="resource-note">These settings belong to the shared pool @'+esc(shared.scope.owner)+' / '+esc(shared.scaleSetName||'runnerhub')+'. A change applies to all '+esc(orgPoolRepositories(shared).length)+' of its repositories and needs the RunnerHub owner.</div>':'')+
     '<div class="resource-grid">'+
       '<label>CPU / runner<input data-field="cpu" type="number" min="0.25" step="0.25" value="'+esc(cpu)+'"></label>'+
       '<label>RAM / runner (GiB)<input data-field="memory" type="number" min="1" step="0.5" value="'+esc(memory)+'"></label>'+
@@ -64,7 +69,7 @@ function resourceEditor(repo,pool){
     egressFields(pool)+
     '<div class="resource-note muted">CPU/RAM are worker limits. On verified aggregate-capable Docker hosts, DinD profiles use one total logical-worker budget across the runner, daemon, and nested containers. Unsupported hosts keep a conservative two-envelope fallback. Auto-size uses only compatible telemetry; manual CPU/RAM changes start a fresh learning window. Limits apply to newly created runners.</div>'+
     '<div class="publisher-actions"><button data-resource-action="'+(connected?'update':'connect')+'" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'"'+poolAttr+'>'+esc(action)+'</button>'+
-      (connected?'<button class="secondary" data-learning-reset data-pool-id="'+esc(pool.id)+'" data-learning-label="standard runner">Reset learning</button>':'')+
+      (connected?'<button class="secondary" data-learning-reset data-pool-id="'+esc(pool.id)+'" data-learning-label="'+(shared?'shared pool':'standard runner')+'">Reset learning</button>':'')+
     '</div>'+
   '</details>';
 }
@@ -135,7 +140,7 @@ function vercelProfileEditor(repo,pool,status,runtime,hostAvailable,standardConn
   else if(!hostAvailable&&!enabled)note+=' Add the <code>'+VERCEL_MACHINE_TAG+'</code> tag to an online RunnerHub machine first.';
   const canEnable=standardConnected&&(hostAvailable||enabled);
   const required='<div class="resource-note muted"><strong>GitHub configuration:</strong> secret <code>VERCEL_TOKEN</code>; variables <code>VERCEL_ORG_ID</code> and <code>VERCEL_PROJECT_ID</code>. Prefer a protected <code>production</code> Environment. RunnerHub never stores the Vercel token. Vercel CLI is pinned to <code>'+esc(VERCEL_CLI_VERSION)+'</code>.</div>';
-  const workflowBlock='<details class="workflow-template"><summary>Copy production workflow</summary>'+required+'<textarea readonly rows="20" spellcheck="false">'+esc(vercelWorkflowTemplate)+'</textarea><button class="secondary compact" data-vercel-copy>Copy workflow</button></details>';
+  const workflowBlock='<details class="workflow-template"><summary>Copy production workflow</summary>'+required+'<textarea readonly rows="20" spellcheck="false" aria-label="Production workflow">'+esc(vercelWorkflowTemplate)+'</textarea><button class="secondary compact" data-vercel-copy>Copy workflow</button></details>';
   const action=enabled
     ? '<div class="publisher-actions"><button data-vercel-action="enable" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'">Repair / reapply preset</button><button class="secondary" data-learning-reset data-pool-id="'+esc(pool.id)+'" data-learning-label="Vercel deploy runner">Reset learning</button><button class="secondary" data-vercel-action="disable" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'">Disable Vercel runner</button></div>'
     : '<button data-vercel-action="enable" data-repo="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'"'+(canEnable?'':' disabled')+'>Enable Vercel deploy runner</button>';
@@ -203,13 +208,14 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
     else entry.profiles.push(p);
     poolsByRepo.set(key,entry);
   });
-  const statusByPool=new Map((statuses||[]).map(s=>[s.poolId,s]));
+  // null statuses, hosts or installations never loaded: claim nothing about them.
+  const statusByPool=statuses===null?{get:()=>({state:'unknown'})}:new Map((statuses||[]).map(s=>[s.poolId,s]));
   const runtimeByPool=new Map((runtimeHealth||[]).map(s=>[s.poolId,s]));
-  const publisherHostAvailable=(hosts||[]).some(h=>h.state==='online'&&h.tags?.['isolation.container-dind']==='true');
-  const vercelHostAvailable=(hosts||[]).some(h=>h.state==='online'&&String((h.tags||{})[VERCEL_MACHINE_TAG]||'').toLowerCase()==='true');
+  const publisherHostAvailable=hosts===null||(hosts||[]).some(h=>h.state==='online'&&h.tags?.['isolation.container-dind']==='true');
+  const vercelHostAvailable=hosts===null||(hosts||[]).some(h=>h.state==='online'&&String((h.tags||{})[VERCEL_MACHINE_TAG]||'').toLowerCase()==='true');
   const installationByAccount=new Map((installations||[]).map(x=>[String(x.account||'').toLowerCase(),x]));
   const hasPersonalInstallation=(installations||[]).some(x=>String(x.accountType||'').toLowerCase()==='user');
-  const installedAccountText=(installations||[]).length
+  const installedAccountText=installations===null?'Account list could not be loaded':(installations||[]).length
     ? (installations||[]).map(x=>'@'+String(x.account||'')+' · '+(String(x.accountType||'').toLowerCase()==='user'?'personal':'organization')).join(' · ')
     : 'No GitHub App installations detected.';
   const accountNames=[...new Set([
@@ -222,7 +228,7 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
       ).join('')+'</div>'
     : '';
   const accountHint='<div class="repo-account-summary"><div><strong>GitHub App accounts</strong><div class="muted small">'+esc(installedAccountText)+'</div>'+accountToggles+'</div>'+
-    (!hasPersonalInstallation?'<a class="button secondary compact" href="/auth/github/install">Add personal account</a>':'')+
+    (installations!==null&&!hasPersonalInstallation?'<a class="button secondary compact" href="/auth/github/install">Add personal account</a>':'')+
     '</div>';
 
   if(!repos.length){
@@ -271,7 +277,15 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
     let statusHtml='';
     let detail='';
 
-    if(pool){
+    const covering=orgPoolCovering(repo,pools);
+    const shared=covering&&(!pool||pool.scaleSetDisabled)?covering:null;
+    const sharedPublisher=!publisher||publisher.scaleSetDisabled?(pools||[]).find(p=>p?.scope?.kind==='organization'&&!p.scaleSetDisabled&&isPublisherPool(p)&&
+      orgPoolRepositories(p).some(x=>x.toLowerCase()===String(repo.fullName).toLowerCase())):null;
+    if(shared){
+      const listener=statusByPool.get(shared.id)?.state||'pending';
+      statusHtml='<div class="repo-status"><span class="badge'+(listener==='ready'?'':' warn')+'">Shared pool · listener '+esc(listener)+'</span></div>';
+      detail='<div class="resource-summary">Served by @'+esc(shared.scope.owner)+' / '+esc(shared.scaleSetName)+'</div>';
+    }else if(pool){
       const listener=status?.state||'pending';
       const runtimeState=runtime?.state||'unknown';
       const listenerClass=listener==='ready'?'':' warn';
@@ -291,7 +305,7 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
       statusHtml='<div class="repo-status"><span class="badge neutral">Not connected</span></div>';
     }
 
-    return '<article class="repo'+(pool?' connected':'')+'">'+
+    return '<article class="repo'+(pool?' connected':'')+'" aria-label="'+esc(repo.fullName)+'">'+
       '<div class="repo-row">'+
         '<div class="repo-title"><div><div class="repo-name">'+esc(repo.fullName)+'</div><div class="repo-meta muted">'+esc(privacy)+' · '+esc(repo.defaultBranch||'')+'</div></div>'+
         (repo.private?'<label class="check-row repo-bulk-select" title="Select for bulk onboarding"><input type="checkbox" data-bulk-repo="'+esc(repo.fullName)+'" aria-label="Select '+esc(repo.fullName)+' for bulk onboarding"'+(bulkSelected.has(repo.fullName.toLowerCase())?' checked':'')+'> Select</label>':'')+
@@ -303,11 +317,12 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
             ?'Commit the file on GitHub to '+esc(repo.defaultBranch)+', then run it from the Actions tab.'
             :'Default branch unknown. Copy the workflow and add it on GitHub as .github/workflows/runnerhub-smoke.yml.')+'</div></div>':'')+
       '</div>'+
-      (repo.private?resourceEditor(repo,pool):'')+
+      (repo.private?resourceEditor(repo,pool,shared):'')+
       // Every additional runner class requires the standard runner first. Show
       // them once it exists (or when one is already configured) rather than as
       // a stack of disabled panels on a not-yet-connected repository.
-      (repo.private&&(pool||publisher)?publisherEditor(repo,publisher,publisherStatus,publisherRuntime,publisherHostAvailable,Boolean(pool)):'')+
+      (repo.private&&sharedPublisher?'<div class="resource-note">Publisher jobs use the shared pool @'+esc(sharedPublisher.scope.owner)+' / '+esc(sharedPublisher.scaleSetName)+'. Change it under <strong>Shared organization runner pool</strong>. The CPU, RAM and disk of an existing shared publisher can only be changed through the API.</div>'
+        :repo.private&&(pool||publisher)?publisherEditor(repo,publisher,publisherStatus,publisherRuntime,publisherHostAvailable,Boolean(pool)):'')+
       (repo.private&&(pool||entry.profiles.some(p=>!isVercelProfile(p)))?runnerProfileEditor(repo,entry.profiles,Boolean(pool)):'')+
       (repo.private&&(pool||vercelProfile)?vercelProfileEditor(repo,vercelProfile,vercelStatus,vercelRuntime,vercelHostAvailable,Boolean(pool)):'')+
       (repo.private&&!pool?'<div class="resource-note muted">Publisher, Vercel and custom runner profiles become available after the standard runner is connected.</div>':'')+
@@ -387,9 +402,17 @@ async function loadOrganizationRunnerGroups(){
   try{
     const groups=await j('/api/v1/github/runner-groups?org='+encodeURIComponent(account));
     const safe=(groups||[]).filter(g=>String(g.visibility).toLowerCase()==='selected'&&!g.allows_public_repositories);
-    select.innerHTML=safe.map(g=>'<option value="'+esc(g.id)+'">'+esc(g.name)+' · selected repositories only</option>').join('')||'<option value="">No restricted runner groups available</option>';
+    // Nothing is preselected: saving an existing pool must not move it to another group.
+    select.innerHTML=safe.length?'<option value="">Keep current (new pool: choose one)</option>'+
+      safe.map(g=>'<option value="'+esc(g.id)+'">'+esc(g.name)+' · selected repositories only</option>').join('')
+      :'<option value="">No restricted runner groups available</option>';
     select.disabled=!safe.length;
   }catch(e){if(String(organizationPoolLoadedAccount).toLowerCase()===String(account).toLowerCase())organizationPoolLoadedAccount='';select.innerHTML='<option value="">Could not verify organization runner groups</option>';message(e.message,'error')}
+}
+
+function organizationPoolByLabel(account,label){
+  return [...organizationPoolRecords.values()].find(p=>String(p.scope.owner).toLowerCase()===String(account||'').toLowerCase()&&
+    String(p.scaleSetName||'').toLowerCase()===String(label).toLowerCase());
 }
 
 async function saveOrganizationPool(enabled,pool){
@@ -397,31 +420,213 @@ async function saveOrganizationPool(enabled,pool){
   const account=document.getElementById('org-pool-account');
   const installation=organizationPoolInstallations.find(x=>String(x.account).toLowerCase()===String(account?.value||'').toLowerCase());
   const repositories=pool?(pool.allowedRepositories||[]):[...document.getElementById('org-pool-repositories').selectedOptions].filter(x=>!x.disabled&&x.value).map(x=>x.value);
+  const label=pool?.scaleSetName||document.getElementById('org-pool-name').value.trim()||'runnerhub-org';
+  // Everything that is left out keeps its value. A page that is out of date must
+  // not undo other changes, so enabling and disabling send no settings at all.
   const body={
     organization:pool?.scope?.owner||account?.value||'',
     installationId:Number(pool?.githubInstallationId||installation?.id),
-    runnerGroupId:Number(pool?.runnerGroupId||document.getElementById('org-pool-group').value),
-    scaleSetName:pool?.scaleSetName||document.getElementById('org-pool-name').value.trim()||'runnerhub-org',
+    scaleSetName:label,
     allowedRepositories:repositories,
-    allowedWorkflows:pool?.allowedWorkflows||document.getElementById('org-pool-workflows').value.split(',').map(x=>x.trim()).filter(Boolean),
-    maxConcurrency:Number(pool?.maxConcurrency||document.getElementById('org-pool-concurrency').value||2),
-    isolation:pool?.isolation||document.getElementById('org-pool-isolation').value||'container-trusted',
-    resources:pool?.resources||{cpuMillis:2500,memoryBytes:4294967296,diskBytes:21474836480},
     enabled
   };
-  if(!pool)Object.assign(body,readEgress(document.getElementById('org-pool-egress')));
-  if(!body.organization||!body.installationId||!body.runnerGroupId||!body.allowedRepositories.length){
+  if(!pool){
+    const workflows=document.getElementById('org-pool-workflows').value.split(',').map(x=>x.trim()).filter(Boolean);
+    const concurrency=Number(document.getElementById('org-pool-concurrency').value);
+    const runnerGroupId=Number(document.getElementById('org-pool-group').value);
+    if(workflows.length)body.allowedWorkflows=workflows;
+    if(concurrency)body.maxConcurrency=concurrency;
+    if(runnerGroupId)body.runnerGroupId=runnerGroupId;
+    const isolation=document.getElementById('org-pool-isolation').value;
+    if(isolation)body.isolation=isolation;
+    Object.assign(body,readEgress(document.getElementById('org-pool-egress')));
+  }
+  const known=pool||organizationPoolByLabel(account?.value,label);
+  if(!body.organization||!body.installationId||!(known||body.runnerGroupId)||!body.allowedRepositories.length){
     if(status)status.textContent='Choose an organization, restricted runner group, and at least one private repository.';
     return;
   }
   const button=document.getElementById('org-pool-save');if(button)button.disabled=true;
   try{
-    await j('/api/v1/github/organization-pools',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    if(status)status.textContent=enabled?'Shared organization pool saved. Wait for listener readiness, then run a real smoke workflow.':'Shared organization listener disabled; active jobs can drain.';
+    const saved=await j('/api/v1/github/organization-pools',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+    const kept=!pool&&!body.allowedWorkflows&&saved?.allowedWorkflows?.length;
+    if(status)status.textContent=enabled?'Shared organization pool saved. Wait for listener readiness, then run a real smoke workflow.'+
+      (kept?' The pool is still limited to '+kept+' workflow(s), because a blank field keeps the limit.':'')+(saved?.notice?' '+saved.notice+'.':''):'Shared organization listener disabled; active jobs can drain.';
     await refresh();
   }catch(e){if(status)status.textContent=e.message}
   finally{if(button)button.disabled=false}
 }
+// Fills in the shared pool form for a repository chosen in the preflight.
+function prefillOrganizationPool(repository,option){
+  const setup=document.getElementById('organization-pool-setup');
+  const account=document.getElementById('org-pool-account');
+  const owner=String(repository||'').split('/')[0].toLowerCase();
+  const installation=organizationPoolInstallations.find(x=>String(x.account).toLowerCase()===owner);
+  if(!installation)return message('Install the RunnerHub GitHub App on the organization first.','error');
+  if(String(account.value).toLowerCase()!==owner){
+    account.value=installation.account;
+    organizationPoolLoadedAccount='';
+    if(lastRepoRenderArgs)renderOrganizationPoolSetup(lastRepoRenderArgs[0],lastRepoRenderArgs[1],lastRepoRenderArgs[2],lastRepoRenderArgs[5]);
+  }
+  document.getElementById('org-pool-isolation').value=option.poolId?'':option.kind==='shared-publisher'?'container-dind':'container-trusted';
+  document.getElementById('org-pool-name').value=option.label;
+  organizationPoolLabelBefore=null;
+  for(const entry of document.getElementById('org-pool-repositories').options||[]){
+    entry.selected=entry.value.toLowerCase()===String(repository).toLowerCase();
+  }
+  clearOrganizationMigration();
+  if(setup)setup.open=true;
+  setup?.scrollIntoView?.({block:'start'});
+  message(option.poolId?'Shared pool '+option.poolName+' selected. Preview the move to add '+repository+'.'
+    :'Choose a runner group, then preview the move to create the shared pool.');
+}
+
+function selectedOrganizationRepositories(){
+  return [...(document.getElementById('org-pool-repositories').selectedOptions||[])].filter(x=>!x.disabled&&x.value).map(x=>x.value);
+}
+
+let organizationMigration=null;
+let organizationMigrationGeneration=0;
+function clearOrganizationMigration(){
+  organizationMigration=null;
+  organizationMigrationGeneration++;
+  const output=document.getElementById('org-pool-migration');
+  if(output)output.innerHTML='';
+}
+
+// An existing pool is named by ID and keeps its own settings; the form's
+// settings apply only when the migration creates the pool.
+function organizationMigrationRequest(direction){
+  const account=String(document.getElementById('org-pool-account').value||'');
+  const label=document.getElementById('org-pool-name').value.trim()||'runnerhub-org';
+  const repositories=selectedOrganizationRepositories();
+  if(!account||!repositories.length)throw new Error('Choose an organization and at least one private repository.');
+  const existing=organizationPoolByLabel(account,label);
+  if(existing)return {direction,poolId:existing.id,repositories};
+  if(direction!=='to-shared')throw new Error('No shared pool with this label exists in @'+account+'.');
+  const installation=organizationPoolInstallations.find(x=>String(x.account).toLowerCase()===account.toLowerCase());
+  const runnerGroupId=Number(document.getElementById('org-pool-group').value);
+  if(!runnerGroupId)throw new Error('Choose a restricted runner group for the new shared pool.');
+  return {direction,repositories,pool:{
+    organization:account,installationId:Number(installation?.id),runnerGroupId,scaleSetName:label,allowedRepositories:repositories,
+    allowedWorkflows:document.getElementById('org-pool-workflows').value.split(',').map(x=>x.trim()).filter(Boolean),
+    maxConcurrency:Number(document.getElementById('org-pool-concurrency').value||2),
+    isolation:document.getElementById('org-pool-isolation').value||'container-trusted',
+    ...readEgress(document.getElementById('org-pool-egress'))
+  }};
+}
+
+// Lists the settings the shared pool really uses. For an existing pool the
+// form's values are not applied, so each one that differs is marked.
+// allowed is the workflow limit in effect, which GitHub's runner group can set
+// without the pool listing it; null means unknown.
+function organizationMigrationSettings(pool,allowed,existing){
+  const value=id=>document.getElementById(id)?.value||'';
+  const network=readEgress(document.getElementById('org-pool-egress'));
+  const groups=[...(document.getElementById('org-pool-group')?.options||[])];
+  const group=id=>groups.find(x=>String(x.value)===String(id))?.textContent||(Number(id)?'group '+id:'none');
+  const workflows=list=>[...(list||[])].map(x=>x.toLowerCase()).sort().join(', ')||'all';
+  // The form sets the pool's own list, not the one on GitHub. Blank keeps it.
+  const listed=value('org-pool-workflows').split(',').map(x=>x.trim()).filter(Boolean);
+  const isolation=x=>x==='container-dind'?'Restricted shared publisher':x==='container-trusted'?'Shared standard':x;
+  const rows=[
+    ['Network access',poolEgressText(pool),network.egressPolicy?poolEgressText(network):null],
+    ['Max concurrent runners',String(pool.maxConcurrency),value('org-pool-concurrency')],
+    ['Allowed workflows',!allowed?'unknown, GitHub could not be checked':workflows(allowed)+(allowed.length&&!pool.allowedWorkflows?.length?' (set on the GitHub runner group)':''),
+      !listed.length||workflows(listed)===workflows(pool.allowedWorkflows)?null:workflows(listed)],
+    ['Runner group',group(pool.runnerGroupId),value('org-pool-group')?group(value('org-pool-group')):null],
+    ['Workload class',isolation(pool.isolation),isolation(value('org-pool-isolation'))],
+    ['Size per runner',cpuCores(pool.resources?.cpuMillis)+' CPU · '+gib(pool.resources?.memoryBytes)+' GiB RAM · '+
+      (pool.resources?.diskBytes?gib(pool.resources.diskBytes)+' GiB disk':'no disk limit')+(pool.resources?.gpus?' · '+pool.resources.gpus+' GPU':'')+(pool.autoTuneResources?' · sized automatically':''),null],
+    ['Warm runners',pool.minIdle||pool.adaptiveWarmMax?(pool.adaptiveWarmMax?'adaptive, 0 to '+pool.adaptiveWarmMax+' (minimum idle '+pool.minIdle+')':pool.minIdle)+' for up to '+(pool.maxIdleAgeSeconds||1800)+' s':'none',null],
+    ['Admission weight',String(pool.admissionWeight||1),null],
+    ['Runner image',pool.image||'chosen by the host',null],
+    ['Required machine tags',Object.entries(pool.hostSelector||{}).map(x=>x.join('=')).sort().join(', ')||'none',null]
+  ];
+  let differs=false;
+  const items=rows.map(([name,actual,form])=>{
+    const other=existing&&form!==null&&form!==''&&form!==actual;
+    differs=differs||other;
+    return '<li>'+esc(name)+': <strong>'+esc(actual)+'</strong>'+(other?' <span class="state-warn">· the form says '+esc(form)+', which is not used</span>':'')+'</li>';
+  }).join('');
+  return '<div><strong>Settings of the shared pool</strong><ul class="preflight-list">'+items+'</ul>'+
+    (differs?'<div class="runner-conflict">A move never changes an existing pool\'s settings. To use the values in the form, save them with <strong>Create / update shared pool</strong> first, with all of the pool\'s repositories selected.</div>':'')+'</div>';
+}
+
+function renderOrganizationMigration(plan,existing){
+  const list=items=>'<ul class="preflight-list">'+items.map(x=>'<li>'+x+'</li>').join('')+'</ul>';
+  const blockers=plan.blockers||[],confirmations=plan.confirmations||[],notes=plan.notes||[],changes=plan.changes||[];
+  document.getElementById('org-pool-migration').innerHTML='<div class="preflight-block"><h4>'+
+    (plan.direction==='to-shared'?'Move to the shared pool':'Move back to dedicated pools')+' · <code>'+esc('runs-on: '+JSON.stringify(plan.label))+'</code></h4>'+
+    (changes.length?list(changes.map(c=>'<strong>'+esc(c.action)+'</strong> '+esc(c.poolName)+' ('+esc(c.scope)+', max '+esc(c.maxConcurrency)+'): '+esc(c.detail))):'')+
+    (plan.sharedPool?organizationMigrationSettings(plan.sharedPool,plan.allowedWorkflows,existing):'')+
+    '<div class="muted small">'+esc(plan.runningJobs||0)+' running job(s) will finish on their current runners.</div>'+
+    (notes.length?list(notes.map(esc)):'')+
+    (blockers.length?'<div class="runner-conflict"><strong>Cannot migrate yet</strong>'+list(blockers.map(x=>esc(x.detail)))+'</div>':'')+
+    (confirmations.length?'<div><strong>Check before you apply</strong>'+list(confirmations.map(x=>esc(x.detail)))+'</div>':'')+
+    (plan.ready?'<button type="button" data-org-pool-migrate-apply>Apply this migration</button>':'')+'</div>';
+}
+
+async function previewOrganizationMigration(direction){
+  clearOrganizationMigration();
+  const generation=organizationMigrationGeneration;
+  const output=document.getElementById('org-pool-migration');
+  try{
+    const request=organizationMigrationRequest(direction);
+    output.innerHTML='<div class="muted small">Checking pools and GitHub…</div>';
+    const plan=await j('/api/v1/github/organization-pools/migration',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(request)});
+    if(generation!==organizationMigrationGeneration)return;
+    organizationMigration={request,plan};
+    renderOrganizationMigration(plan,Boolean(request.poolId));
+  }catch(e){if(generation===organizationMigrationGeneration)output.innerHTML='<div class="status-message error">'+esc(e.message)+'</div>'}
+}
+
+async function applyOrganizationMigration(button){
+  if(!organizationMigration?.plan?.ready)return;
+  const {request,plan}=organizationMigration;
+  const confirmations=plan.confirmations||[];
+  if(!window.confirm('Apply this migration for '+plan.repositories.join(', ')+'?'+
+    (confirmations.length?'\n\n'+confirmations.map(x=>'- '+x.detail).join('\n'):'')))return;
+  button.disabled=true;
+  const output=document.getElementById('org-pool-migration');
+  try{
+    await j('/api/v1/github/organization-pools/migration',{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({...request,apply:true,previewId:plan.previewId,acknowledge:confirmations.map(x=>x.id)})});
+    clearOrganizationMigration();
+    output.innerHTML='<div class="status-message success">Migration saved. Wait until the new listener is ready, then run a job. To undo it, move the same repositories the other way.</div>';
+    await refresh();
+  }catch(e){
+    clearOrganizationMigration();
+    output.innerHTML='<div class="status-message error">'+esc(e.message)+'</div>';
+  }
+}
+
+function renderOrganizationPoolUsage(usage){
+  const wait=x=>{
+    const q=x?.queueWait;
+    return (q?.samples?efficiencySeconds(q.p50Seconds)+' / '+efficiencySeconds(q.p95Seconds):'—')+' · '+(q?.samples||0)+'/'+(x?.startedJobs||0);
+  };
+  const row=(name,running,before,after,since)=>'<tr><td>'+name+'</td><td>'+esc(running)+'</td><td>'+esc(wait(before))+'</td><td>'+esc(wait(after))+'</td><td>'+esc(since)+'</td></tr>';
+  const pools=(usage?.pools||[]).map(p=>'<h5>@'+esc(p.organization)+' / '+esc(p.label)+(p.disabled?' (disabled)':'')+'</h5>'+
+    '<div class="muted small">'+esc(p.eligibleRepositories)+' eligible repositories · '+esc(p.demand?.runningJobs??'—')+' of '+esc(p.maxConcurrency)+' running · '+
+      esc(p.demand?.startingRunners??'—')+' starting · '+esc(p.demand?.availableJobs??'unknown')+' waiting on GitHub</div>'+
+    '<div class="table-wrap"><table><thead><tr><th>Repository</th><th>Running</th><th>Dedicated wait p50 / p95 · samples</th><th>Shared wait p50 / p95 · samples</th><th>Shared since</th></tr></thead><tbody>'+
+    row('<strong>All</strong>',p.demand?.runningJobs??'—',p.before,p.after,'')+
+    (p.repositories||[]).map(r=>row(esc(r.repository),r.runningJobs,r.before,r.after,r.sharedSince?fmtTime(r.sharedSince):'no job yet')).join('')+'</tbody></table></div>').join('');
+  document.getElementById('org-pool-usage').innerHTML=(pools||'<div class="muted small">No shared organization pools configured.</div>')+
+    '<div class="muted small">'+(usage?.limitations||[]).map(esc).join(' ')+'</div>';
+}
+
+async function loadOrganizationPoolUsage(){
+  const output=document.getElementById('org-pool-usage');
+  const button=document.getElementById('org-pool-usage-load');
+  button.disabled=true;
+  try{
+    renderOrganizationPoolUsage(await j('/api/v1/github/organization-pools/usage?window='+encodeURIComponent(document.getElementById('org-pool-usage-window').value||'7d')));
+  }catch(e){output.innerHTML='<div class="status-message error">'+esc(e.message)+'</div>'}
+  finally{button.disabled=false}
+}
+
 async function resetPoolLearning(button){
   const poolId=button.dataset.poolId;
   if(!poolId)return;
@@ -560,11 +765,11 @@ async function saveRunnerProfile(button){
 // repository's later operations are skipped after one fails, and nothing more
 // is sent once the signed-in identity changes.
 async function runOnboardingOperations(operations,onStart){
-  const epoch=snapshotGeneration;
+  const epoch=pageEpoch;
   const results=[];
   const failed=new Set();
   for(const [index,operation] of operations.entries()){
-    if(epoch!==snapshotGeneration)break;
+    if(epoch!==pageEpoch)break;
     const key=operation.repository.toLowerCase();
     if(failed.has(key)){results.push({operation,skipped:true});continue}
     onStart(operation,index);
@@ -826,20 +1031,20 @@ async function saveRepositoryResources(button){
   try{
     if(button.dataset.resourceAction==='update'){
       message('Updating '+button.dataset.repo+' runner resources…');
-      await j('/api/v1/pools/'+encodeURIComponent(button.dataset.poolId)+'/resources',{
+      const saved=await j('/api/v1/pools/'+encodeURIComponent(button.dataset.poolId)+'/resources',{
         method:'PATCH',
         headers:{'content-type':'application/json'},
         body:JSON.stringify({resources,maxConcurrency:concurrency,isolation,autoTuneResources,...egress})
       });
-      message(button.dataset.repo+' runner settings updated. New runners will use the new limits.','success');
+      message(button.dataset.repo+' runner settings updated. New runners will use the new limits.'+(saved?.notice?' '+saved.notice+'.':''),'success');
     }else{
       message('Connecting '+button.dataset.repo+'…');
-      await j('/api/v1/github/connect',{
+      const saved=await j('/api/v1/github/connect',{
         method:'POST',
         headers:{'content-type':'application/json'},
-        body:JSON.stringify({installationId:Number(button.dataset.installation),repository:button.dataset.repo,scaleSetName:'runnerhub',maxConcurrency:concurrency,isolation,resources,autoTuneResources,...egress})
+        body:JSON.stringify({installationId:Number(button.dataset.installation),repository:button.dataset.repo,scaleSetName:'runnerhub',maxConcurrency:concurrency,isolation,resources,autoTuneResources,createOnly:true,...egress})
       });
-      message(button.dataset.repo+' connection requested. Waiting for the GitHub scale-set listener to become ready.','success');
+      message(button.dataset.repo+' connection requested. Waiting for the GitHub scale-set listener to become ready.'+(saved?.notice?' '+saved.notice+'.':''),'success');
     }
     panel.open=false;
     await refresh();
@@ -867,12 +1072,12 @@ async function savePublisher(button){
   button.disabled=true;
   try{
     message((enabled?'Configuring ':'Disabling ')+button.dataset.repo+' publisher runner…');
-    await j('/api/v1/github/publisher',{
+    const saved=await j('/api/v1/github/publisher',{
       method:'POST',
       headers:{'content-type':'application/json'},
       body:JSON.stringify(body)
     });
-    message(button.dataset.repo+(enabled?' publisher runner configured. Use runs-on: runnerhub-publisher for Docker/image jobs.':' publisher runner disabled.'),'success');
+    message(button.dataset.repo+(enabled?' publisher runner configured. Use runs-on: runnerhub-publisher for Docker/image jobs.'+(saved?.notice?' '+saved.notice+'.':''):' publisher runner disabled.'),'success');
     panel.open=false;
     await refresh();
   }catch(e){message(e.message,'error');button.disabled=false}

@@ -101,11 +101,15 @@ type fleetAlertAnnouncements struct {
 	CriticalAt time.Time `json:"criticalAt,omitzero"` // last critical announcement
 	Criticals  int       `json:"criticals,omitempty"` // numbers the next one
 	Received   bool      `json:"received,omitempty"`  // an open event may have arrived
+	Sources    []string  `json:"sources,omitempty"`   // named in an announcement
 }
 
 // allows reports whether announcing d would tell the receiver something new.
 func (a fleetAlertAnnouncements) allows(d FleetAlertDelivery) bool {
 	if a.Severity == "" || (d.Alert.Severity == "critical" && a.Severity != "critical") {
+		return true
+	}
+	if len(a.Sources) > 0 && slices.ContainsFunc(d.Alert.Sources, func(source string) bool { return !slices.Contains(a.Sources, source) }) {
 		return true
 	}
 	return d.Alert.Severity == "critical" && d.Alert.SeveritySince.After(a.CriticalAt) &&
@@ -156,6 +160,11 @@ func recordAnnouncementTx(ctx context.Context, tx *sql.Tx, d FleetAlertDelivery)
 		a.Severity = d.Alert.Severity
 	}
 	a.Received = a.Received || maybeReceived(d)
+	for _, source := range d.Alert.Sources {
+		if !slices.Contains(a.Sources, source) {
+			a.Sources = append(a.Sources, source)
+		}
+	}
 	return saveAnnouncementsTx(ctx, tx, d, a)
 }
 

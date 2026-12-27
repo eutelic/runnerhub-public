@@ -8,10 +8,17 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 type Role int
@@ -77,6 +84,21 @@ func (r Role) IsAdmin() bool {
 	return r == RoleAdmin
 }
 
+// Name returns the role as it is written in the configuration, or "" for none.
+func (r Role) Name() string {
+	switch r {
+	case RoleViewer:
+		return "viewer"
+	case RoleOperator:
+		return "operator"
+	case RoleAdmin:
+		return "admin"
+	case RoleScaler:
+		return "scaler"
+	}
+	return ""
+}
+
 // AtLeast reports whether p holds at least the hierarchical role min.
 func (p Principal) AtLeast(min Role) bool {
 	return p.Role.AtLeast(min)
@@ -103,6 +125,9 @@ type Config struct {
 	SessionAuthenticator SessionAuthenticator
 	PairedAuthenticator  func(string) (Principal, bool)
 	WorkerApprovals      *WorkerApprovalStore
+	// PublicURL is the address people open the dashboard at. Its origin may
+	// send requests that change something even if a proxy rewrites Host.
+	PublicURL string
 }
 
 type Manager struct {
@@ -113,6 +138,8 @@ type Manager struct {
 	paired          func(string) (Principal, bool)
 	workerApprovals *WorkerApprovalStore
 	localAdmin      bool
+	crossOrigin     *http.CrossOriginProtection
+	refusalLoggedAt [refusals]atomic.Int64 // see logLocalRefusal
 }
 
 type ctxKey struct{}
@@ -144,6 +171,12 @@ func New(c Config) *Manager {
 		paired:          c.PairedAuthenticator,
 		workerApprovals: approvals,
 		localAdmin:      len(c.APIKeys) == 0 && !c.TrustOIDCHeaders && c.SessionAuthenticator == nil,
+		crossOrigin:     http.NewCrossOriginProtection(),
+	}
+	if strings.TrimSpace(c.PublicURL) != "" {
+		if err := m.crossOrigin.AddTrustedOrigin(OriginOf(c.PublicURL)); err != nil {
+			log.Print("auth: RUNNERHUB_PUBLIC_URL is not one http(s) address, so it does not help to recognize the dashboard's own requests. Use the address you open, without wildcards, and write a name with non-ASCII letters in its xn-- form")
+		}
 	}
 	for k, p := range c.APIKeys {
 		if strings.TrimSpace(k) == "" || !isValidRole(p.Role) {
@@ -154,19 +187,61 @@ func New(c Config) *Manager {
 	return m
 }
 
-func (m *Manager) Authenticate(r *http.Request) (Principal, error) {
-	if m == nil {
-		return Principal{}, errors.New("authentication is not configured")
-	}
+// LocalAdmin reports whether loopback callers are admins without a credential,
+// because no way to authenticate is configured.
+func (m *Manager) LocalAdmin() bool { return m.localAdmin }
+
+// bearer returns the fields of an Authorization header with the Bearer scheme,
+// or nil. Such a request is authenticated by its token alone.
+func bearer(r *http.Request) []string {
 	authorization := strings.Fields(r.Header.Get("Authorization"))
 	if len(authorization) > 0 && strings.EqualFold(authorization[0], "Bearer") {
-		if len(authorization) != 2 {
-			return Principal{}, errors.New("invalid api credential")
-		}
-		return m.authenticateBearer(authorization[1])
+		return authorization
 	}
-	if m.localAdmin && remoteIsLoopback(r.RemoteAddr) {
-		return Principal{Name: "local", Role: RoleAdmin}, nil
+	return nil
+}
+
+// Method is how a request was authenticated.
+type Method string
+
+const (
+	MethodKey    Method = "key"    // an API key
+	MethodDevice Method = "device" // a paired MCP device
+	MethodLocal  Method = "local"  // no credential, in keyless mode
+	MethodProxy  Method = "proxy"  // a trusted sign-in proxy
+	MethodGitHub Method = "github" // a GitHub session
+)
+
+func (m *Manager) Authenticate(r *http.Request) (Principal, error) {
+	p, _, err := m.Identify(r)
+	return p, err
+}
+
+// Identify is Authenticate that also says how.
+func (m *Manager) Identify(r *http.Request) (Principal, Method, error) {
+	refused := errors.New("invalid api credential")
+	if m == nil {
+		return Principal{}, "", errors.New("authentication is not configured")
+	}
+	if authorization := bearer(r); authorization != nil {
+		if len(authorization) != 2 {
+			return Principal{}, "", refused
+		}
+		p, err := m.authenticateBearer(authorization[1])
+		if err != nil {
+			return Principal{}, "", err
+		}
+		if p.MCP {
+			return p, MethodDevice, nil
+		}
+		return p, MethodKey, nil
+	}
+	if m.localAdmin {
+		reason := localRefusal(r)
+		if reason == notRefused {
+			return Principal{Name: "local", Role: RoleAdmin}, MethodLocal, nil
+		}
+		m.logLocalRefusal(reason, r)
 	}
 	if m.trustOIDC && m.trustedOIDCTransport(r) {
 		if u := strings.TrimSpace(r.Header.Get("X-RunnerHub-User")); u != "" {
@@ -174,16 +249,16 @@ func (m *Manager) Authenticate(r *http.Request) (Principal, error) {
 			if role == RoleNone {
 				role = RoleViewer
 			}
-			return Principal{Name: u, Role: role}, nil
+			return Principal{Name: u, Role: role}, MethodProxy, nil
 		}
 	}
 	if m.browser != nil {
 		if p, ok := m.browser(r); ok && isValidRole(p.Role) {
-			return p, nil
+			return p, MethodGitHub, nil
 		}
 	}
 
-	return Principal{}, errors.New("invalid api credential")
+	return Principal{}, "", refused
 }
 
 func (m *Manager) authenticateBearer(token string) (Principal, error) {
@@ -209,10 +284,19 @@ func (m *Manager) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// A browser adds every other credential by itself, also to requests
+		// that another website makes it send.
+		if bearer(r) == nil && m.fromAnotherSite(r) {
+			if m.localAdmin {
+				m.logLocalRefusal(refusedOtherSite, r)
+			}
+			http.Error(w, crossSiteRefusal, http.StatusForbidden)
+			return
+		}
 
 		p, err := m.Authenticate(r)
 		if err != nil {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			http.Error(w, signInRefusal, http.StatusUnauthorized)
 			return
 		}
 
@@ -408,6 +492,127 @@ func (m *Manager) verifyMCPWorkerApproval(w http.ResponseWriter, r *http.Request
 	r.Body = io.NopCloser(bytes.NewReader(canonical))
 	r.ContentLength = int64(len(canonical))
 	return true
+}
+
+// The refusals are the same in every mode. Saying that this RunnerHub is in
+// keyless mode would tell an outsider that a forged Host may let them in, so
+// only the log does.
+const (
+	signInRefusal = "unauthorized: sign in, or send an API key as a Bearer token. " +
+		"If you run this RunnerHub and set up no way to sign in, its log says what to do."
+	crossSiteRefusal = "RunnerHub refused this change because the browser sent it from another web address. " +
+		"If you were using the RunnerHub dashboard through a reverse proxy, let the proxy pass on the original Host header, " +
+		"or set RUNNERHUB_PUBLIC_URL to the address you open. " +
+		"If you set up no way to sign in, set RUNNERHUB_API_KEYS first."
+)
+
+// refusal is why keyless mode refused a request.
+type refusal int
+
+const (
+	notRefused refusal = iota
+	refusedOtherMachine
+	refusedForwarded
+	refusedHostName
+	refusedOtherSite
+	refusals // the number of values above
+)
+
+// logLocalRefusal tells the operator why keyless mode refused r. Anyone can
+// cause it, so it logs each reason at most once a minute. Counting reasons
+// apart keeps constant requests of one kind from hiding the others.
+func (m *Manager) logLocalRefusal(why refusal, r *http.Request) {
+	now := time.Now().Unix()
+	last := m.refusalLoggedAt[why].Load()
+	if now-last < 60 || !m.refusalLoggedAt[why].CompareAndSwap(last, now) {
+		return
+	}
+	var reason string
+	switch why {
+	case refusedOtherMachine:
+		reason = "it came from another machine"
+	case refusedForwarded:
+		reason = "a reverse proxy forwarded it"
+	case refusedHostName:
+		reason = fmt.Sprintf("it was addressed to %.100q", hostName(r))
+	case refusedOtherSite:
+		reason = "a browser sent it from another web address, or a proxy replaced the host name"
+	}
+	log.Printf("auth: refused a request because %s. No way to sign in is configured, so RunnerHub only accepts requests made on its own machine to localhost or a loopback IP. "+
+		"Open it at such an address there, or set RUNNERHUB_API_KEYS, which every use through a proxy or from another machine needs", reason)
+}
+
+// fromAnotherSite reports whether a browser sent r, which may change something,
+// from a page that is not this dashboard. Clients that are not browsers send
+// neither Origin nor Sec-Fetch-Site and pass.
+func (m *Manager) fromAnotherSite(r *http.Request) bool {
+	if r.Host == "" {
+		// CrossOriginProtection takes the Origin "null" for a match.
+		r = r.WithContext(r.Context())
+		r.Host = "no-host.invalid"
+	}
+	return m.crossOrigin.Check(r) != nil
+}
+
+var asciiHost = regexp.MustCompile(`^[a-z0-9._-]+$`)
+
+// OriginOf returns the origin of an http(s) URL as browsers write it, without
+// a default port, or "" if no browser would send it.
+func OriginOf(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" && u.Scheme != "http" {
+		return ""
+	}
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() && ip.Zone() == "" {
+		host = "[" + ip.String() + "]"
+	} else if !asciiHost.MatchString(host) {
+		return ""
+	}
+	if port != "" && !(u.Scheme == "https" && port == "443" || u.Scheme == "http" && port == "80") {
+		host += ":" + port
+	}
+	return u.Scheme + "://" + host
+}
+
+// localRefusal says why keyless mode refuses r, or notRefused to accept it. It
+// refuses requests from other machines, and loopback requests that show they
+// were not made by a program on this machine: those a web page in a local
+// browser can send (cross-site, or for a host name that was made to resolve to
+// loopback), and those a reverse proxy forwards for another host name or with
+// forwarding headers. It cannot recognize every proxy. One that sends Host: localhost, its
+// own upstream address, or whatever the visitor chose, and adds no forwarding
+// header, makes its visitors admins.
+func localRefusal(r *http.Request) refusal {
+	if !remoteIsLoopback(r.RemoteAddr) {
+		return refusedOtherMachine
+	}
+	for name := range r.Header {
+		if name == "Forwarded" || strings.HasPrefix(name, "X-Forwarded-") {
+			return refusedForwarded
+		}
+	}
+	host := hostName(r)
+	if ip := net.ParseIP(strings.Trim(host, "[]")); host != "" && !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+		return refusedHostName
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return refusedOtherSite
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if u, err := url.Parse(origin); err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return refusedOtherSite
+		}
+	}
+	return notRefused
+}
+
+// hostName returns the name or IP r was addressed to, without the port.
+func hostName(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.Host); err == nil {
+		return host
+	}
+	return r.Host
 }
 
 func remoteIsLoopback(remote string) bool {

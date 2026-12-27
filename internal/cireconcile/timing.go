@@ -10,6 +10,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/ciaudit"
 	"github.com/eutelic/runnerhub/internal/ciaudit/workflowparser"
+	"github.com/eutelic/runnerhub/internal/ciaudit/workflowpatch"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
@@ -41,6 +42,7 @@ func persistWorkflowStructures(ctx context.Context, metadata store.CIMetadataSto
 		if err != nil {
 			continue
 		}
+		workflowpatch.Attach(&structure, run.Path, file.Content, file.SHA)
 		run.WorkflowStructure = &structure
 		if err := metadata.UpsertCIWorkflowRun(ctx, run); err != nil {
 			errs = append(errs, fmt.Errorf("persist workflow structure for %s: %w", key, err))

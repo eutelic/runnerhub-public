@@ -54,6 +54,8 @@ type fleetAlertCandidate struct {
 	Individual bool
 	// Sustained means the condition already had its own time to clear.
 	Sustained bool
+	// Sources are the public repositories an exposure alert is about.
+	Sources []string
 }
 
 // RunFleetAlertMonitor continuously samples durable control-plane state. It
@@ -100,7 +102,9 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	if err != nil {
 		return err
 	}
-	workers, err := s.Store.ListWorkers(ctx)
+	// Alerts use live workers, failures of the last 24 hours, and the workers
+	// that tell each runner's version.
+	workers, err := s.listRunnerWorkers(ctx, pools)
 	if err != nil {
 		return err
 	}
@@ -119,7 +123,11 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 		statuses = append(statuses, status)
 	}
 	s.scaleSetStatusMu.RUnlock()
-	candidates := detectServerFleetAlerts(hosts, pools, workers, statuses, false, now)
+	candidates := detectServerFleetAlerts(hosts, pools, withoutRefusals(workers), statuses, false, now)
+	known := s.RunnerVersionWatch.snapshot()
+	candidates = append(candidates, runnerVersionAlerts(pools, hosts, workers, known, now)...)
+	exposures := s.Exposure.Pools()
+	candidates = append(candidates, detectExposedPools(pools, workers, exposures)...)
 	settling := s.recentlyListening(ctx, now)
 	if settling {
 		candidates = slices.DeleteFunc(candidates, func(c fleetAlertCandidate) bool { return c.Cause == causeHostOffline || c.Cause == causeHostWakeFailed })
@@ -153,8 +161,15 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 			continue
 		}
 		detail := "The condition is no longer detected."
+		if previous.ID == "wider:"+previous.AffectedID && len(exposures[previous.AffectedID].Public) > 0 {
+			detail = "The pool is now open to public repositories, which is tracked as its own alert."
+		}
 		unknown := listenerAlertSignalUnknown(previous, pools, statuses, false, now) ||
-			hostAlertSignalUnknown(previous, hosts, settling, now)
+			hostAlertSignalUnknown(previous, hosts, settling, now) ||
+			s.runnerSupportSignalUnknown(previous, known, func() []fleet.RunnerVersion {
+				return fleet.RunnerVersions(pools, hosts, workers, known, now)
+			}) ||
+			exposureSignalUnknown(previous, pools, exposures)
 		if previous.ID == listenerIncidentID {
 			unknown = listeners.hold
 			if listeners.heldTitle != "" {
@@ -172,6 +187,25 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 	}
 	s.fleetAlertsSampled.Store(true)
 	return nil
+}
+
+// runnerSupportSignalUnknown reports whether support cannot be judged, because
+// GitHub's releases or the version in use are not known, or GitHub was not asked
+// about that version yet. An image that no pool uses any more is not listed.
+func (s *Service) runnerSupportSignalUnknown(previous store.FleetAlert, known fleet.RunnerReleases, versions func() []fleet.RunnerVersion) bool {
+	if previous.Cause != causeRunnerSupport || s.RunnerVersionWatch == nil {
+		return false
+	}
+	if known.KnownAt.IsZero() {
+		return true
+	}
+	return slices.ContainsFunc(versions(), func(v fleet.RunnerVersion) bool {
+		if runnerAlertEntity(v) != previous.AffectedID {
+			return false
+		}
+		_, asked := known.Schedules[v.Version]
+		return v.Version == "" || !asked && s.RunnerVersionWatch.Schedules != nil && v.Status == fleet.RunnerSupportOutdated
+	})
 }
 
 // hostAlertSignalUnknown reports whether an undetected host alert may still be
@@ -236,6 +270,7 @@ func (s *Service) observeFleetAlert(ctx context.Context, alerts store.FleetAlert
 	if alert.Severity != candidate.Severity {
 		alert.SeveritySince = now
 	}
+	addAlertSources(&alert, candidate.Sources)
 	alert.State = store.FleetAlertObserving
 	if candidate.Sustained || !now.Before(alert.FirstSeenAt.Add(fleetAlertSustainment)) {
 		alert.State = store.FleetAlertActive
@@ -410,7 +445,7 @@ func detectHostAlerts(hosts []core.Host, now time.Time) []fleetAlertCandidate {
 		if host.WakeState(now) == core.WakeFailed {
 			out = append(out, hostWakeAlert(host))
 		}
-		if !hostOffline(host, now) || offlineForMaintenance(host, now) {
+		if !hostOffline(host, now) || offlineForMaintenance(host, now) || host.SleepState(now) == core.SleepSleeping {
 			continue
 		}
 		out = append(out, fleetAlertCandidate{

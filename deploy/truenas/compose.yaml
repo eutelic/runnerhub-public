@@ -18,7 +18,7 @@ x-runnerhub-config:
   github-client-id: &github-client-id Iv1.CHANGE_ME
   github-app-slug: &github-app-slug CHANGE_ME_APP_SLUG
   public-url: &public-url http://TRUENAS_HOST:8787
-  runner-image: &runner-image ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4
+  runner-image: &runner-image ghcr.io/actions/actions-runner:2.339.1@sha256:c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f
   pool-isolation: &pool-isolation container-trusted
   allow-privileged-workers: &allow-privileged-workers "false"
   diagnostics-enabled: &diagnostics-enabled "false"
@@ -77,6 +77,8 @@ services:
       RUNNERHUB_ALLOWED_IMAGES: *runner-image
       RUNNERHUB_REQUIRE_PINNED_IMAGES: "true"
       RUNNERHUB_ADMISSION_FAIRNESS: ${RUNNERHUB_ADMISSION_FAIRNESS:-false}
+      # "owner" keeps admins with an access grant from enrolling hosts.
+      RUNNERHUB_HOST_ENROLLMENT: ${RUNNERHUB_HOST_ENROLLMENT:-admin}
       RUNNERHUB_STUCK_JOB_WATCHDOG: ${RUNNERHUB_STUCK_JOB_WATCHDOG:-off}
       RUNNERHUB_STUCK_JOB_RETRY_REPOSITORIES: ${RUNNERHUB_STUCK_JOB_RETRY_REPOSITORIES:-}
       RUNNERHUB_STUCK_JOB_RETRIES_PER_RUN: ${RUNNERHUB_STUCK_JOB_RETRIES_PER_RUN:-1}
@@ -103,6 +105,7 @@ services:
       RUNNERHUB_DELETE_RESULT_RETENTION_DAYS: ${RUNNERHUB_DELETE_RESULT_RETENTION_DAYS:-90}
       RUNNERHUB_DELETE_RESULT_MAX_ROWS: ${RUNNERHUB_DELETE_RESULT_MAX_ROWS:-100000}
       RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS: ${RUNNERHUB_JOB_DIAGNOSTICS_RETENTION_DAYS:-14}
+      RUNNERHUB_HISTORY_RETENTION_DAYS: ${RUNNERHUB_HISTORY_RETENTION_DAYS:-0}
       RUNNERHUB_BACKUP_ENABLED: ${RUNNERHUB_BACKUP_ENABLED:-true}
       RUNNERHUB_BACKUP_INTERVAL: ${RUNNERHUB_BACKUP_INTERVAL:-24h}
       RUNNERHUB_BACKUP_KEEP: ${RUNNERHUB_BACKUP_KEEP:-7}

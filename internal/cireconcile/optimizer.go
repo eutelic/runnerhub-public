@@ -204,7 +204,7 @@ func persistOptimizerFindings(ctx context.Context, root *os.Root, metadata store
 		key := runIdentityKey(worker.Repository, worker.WorkflowRunID, worker.WorkflowRunAttempt)
 		run, ok := runs[key]
 		c := classifications[key]
-		if !ok || root == nil || worker.JobResult != "success" {
+		if !ok || root == nil || !core.ExplicitSuccess(worker.JobResult) {
 			continue
 		}
 		job, ok := ciaudit.ExecutionFromWorker(worker)
@@ -212,9 +212,10 @@ func persistOptimizerFindings(ctx context.Context, root *os.Root, metadata store
 			continue
 		}
 		receipt := readOptimizerReceipt(root, job, run)
-		if !receipt.Replaceable || !c.EligibleForSavings() {
-			// A job that must run, such as an image publication, can still
-			// be the earlier build that a later replaceable job duplicates.
+		if !receipt.Replaceable || !c.EligibleForSavings() || worker.StartedAtEstimated {
+			// A job that must run, such as an image publication, or whose
+			// runtime is only estimated can still be the earlier build that a
+			// later replaceable job duplicates.
 			artifactAnalysis(job, receipt.Artifact, prior)
 			continue
 		}

@@ -5,7 +5,7 @@ const vm = require('node:vm');
 
 const source = require('./dashboard-source.cjs').dashboardSource();
 assert.match(source,/initPageNav\(\);\s*window\.addEventListener\('popstate',[\s\S]*?\);\s*renderMachineBootstrap\(\);\s*refresh\(\);\s*refreshMachineOperation\(\);/);
-const testSource = source.replace(/initPageNav\(\);[\s\S]*$/, 'initPageNav();renderMachineBootstrap();');
+const testSource = source.replace(/(\ninitPageNav\(\);\s*window\.addEventListener\('popstate',[\s\S]*?\n\}\);)[\s\S]*$/, '$1renderMachineBootstrap();');
 
 function createDashboard(endpoints = {}, storage = new Map(), session = new Map()) {
   const elements = new Map();
@@ -31,13 +31,16 @@ function createDashboard(endpoints = {}, storage = new Map(), session = new Map(
     activeElement:{tagName:'BODY'},
     hidden:false,
     getElementById:element, querySelector(){return null}, querySelectorAll(){return []},
-    body:{classList:{add(){}}}
+    body:{classList:{names:new Set(),add(name){this.names.add(name)},remove(name){this.names.delete(name)}}}
   };
   const location={hostname:'localhost',origin:'http://localhost:8788',pathname:'/',hash:'',search:''};
   const urlChanges=[];
   const history={
-    pushState(){},
-    replaceState(_state,_title,url){
+    state:null,
+    pushState(state){this.state=state},
+    replaceState(state,_title,url){
+      this.state=state;
+      if(url===undefined)return;
       urlChanges.push(url);
       const [pathAndQuery,fragment='']=url.split('#');
       const q=pathAndQuery.indexOf('?');
@@ -47,16 +50,17 @@ function createDashboard(endpoints = {}, storage = new Map(), session = new Map(
     }
   };
   const ctx = vm.createContext({
-    document,window:{addEventListener(){},confirm(){return true},prompt(){return 'https://github.com/eutelic/runnerhub/actions/runs/10000000001/job/100000000001'}},location,history,sessionStorage:{
+    document,window:{handlers:{},addEventListener(name,handler){(this.handlers[name]||=[]).push(handler)},confirm(){return true},prompt(){return 'https://github.com/eutelic/runnerhub/actions/runs/10000000001/job/100000000001'}},location,history,sessionStorage:{
       getItem(key){return key==='runnerhub-token'?'test-token':(session.get(key)||null)},
       setItem(key,value){session.set(key,value)},removeItem(key){session.delete(key)}
-    },localStorage:{getItem(key){return storage.get(key)||null},setItem(key,value){storage.set(key,value)}},
+    },localStorage:{getItem(key){return storage.get(key)||null},setItem(key,value){storage.set(key,value)},removeItem(key){storage.delete(key)}},
     CSS:{escape(text){return text}},
     fetch:async (path,options={})=>{
       calls.push(path);
       requestOptions.set(path,options);
       let value=endpoints[path];
       if(typeof value==='function')value=await value(path,options);
+      if(value?.raw)return value.raw;
       if(path==='/auth/github/status'){
         if(value instanceof Error)throw value;
         if(value===undefined)return {json:async()=>({enabled:true,authenticated:true,csrf:'csrf',user:'tester'})};
@@ -73,7 +77,7 @@ function createDashboard(endpoints = {}, storage = new Map(), session = new Map(
     console,Date,Number,Map,Set,URL,URLSearchParams
   });
   vm.runInContext(testSource,ctx,{filename:'app.js'});
-  return {ctx,elements,element,document,calls,requestOptions,endpoints,storage,session,location,urlChanges};
+  return {ctx,elements,element,document,calls,requestOptions,endpoints,storage,session,location,history,urlChanges};
 }
 
 test('pool queue p95 shows sample coverage and never disguises missing data as zero wait',()=>{
@@ -653,6 +657,8 @@ test('repair detects Android process hosts from the provider feature',()=>{
   ctx.hostSamples=[{id:'native',name:'native',provider:'process',systemTags:{'feature.android-emulator-only':'true'}}];
   vm.runInContext("snapshot.hosts=hostSamples;recoverHost({dataset:{hostRecover:'native'}})",ctx);
   assert.equal(element('machine-mode').value,'android-emulator');
+  // A repeat setup is refused under any other name.
+  assert.equal(element('machine-name').value,'native');
 });
 
 test('repair action prefills scheduling metadata but discards old trust and credentials',()=>{
@@ -745,6 +751,30 @@ test('history search pages results without requiring a full worker snapshot',asy
   assert.match(element('history-results').innerHTML,/actions\/runs\/123/);
   assert.match(element('history-count').textContent,/1–1 of 21/);
   assert.equal(element('history-next').disabled,false);
+});
+test('worker history says what is deleted, that it is final and that a backup comes first',async()=>{
+  const html=fs.readFileSync(__dirname+'/index.html','utf8');
+  assert.match(html,/id="history-retention"[^>]*>[^<]*RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane[^<]*TrueNAS catalog app has no field for it[^<]*can't be undone[^<]*backup first/);
+  const url='/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=';
+  for(const [retentionDays,retentionHeldBack] of [[undefined,undefined],[200,undefined],[200,true]]){
+    const {ctx,element}=createDashboard({[url]:{items:[],total:0,retentionDays,retentionHeldBack}});
+    element('history-retention').textContent='unchanged';
+    await vm.runInContext('loadHistory()',ctx);
+    if(retentionHeldBack){
+      assert.match(element('history-retention').textContent,/older than 200 days are due for deletion, but nothing is deleted at the moment.*20 hours.*can't be undone.*backup/);
+      assert.doesNotMatch(element('history-retention').textContent,/automatically/);
+    }else if(retentionDays)assert.match(element('history-retention').textContent,/workers, operations, alerts and CI records older than 200 days are deleted automatically.*can't be undone.*backup/);
+    else assert.equal(element('history-retention').textContent,'unchanged');
+  }
+});
+test('an estimated job start is marked in the history table',async()=>{
+  const row={id:'w',state:'completed',jobName:'Build',createdAt:'2026-10-30T12:00:00Z',startedAt:'2026-10-30T12:00:00Z',completedAt:'2026-10-30T12:02:00Z'};
+  const url='/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=';
+  for(const startedAtEstimated of [false,true]){
+    const {ctx,element}=createDashboard({[url]:{items:[{...row,startedAtEstimated}],total:1}});
+    await vm.runInContext('loadHistory()',ctx);
+    assert.equal(/about 2m/.test(element('history-results').innerHTML),startedAtEstimated);
+  }
 });
 test('onboarding never treats an unconnected listener as passing',()=>{
   const {ctx,element}=createDashboard();
@@ -951,6 +981,7 @@ test('native KVM machine setup mode is separate from standard Docker bootstrap',
   assert.equal(element('machine-allow-privileged').disabled,true);
   assert.match(element('add-machine').textContent,/KVM/);
   assert.match(element('machine-mode-help').textContent,/without touching its existing Docker agent/);
+  assert.match(element('machine-mode-help').textContent,/disable the host.*no busy workers.*stop its runnerhub-android-agent service.*offline/);
   element('machine-mode').value='docker';
   vm.runInContext('chooseMachineMode()',ctx);
   assert.equal(element('machine-allow-privileged').disabled,false);
@@ -984,6 +1015,56 @@ test('fingerprint-linked hosts on separate domains show an explicit admin action
   assert.doesNotMatch(element('hosts').innerHTML,/data-host-shared-machine=/);
 });
 
+
+test('agents with matching capacity but separate domains name each other and the fix',()=>{
+  const {ctx,element}=createDashboard();
+  const render=patch=>{
+    ctx.hostSamples=[
+      {id:'h1',name:'compute',provider:'docker',state:'online',capacity:{cpuMillis:32000,memoryBytes:5e10,diskBytes:6.09e11},userTags:{}},
+      {id:'h2',name:'builder-native',provider:'process',state:'online',capacity:{cpuMillis:32000,memoryBytes:5e10,diskBytes:6.09e11-147456},userTags:{},...patch}
+    ];
+    vm.runInContext('renderHosts(hostSamples)',ctx);
+    return element('hosts').innerHTML;
+  };
+  // Free disk differs slightly between two readings of one machine.
+  const html=render({});
+  assert.match(html,/Possibly the same machine as builder-native/);
+  assert.match(html,/Possibly the same machine as compute/);
+  assert.match(html,/host:h1, host:h2/);
+  assert.match(html,/enter the same Placement domain under Capacity and scheduling settings/);
+  assert.doesNotMatch(render({capacity:{cpuMillis:32000,memoryBytes:5e10,diskBytes:5e11}}),/Possibly the same machine/);
+  assert.doesNotMatch(render({provider:'docker'}),/Possibly the same machine/);
+  assert.match(html,/Do not do this for separate machines: RunnerHub would then use only one machine's capacity/);
+  // One configured domain is not yet an answer; the other agent may be missing it.
+  assert.match(render({placementDomainId:'pc2'}),/Possibly the same machine/);
+  render({});
+  ctx.hostSamples.forEach(h=>{h.placementDomainId='box'});
+  vm.runInContext('renderHosts(hostSamples)',ctx);
+  assert.doesNotMatch(element('hosts').innerHTML,/Possibly the same machine/);
+});
+
+test('separate machines with equal capacity are not reported as one machine',()=>{
+  const {ctx,element}=createDashboard();
+  const capacity={cpuMillis:32000,memoryBytes:5e10,diskBytes:6e11};
+  const render=(docker,native)=>{
+    ctx.hostSamples=[
+      {id:'h1',name:'pc1',provider:'docker',state:'online',capacity,userTags:{},...docker},
+      {id:'h2',name:'pc2',provider:'process',state:'online',capacity,userTags:{},...native}
+    ];
+    vm.runInContext('renderHosts(hostSamples)',ctx);
+    return element('hosts').innerHTML;
+  };
+  const note=/Possibly the same machine/;
+  assert.match(render({},{}),note);
+  // Both domains configured, which is also how an operator hides the note.
+  assert.doesNotMatch(render({placementDomainId:'pc1'},{placementDomainId:'pc2'}),note);
+  // The server knows that their fingerprints disagree.
+  assert.doesNotMatch(render({separateMachineHostIds:['h2']},{separateMachineHostIds:['h1']}),note);
+  assert.match(render({separateMachineHostIds:['h3']},{}),note);
+  // No free disk reading on either agent is unknown, not a match.
+  const unknown={capacity:{...capacity,diskBytes:0}};
+  assert.doesNotMatch(render(unknown,unknown),note);
+});
 
 test('archived enrollments are hidden by default and grouped under the live identity',()=>{
   const {ctx,element}=createDashboard();
@@ -1167,6 +1248,16 @@ test('CI efficiency distinguishes unavailable queue data from a measured zero',(
 });
 
 
+test('CI efficiency explains why checkouts are not compared',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.ciItems=[{repository:'eutelic/runnerhub',data:{jobs:3,queue:{overall:{samples:0}},analyzer:{state:'healthy'},waste:{},
+    coverage:{validationExcludedJobs:3,validationExclusions:{'unverified-checkout-tree':2,'movable-checkout-ref':1}}}}];
+  vm.runInContext('renderCIEfficiency(ciItems)',ctx);
+  const html=element('ci-efficiency').innerHTML;
+  assert.match(html,/2 Cannot verify which code this event checked out · 1 Checks out a ref or repository that can move/);
+  assert.doesNotMatch(html,/unverified-checkout-tree|movable-checkout-ref/);
+});
+
 test('CI efficiency findings show identity, severity, measured savings and evidence links',()=>{
   const {ctx,element}=createDashboard();
   ctx.ciItems=[{repository:'eutelic/runnerhub',data:{
@@ -1202,6 +1293,34 @@ test('CI efficiency findings show identity, severity, measured savings and evide
   assert.match(html,/3 jobs → 4 executions/);
   assert.match(html,/workflow-concurrency-missing/);
   assert.match(html,/does not measure avoidable runner time/);
+});
+
+test('CI efficiency shows patches for review and only supported savings claims',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.ciItems=[{repository:'owner/repo',data:{jobs:4,
+    findings:[
+      {detectorId:'superseded-validation',class:'confirmed',patchAdvisoryId:'cia-1'},
+      {detectorId:'superseded-validation',class:'confirmed',patchUnavailable:'branch runs'},
+      {detectorId:'equivalent-validation',class:'input-equivalent',patchUnavailable:'no such type'}],
+    workflows:{},
+    advisories:[
+      {id:'cia-1',detectorId:'workflow-concurrency-missing',patch:{startLine:4,endLine:9,diff:'+  group: <img src=x>\n'}},
+      {id:'cia-2',detectorId:'setup-cache-disabled',patchUnavailable:'not certain'}],
+    realizedSavings:[
+      {workflowPath:'a.yml',before:{runs:30,supersededRuns:9,obsoleteRunnerSeconds:900},after:{runs:40,supersededRuns:8,obsoleteRunnerSeconds:40},
+        savingsPerRunSeconds:29,chance:0.0004},
+      {workflowPath:'b.yml',before:{runs:3},after:{runs:2},unavailable:'too few runs'}]}}];
+  vm.runInContext('renderCIEfficiency(ciItems)',ctx);
+  const html=element('ci-efficiency').innerHTML;
+  assert.match(html,/Suggested patch for lines 4–9 \(not applied, review it first\)<\/summary><pre>\+  group: &lt;img src=x&gt;/);
+  assert.match(html,/Suggested patch: see cia-1/);
+  assert.match(html,/No patch: branch runs/);
+  assert.match(html,/No patch: not certain/);
+  assert.doesNotMatch(html,/no such type/);
+  assert.match(html,/a\.yml · 29s less obsolete runner time per run \(0\.04% of random splits of these runs show as much\)/);
+  assert.match(html,/Before: 30 runs, 9 superseded, 15m obsolete runner time · After: 40 runs, 8 superseded, 40s/);
+  assert.match(html,/b\.yml · no claim: too few runs/);
+  assert.ok(!html.includes('<img'));
 });
 
 test('CI efficiency reports compute and pipeline savings separately',()=>{
@@ -1562,6 +1681,56 @@ test('wake settings and wake actions call the API',async()=>{
   assert.equal(requestOptions.get('/api/v1/hosts/h1/wake').method,'POST');
 });
 
+test('host cards show sleep apart from an offline incident',()=>{
+  const {ctx,element}=createDashboard();
+  const unavailable={kind:'sleep',reason:'going to sleep because it was idle'};
+  ctx.sleepHosts=[
+    {id:'pi',name:'<pi>',state:'online'},
+    {id:'asleep',name:'asleep',state:'offline',sleepState:'sleeping',sleep:{acceptedAt:'2026-01-05T12:00:00Z'},wakeSettings:{mac:'x',viaHostId:'pi'},
+      idleSleep:{afterMinutes:45},wakeVerified:{at:'2026-01-04T12:00:00Z',viaHostId:'pi'}},
+    {id:'going',name:'going',state:'online',sleepState:'going_to_sleep',unavailable},
+    {id:'held',name:'held',state:'online',idleSleep:{afterMinutes:30},idleSleepNote:'Kept awake: jobs are queued in pool <big>.'},
+    {id:'lost',name:'lost',state:'offline',idleSleepNote:'Turned off 2026-01-05 12:00 UTC because the host did not wake in time.'}
+  ];
+  vm.runInContext('renderHosts(sleepHosts)',ctx);
+  const html=element('hosts').innerHTML;
+  const card=id=>html.split('<article ').find(part=>part.includes('data-host-id="'+id+'"'));
+  assert.match(html,/2 offline \(1 sleeping\)/);
+  assert.match(card('asleep'),/>Sleeping<\/span>/);
+  assert.match(card('asleep'),/data-host-wake="asleep"/);
+  assert.match(card('asleep'),/value="45"/);
+  assert.match(card('asleep'),/Wake verified .* via &lt;pi&gt;\./);
+  assert.match(card('asleep'),/data-host-sleep-settings="clear"/);
+  assert.doesNotMatch(card('asleep'),/badge warn|Offline cause/);
+  assert.match(card('going'),/Going to sleep…/);
+  assert.doesNotMatch(card('going'),/Outside schedule|Running jobs finish/);
+  assert.match(card('held'),/Idle sleep: Kept awake: jobs are queued in pool &lt;big&gt;\./);
+  assert.match(card('lost'),/badge warn">offline<\/span>/);
+  assert.match(card('lost'),/Offline cause is not confirmed/);
+  assert.match(card('lost'),/Wake not verified/);
+  assert.match(card('lost'),/Idle sleep: Turned off 2026-01-05 12:00 UTC because the host did not wake in time\./);
+  assert.doesNotMatch(card('lost'),/data-host-sleep-settings="clear"/);
+});
+
+test('idle sleep settings call the API',async()=>{
+  const {ctx,element,requestOptions}=createDashboard();
+  vm.runInContext('refresh=async()=>{}',ctx);
+  const path='/api/v1/hosts/h1/idle-sleep';
+  let value='';
+  element('hosts').querySelector=()=>({value});
+  const save=action=>vm.runInContext(`saveHostIdleSleep({dataset:{hostSleepId:'h1',hostSleepSettings:'${action}'},disabled:false})`,ctx);
+  for(value of ['','9','10.5','10081','x'])await save('save');
+  assert.equal(requestOptions.has(path),false);
+  value=' 30 ';
+  vm.runInContext('hostAvailabilityDrafts.set("h1",{sleepAfter:"30",reason:"unsaved"})',ctx);
+  await save('save');
+  assert.equal(requestOptions.get(path).method,'PUT');
+  assert.deepEqual(JSON.parse(requestOptions.get(path).body),{afterMinutes:30});
+  assert.equal(vm.runInContext('JSON.stringify(hostAvailabilityDrafts.get("h1"))',ctx),'{"reason":"unsaved"}');
+  await save('clear');
+  assert.equal(requestOptions.get(path).method,'DELETE');
+});
+
 test('host cards render scheduler accounting including retained cleanup reservations',()=>{
  const {ctx,element}=createDashboard();
  ctx.hostsWithAccounting=[{id:'h',name:'shared',state:'online',capacity:{cpuMillis:99000,memoryBytes:99*2**30},
@@ -1681,6 +1850,34 @@ test('fleet versions mark hosts behind the control plane revision',()=>{
   assert.match(html,/compute \(<code>f8517937<\/code>, Update agent\)/);
   assert.equal((html.match(/Agent outdated/g)||[]).length,1);
   assert.doesNotMatch(html,/Different agent revisions/);
+});
+
+test('hosts view lists runner versions and warns about old ones',()=>{
+  const {ctx,element}=createDashboard();
+  const render=runners=>{
+    ctx.demoRunners=runners;
+    vm.runInContext('snapshot.versions={runners:demoRunners};renderHosts([{id:"h",name:"h",provider:"docker",state:"online",tags:{}}],[],new Map())',ctx);
+    return element('hosts').innerHTML;
+  };
+  const html=render({checkEnabled:true,checkedAt:'2026-12-26T08:00:00Z',pools:[
+    {image:'ghcr.io/actions/actions-runner:2.337.0',poolIds:['a'],pools:['linux <b>'],version:'2.337.0',releasedAt:'2026-08-26T00:00:00Z',ageDays:122,latestVersion:'2.339.1',supportEndsAt:'2026-12-25T15:32:22Z',status:'refused'},
+    {image:'custom:1',poolIds:['b'],pools:['gpu'],version:'2.338.0',releasedAt:'2026-10-06T00:00:00Z',ageDays:81,latestVersion:'2.339.1',supportEndsAt:'2027-01-04T16:53:28Z',supportEndsEstimated:true,status:'ending'},
+    {image:'custom:2',poolIds:['c'],pools:['new'],version:'2.339.1',releasedAt:'2026-12-16T00:00:00Z',ageDays:10,latestVersion:'2.339.1',status:'current'},
+    {poolIds:['d'],pools:['native'],status:'unknown'},
+    {poolIds:['e'],pools:['mac'],host:'lab <i>',version:'2.337.0',latestVersion:'2.339.1',status:'refused'}
+  ]});
+  assert.match(html,/GitHub refuses runner version 2\.337\.0<\/strong>: linux &lt;b&gt;\. Update the runner image to version 2\.339\.1\./);
+  assert.match(html,/GitHub support may end soon for runner version 2\.338\.0<\/strong> \(about /);
+  assert.equal((html.match(/resource-note warn/g)||[]).length,3);
+  assert.match(html,/mac\. Update the runner on host lab &lt;i&gt; to version 2\.339\.1\./);
+  assert.match(html,/2\.337\.0 \(from host lab &lt;i&gt;\)/);
+  assert.match(html,/Support may end soon<\/td>/);
+  assert.match(html,/Runner versions \(5\)/);
+  assert.match(html,/<td>new<\/td><td>2\.339\.1<\/td><td>10 days<\/td><td>2\.339\.1<\/td><td>—<\/td><td>Up to date<\/td>/);
+  assert.match(html,/<td>native<\/td><td>Unknown \(from the host\)<\/td><td>—<\/td>/);
+  assert.match(html,/Releases checked /);
+  assert.match(render({checkEnabled:false,pools:[{poolIds:['a'],pools:['a'],status:'unknown'}]}),/check for new runner versions is off/);
+  assert.doesNotMatch(render({checkEnabled:true,pools:[]}),/Runner versions/);
 });
 
 test('accepting the shared-machine suggestion lets the server choose the domain',async()=>{
@@ -1908,6 +2105,8 @@ test('stale refresh generation and mid-flight identity change discard late respo
   await flushMicrotasks();
   tokenDash.element('apitoken').value='token-b';
   tokenDash.element('apitoken').handlers.input();
+  assert.equal(capturedSignal?.aborted,false); // Not while it is being typed.
+  tokenDash.element('apitoken').handlers.change();
   assert.equal(capturedSignal?.aborted,true);
   tokenHostGate.resolve([{id:'h-a',name:'token-a-box',state:'online',priority:0,userTags:{}}]);
   await cycleA;
@@ -2050,6 +2249,39 @@ test('pools table shows idle runners that a tightened network profile left behin
   assert.equal(html.match(/less strict network access/g).length,1);
 });
 
+test('pools table shows why a repository has no GitHub ID',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext(`renderPools([{id:'p',scope:{kind:'repository',owner:'acme',repository:'app'},maxConcurrency:2}],[],
+    [{poolId:'p',repositoryNote:'acme/app: <b>could not read'}],new Map())`,ctx);
+  assert.match(element('pools').innerHTML,/acme\/app: &lt;b&gt;could not read\./);
+});
+
+test('connecting shows the notice about a lost network restriction',async()=>{
+  const {ctx}=createDashboard({'/api/v1/github/connect':{notice:'Check the network access'},'/api/v1/pools/p/resources':{notice:'Check the network access'}});
+  const messages=[];
+  ctx.captured=messages;
+  const fields={cpu:'1',memory:'2',disk:'20',concurrency:'1',isolation:'container-trusted'};
+  const panel={querySelector:q=>{const m=/"(\w+)"/.exec(q);return {value:fields[m?.[1]]??'',checked:false,dataset:{}}},querySelectorAll:()=>[]};
+  ctx.button={dataset:{resourceAction:'connect',repo:'acme/new',installation:'7'},closest:()=>panel};
+  await vm.runInContext("message=(text)=>captured.push(text);readEgress=()=>({});refresh=async()=>{};saveRepositoryResources(button)",ctx);
+  assert.ok(messages.some(m=>/connection requested.*Check the network access\.$/.test(m)),messages.join('|'));
+  ctx.button.dataset={resourceAction:'update',repo:'acme/new',poolId:'p'};
+  await vm.runInContext('saveRepositoryResources(button)',ctx);
+  assert.ok(messages.some(m=>/settings updated.*Check the network access\.$/.test(m)),messages.join('|'));
+});
+
+test('pools table warns about fork pull requests and says when it could not check',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext(`renderPools([{id:'p',scope:{kind:'repository',owner:'acme',repository:'app'},maxConcurrency:2},
+    {id:'q',scope:{kind:'repository',owner:'acme',repository:'api'},maxConcurrency:2},
+    {id:'r',scope:{kind:'repository',owner:'acme',repository:'web'},maxConcurrency:2}],[],
+    [{poolId:'p',forkWorkflows:{allowed:['acme/app']}},{poolId:'q',forkWorkflows:{not_checked:['acme/api']}},{poolId:'r'}],new Map())`,ctx);
+  const html=element('pools').innerHTML;
+  assert.match(html,/Fork pull requests can run here:<\/strong> acme\/app/);
+  assert.match(html,/Fork pull request setting not checked: acme\/api/);
+  assert.equal(html.match(/Fork pull request/g).length,2);
+});
+
 test('onboarding verifies smoke jobs from a shared standard org pool but not a shared publisher',async()=>{
   const endpoint='/api/v1/workers/history?repository=acme%2Fapp&jobId=42&limit=100';
   const worker={repository:'acme/app',poolId:'org-std',jobId:'42',workflowRunId:7,
@@ -2082,16 +2314,64 @@ test('pool warm settings show idle age and suppression and submit an admin PATCH
   vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,recommendation]]))',ctx);
   assert.match(element('pools').innerHTML,/data-warm-pool="pool\/id"/);
   vm.runInContext('refresh=async()=>{}',ctx);
-  const answers=['0','0'];
+  const answers=['0','0','2'];
   ctx.window.prompt=()=>answers.shift();
-  await vm.runInContext("editPoolWarmSettings({warmPool:pool.id,minIdle:'1',maxIdleAge:'600',maxConcurrency:'3'})",ctx);
+  await vm.runInContext("editPoolWarmSettings({warmPool:pool.id,minIdle:'1',maxIdleAge:'600',adaptiveMax:'0',maxConcurrency:'3'})",ctx);
   const request=requestOptions.get(route);
   assert.equal(request.method,'PATCH');
-  assert.deepEqual(JSON.parse(request.body),{minIdle:0,maxIdleAgeSeconds:0});
+  assert.deepEqual(JSON.parse(request.body),{minIdle:0,maxIdleAgeSeconds:0,adaptiveWarmMax:2});
   assert.match(vm.runInContext('poolWarmSettings({},{})',ctx),/Min idle 0 · Max idle age off/);
   assert.match(vm.runInContext('poolWarmSettings({minIdle:4,maxConcurrency:6},{})',ctx),/Min idle 2 · Max idle age 1800 s/);
   assert.match(vm.runInContext('poolIdleReservationText({minIdle:4,maxConcurrency:6},{readyIdleWorkers:0})',ctx),/0 ready idle · target 2/);
   assert.match(vm.runInContext('poolWarmSettings({minIdle:4,maxConcurrency:1},{})',ctx),/Min idle 1 · Max idle age 1800 s/);
+});
+
+test('pools table explains the adaptive warm target and what the reserve did',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.pool={id:'p',minIdle:0,adaptiveWarmMax:2,maxConcurrency:4,scope:{kind:'repository',owner:'acme',repository:'app'}};
+  ctx.recommendation={capacity:{readyIdleWorkers:1,readyIdleReserved:{cpuMillis:2000,memoryBytes:2**30,diskBytes:0}},
+    warmStatus:{maxIdleAgeSeconds:1800,warmTarget:1,adaptive:{target:1,cap:2,reason:'12 job arrivals <b>'}},
+    warmUsage:{servedWarm:7,servedCold:3,servedUnknown:1,idleRunnerMinutes:61.6,estimatedSecondsSaved:90}};
+  const render=()=>{vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,recommendation]]))',ctx);return element('pools').innerHTML};
+  const html=render();
+  assert.match(html,/Adaptive target 1 of at most 2: 12 job arrivals &lt;b&gt;/);
+  assert.match(html,/Last 24 h: 7 warm starts · 3 cold · 1 unknown · 62 idle runner-minutes · about 1\.5m of waiting saved/);
+  assert.match(html,/1 ready idle · target 1 · 2 CPU/);
+  delete ctx.recommendation.warmStatus.adaptive;
+  delete ctx.recommendation.warmUsage;
+  assert.doesNotMatch(render(),/Adaptive target|Last 24 h/);
+});
+
+test('pool warm settings refuse an adaptive maximum below the minimum idle',async()=>{
+  const {ctx,requestOptions}=createDashboard();
+  const answers=['2','0','1'];
+  ctx.window.prompt=()=>answers.shift();
+  await vm.runInContext("editPoolWarmSettings({warmPool:'p',minIdle:'0',maxIdleAge:'0',adaptiveMax:'0',maxConcurrency:'3'})",ctx);
+  assert.equal(requestOptions.size,0);
+});
+
+test('pool admission weight defaults to 1, says when it is unused and submits an admin PATCH',async()=>{
+  const route='/api/v1/pools/pool%2Fid/resources';
+  const {ctx,element,requestOptions}=createDashboard({[route]:{}});
+  ctx.pool={id:'pool/id',maxConcurrency:3,scope:{kind:'repository',owner:'acme',repository:'app'}};
+  ctx.recommendation={canEditWarmSettings:false,admissionFairness:false};
+  const markup=()=>vm.runInContext('poolAdmissionWeight(pool,recommendation)',ctx);
+  assert.equal(markup(),'1');
+  ctx.pool.admissionWeight=4;
+  assert.match(markup(),/^4.*fair scheduling is off/);
+  assert.doesNotMatch(markup(),/data-weight-pool/);
+  ctx.recommendation={canEditWarmSettings:true,admissionFairness:true};
+  assert.doesNotMatch(markup(),/fair scheduling is off/);
+  vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,recommendation]]))',ctx);
+  assert.match(element('pools').innerHTML,/<th>Admission weight<\/th>/);
+  assert.match(element('pools').innerHTML,/data-weight-pool="pool\/id" data-weight="4" data-fairness="true"/);
+  vm.runInContext('refresh=async()=>{}',ctx);
+  const edit=async answer=>{ctx.window.prompt=()=>answer;await vm.runInContext("editPoolAdmissionWeight({weightPool:pool.id,weight:'4',fairness:'true'})",ctx)};
+  for(const answer of [null,'','0','11','1.5'])await edit(answer);
+  assert.equal(requestOptions.has(route),false);
+  await edit('7');
+  assert.equal(requestOptions.get(route).method,'PATCH');
+  assert.deepEqual(JSON.parse(requestOptions.get(route).body),{admissionWeight:7});
 });
 
 test('pool forms show the network profile and send it only when it changes',()=>{
@@ -2137,6 +2417,20 @@ test('Docker hosts show whether they can enforce internet-only networking',()=>{
   const reason={'docker.egress-unavailable-reason':'iptables_rules_rejected'};
   assert.equal(text({...reason,'docker.egress-isolation':'unprotected'}),'isolation lost, workers may be unrestricted (iptables rules rejected)');
   assert.equal(text({...reason,'docker.egress-isolation':'workers_stopped'}),'isolation lost, workers stopped (iptables rules rejected)');
+});
+
+test('a Docker host without a free network says why it gets no isolated runners',()=>{
+  const {ctx,element}=createDashboard();
+  const render=(provider,systemTags)=>{
+    ctx.hosts=[{id:'h',name:'h',state:'online',provider,systemTags,tags:{}}];
+    vm.runInContext("renderHosts(hosts)",ctx);
+    return element('hosts').innerHTML;
+  };
+  const full={'docker.worker-network-unavailable-reason':'docker_address_pools_exhausted'};
+  assert.match(render('docker',full),/No new isolated runners: Docker has no free network \(docker address pools exhausted\)/);
+  assert.match(render('docker',{'docker.worker-network-unavailable-reason':'docker_test_network_name_taken'}),/No new isolated runners: a Docker network that is not RunnerHub's/);
+  assert.doesNotMatch(render('docker',{}),/No new isolated runners/);
+  assert.doesNotMatch(render('process',full),/No new isolated runners/);
 });
 
 test('publisher with a missing mapping can be disabled even without a DinD host',async()=>{
@@ -2350,18 +2644,21 @@ test('managed redeploy shows installed images and live per-app progress without 
   ctx.apps=[
     {name:'demo',enabled:true,deploying:true,state:'RUNNING',images:['ghcr.io/acme/demo:latest','<untrusted>'],
       apiKey:'sensitive-key',workflowToken:'sensitive-token',lastDeployment:{result:'failed',detail:'<error>'}},
-    {name:'other',enabled:true,state:'RUNNING'},
+    {name:'other',enabled:true,state:'RUNNING',automatic:{lastResult:'skipped-unverified',
+      lastDetail:'Run 5 ended with "failure", not success.',waiting:'Blocked: <wait>'}},
     {name:'runnerhub',protected:true,state:'RUNNING'}
   ];
   vm.runInContext('renderManagedDeployerApps(apps)',ctx);
   const html=element('deployer-apps-list').innerHTML;
   assert.match(html,/Images: ghcr.io\/acme\/demo:latest, &lt;untrusted&gt;/);
   assert.match(html,/Last deployment: failed · &lt;error&gt;/);
+  assert.match(html,/Last publishing run: skipped-unverified · Run 5 ended with &quot;failure&quot;, not success\./);
+  assert.match(html,/Automatic redeploy: Blocked: &lt;wait&gt;/);
   assert.match(html,/data-deployer-enabled="demo" checked disabled/);
   assert.match(html,/data-deployer-redeploy="demo" disabled>Deploying…/);
   assert.match(html,/data-deployer-redeploy="other" >Redeploy now/);
   assert.match(html,/data-deployer-redeploy="runnerhub" disabled/);
-  assert.doesNotMatch(html,/sensitive-|<untrusted>|<error>/);
+  assert.doesNotMatch(html,/sensitive-|<untrusted>|<error>|<wait>/);
 });
 
 test('refresh during an enable request cannot hide its outcome',async()=>{
@@ -2867,10 +3164,12 @@ test('the footer source link works without JavaScript, follows sign-in and reset
   assert.equal(element('source-link').href,'https://github.com/eutelic/runnerhub-public');
 });
 
+const bossAccess={via:'github',user:'github:boss',role:'admin',owner:true};
+
 test('only the owner sees and changes access grants, with CSRF',async()=>{
   const grant={id:'g1',kind:'team',name:'acme/<ops>',role:'viewer',createdAt:'2026-12-22T00:00:00Z'};
   const {ctx,element,calls,requestOptions}=createDashboard({
-    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',access:bossAccess},
     '/api/v1/access-grants':[grant],'/api/v1/access-grants/g1':{}
   });
   ctx.confirm=()=>true;
@@ -2896,7 +3195,7 @@ test('only the owner sees and changes access grants, with CSRF',async()=>{
 test('adding access posts the chosen kind, name and role with CSRF',async()=>{
   let sent=null;
   const {ctx,element}=createDashboard({
-    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',access:bossAccess},
     '/api/v1/access-grants':(_path,options)=>{if(options.method==='POST')sent=options;return []}
   });
   await vm.runInContext('loadAuth()',ctx);
@@ -2924,7 +3223,7 @@ test('a granted user sees their role and no access section',async()=>{
 test('grants from a previous owner are marked inactive',async()=>{
   const grants=[{id:'g1',kind:'user',name:'old',role:'admin',inactive:true},{id:'g2',kind:'user',name:'new',role:'viewer',inactive:false}];
   const {ctx,element}=createDashboard({
-    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'},
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',access:bossAccess},
     '/api/v1/access-grants':()=>grants
   });
   await vm.runInContext('loadAuth()',ctx);
@@ -2944,7 +3243,1170 @@ test('a host shows who enrolled it when that is known',()=>{
   ctx.hosts=[{id:'h1',name:'one',provider:'docker',state:'online',enrolledBy:'github:<octocat>',tags:{}}];
   vm.runInContext('renderHosts(hosts)',ctx);
   assert.match(element('hosts').innerHTML,/Enrolled by github:&lt;octocat&gt;/);
+  ctx.hosts[0].renewedBy='github:<hubot>';
+  vm.runInContext('renderHosts(hosts)',ctx);
+  assert.match(element('hosts').innerHTML,/Enrolled by github:&lt;octocat&gt; · Credential renewed by github:&lt;hubot&gt;/);
+  delete ctx.hosts[0].renewedBy;
   delete ctx.hosts[0].enrolledBy;
   vm.runInContext('renderHosts(hosts)',ctx);
   assert.doesNotMatch(element('hosts').innerHTML,/Enrolled by/);
+});
+
+function sharedPoolForm(endpoints){
+  const dash=createDashboard({'/api/v1/github/runner-groups?org=acme':[],...endpoints});
+  const {ctx,element}=dash;
+  ctx.args=[[{fullName:'acme/api',account:'acme',accountType:'organization',private:true,installationId:77}],
+    [{id:'org1',scope:{kind:'organization',owner:'acme'},scaleSetName:'runnerhub',runnerGroupId:5,githubInstallationId:77,allowedRepositories:['acme/web']}],
+    [],[{id:77,account:'acme',accountType:'organization'}]];
+  element('org-pool-account').value='acme';
+  vm.runInContext('renderOrganizationPoolSetup(...args)',ctx);
+  vm.runInContext('refresh=async()=>{}',ctx);
+  element('org-pool-group').value='5';
+  element('org-pool-repositories').selectedOptions=[{value:'acme/api',disabled:false}];
+  return dash;
+}
+const migrationPath='/api/v1/github/organization-pools/migration';
+
+test('pool migration previews first and applies exactly the confirmed preview',async()=>{
+  const sent=[];
+  const plan={direction:'to-shared',label:'runnerhub',ready:true,previewId:'p1',repositories:['acme/api'],runningJobs:2,blockers:[],notes:[],
+    changes:[{action:'disable',poolName:'<b>api</b>',scope:'acme/api',maxConcurrency:2,detail:'kept'}],
+    confirmations:[{id:'jobs-waiting-1a',code:'jobs-waiting',detail:'jobs may be waiting'}]};
+  const {ctx,element}=sharedPoolForm({[migrationPath]:(_path,options)=>{sent.push(JSON.parse(options.body));return plan}});
+  let asked='';
+  ctx.window.confirm=text=>{asked=text;return false};
+  element('org-pool-name').value='RunnerHub';
+  await vm.runInContext("previewOrganizationMigration('to-shared')",ctx);
+  assert.deepEqual(sent,[{direction:'to-shared',poolId:'org1',repositories:['acme/api']}]);
+  const html=element('org-pool-migration').innerHTML;
+  assert.match(html,/2 running job\(s\) will finish/);
+  assert.match(html,/jobs may be waiting/);
+  assert.match(html,/data-org-pool-migrate-apply/);
+  assert.doesNotMatch(html,/<b>api/);
+  await vm.runInContext('applyOrganizationMigration({})',ctx);
+  assert.match(asked,/jobs may be waiting/);
+  assert.equal(sent.length,1,'declining the confirmation must not send anything');
+  ctx.window.confirm=()=>true;
+  await vm.runInContext('applyOrganizationMigration({})',ctx);
+  assert.deepEqual(sent[1],{direction:'to-shared',poolId:'org1',repositories:['acme/api'],apply:true,previewId:'p1',acknowledge:['jobs-waiting-1a']});
+  await vm.runInContext('applyOrganizationMigration({})',ctx);
+  assert.equal(sent.length,2,'an applied preview cannot be sent again');
+});
+
+test('a blocked or outdated migration preview cannot be applied',async()=>{
+  const {ctx,element,calls}=sharedPoolForm({[migrationPath]:{direction:'to-shared',label:'runnerhub',ready:false,previewId:'p1',repositories:['acme/api'],
+    blockers:[{code:'runner-group',detail:'group does not list acme/api'}]}});
+  const count=()=>calls.filter(x=>x===migrationPath).length;
+  element('org-pool-name').value='runnerhub';
+  await vm.runInContext("previewOrganizationMigration('to-shared')",ctx);
+  assert.match(element('org-pool-migration').innerHTML,/group does not list acme\/api/);
+  assert.doesNotMatch(element('org-pool-migration').innerHTML,/migrate-apply/);
+  await vm.runInContext('applyOrganizationMigration({})',ctx);
+  assert.equal(count(),1);
+  vm.runInContext('organizationMigration.plan.ready=true',ctx);
+  element('org-pool-repositories').handlers.input();
+  await vm.runInContext('applyOrganizationMigration({})',ctx);
+  assert.equal(count(),1,'editing the form discards the preview');
+  element('org-pool-name').value='missing';
+  await vm.runInContext("previewOrganizationMigration('to-dedicated')",ctx);
+  assert.match(element('org-pool-migration').innerHTML,/No shared pool with this label/);
+  assert.equal(count(),1);
+});
+
+test('the migration preview shows the existing pool settings and marks form values that are not used',async()=>{
+  let limit=['acme/api/.github/workflows/ci.yml@main'];
+  const sharedPool={id:'org1',scaleSetName:'runnerhub',egressPolicy:'',maxConcurrency:4,allowedWorkflows:['acme/api/.github/workflows/ci.yml@main'],
+    runnerGroupId:5,isolation:'container-trusted',resources:{cpuMillis:2000,memoryBytes:2**32},hostSelector:{zone:'<ci>'}};
+  const {ctx,element}=sharedPoolForm({[migrationPath]:{direction:'to-shared',label:'runnerhub',ready:true,previewId:'p1',repositories:['acme/api'],sharedPool,
+    get allowedWorkflows(){return limit}}});
+  element('org-pool-name').value='runnerhub';
+  element('org-pool-concurrency').value='2';
+  element('org-pool-isolation').value='container-dind';
+  element('org-pool-workflows').value='acme/api/.github/workflows/other.yml@main';
+  element('org-pool-group').value='6';
+  const fields={'[data-egress-field="policy"]':{value:'internet-only'},'[data-egress-field="allow"]':{value:''}};
+  element('org-pool-egress').querySelector=()=>({dataset:{egressPolicy:'',egressAllow:''},querySelector:key=>fields[key]});
+  const preview=async()=>{await vm.runInContext("previewOrganizationMigration('to-shared')",ctx);return element('org-pool-migration').innerHTML};
+  let html=await preview();
+  assert.match(html,/Network access: <strong>open<\/strong>.*?the form says internet-only, which is not used/);
+  assert.match(html,/Max concurrent runners: <strong>4<\/strong>.*?the form says 2,/);
+  assert.match(html,/Allowed workflows: <strong>acme\/api\/.*?the form says acme\/api\/[^<]*other\.yml@main,/);
+  assert.match(html,/Runner group: <strong>group 5<\/strong>.*?the form says group 6,/);
+  assert.match(html,/Workload class: <strong>Shared standard<\/strong>.*?the form says Restricted shared publisher,/);
+  assert.match(html,/Create \/ update shared pool/);
+  assert.doesNotMatch(html,/<ci>/);
+  fields['[data-egress-field="policy"]'].value='';
+  element('org-pool-concurrency').value='4';element('org-pool-isolation').value='container-trusted';element('org-pool-group').value='5';
+  element('org-pool-workflows').value='acme/api/.github/workflows/ci.yml@main';
+  html=await preview();
+  assert.match(html,/Settings of the shared pool/);
+  assert.doesNotMatch(html,/the form says|Create \/ update/);
+  // A limit that only the GitHub runner group sets is not "all".
+  delete sharedPool.allowedWorkflows;element('org-pool-workflows').value='';
+  html=await preview();
+  assert.match(html,/Allowed workflows: <strong>acme\/api\/[^<]*ci\.yml@main \(set on the GitHub runner group\)<\/strong><\/li>/);
+  limit=null;
+  assert.match(await preview(),/Allowed workflows: <strong>unknown/);
+  limit=[];
+  assert.match(await preview(),/Allowed workflows: <strong>all<\/strong><\/li>/);
+});
+
+test('the shared pool form leaves out blank fields, so an existing limit is kept',async()=>{
+  const {ctx,element,requestOptions}=sharedPoolForm({});
+  const save=async label=>{
+    element('org-pool-name').value=label;
+    await vm.runInContext('saveOrganizationPool(true)',ctx);
+    return JSON.parse(requestOptions.get('/api/v1/github/organization-pools').body);
+  };
+  element('org-pool-group').value='';
+  const identity={organization:'acme',installationId:77,scaleSetName:'RunnerHub',allowedRepositories:['acme/api'],enabled:true};
+  assert.deepEqual(await save('RunnerHub'),identity);
+  assert.doesNotMatch(element('org-pool-status').textContent,/limited to/);
+  element('org-pool-workflows').value=' acme/api/.github/workflows/ci.yml@main, ';
+  element('org-pool-concurrency').value='3';
+  element('org-pool-group').value='5';
+  element('org-pool-isolation').value='container-trusted';
+  assert.deepEqual(await save('RunnerHub'),{...identity,isolation:'container-trusted',maxConcurrency:3,runnerGroupId:5,
+    allowedWorkflows:['acme/api/.github/workflows/ci.yml@main']});
+  // A new pool still needs a runner group.
+  requestOptions.clear();element('org-pool-group').value='';element('org-pool-name').value='another';
+  await vm.runInContext('saveOrganizationPool(true)',ctx);
+  assert.equal(requestOptions.has('/api/v1/github/organization-pools'),false);
+  assert.doesNotMatch(fs.readFileSync(__dirname+'/index.html','utf8'),/id="org-pool-concurrency"[^>]* value=/);
+});
+
+test('choosing a workload class never replaces a typed scale-set label',()=>{
+  const {element}=createDashboard({});
+  const select=element('org-pool-isolation');
+  const labels=(start,...classes)=>{
+    element('org-pool-name').value=start;
+    return classes.map(value=>{select.value=value;select.handlers.change({target:select});return element('org-pool-name').value});
+  };
+  assert.deepEqual(labels('team-ci','container-dind',''),['team-ci','team-ci']);
+  assert.deepEqual(labels('runnerhub-org','container-dind','container-trusted',''),['runnerhub-publisher','runnerhub-org','runnerhub-org']);
+  assert.deepEqual(labels('runnerhub-publisher','container-trusted',''),['runnerhub-org','runnerhub-publisher']);
+  // A label typed in between is the one to bring back.
+  labels('runnerhub-org','container-trusted');
+  element('org-pool-name').handlers.change();
+  assert.deepEqual(labels('runnerhub-publisher','container-trusted',''),['runnerhub-org','runnerhub-publisher']);
+});
+
+test('the shared pool form preselects no runner group or workload class',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/github/runner-groups?org=acme':[{id:5,name:'<ci>',visibility:'selected'},{id:6,name:'all',visibility:'all'}]});
+  element('org-pool-account').value='acme';
+  await vm.runInContext('loadOrganizationRunnerGroups()',ctx);
+  assert.match(element('org-pool-group').innerHTML,/^<option value="">Keep current [^<]*<\/option><option value="5">&lt;ci&gt;[^<]*<\/option>$/);
+  assert.equal(element('org-pool-group').disabled,false);
+  const page=fs.readFileSync(__dirname+'/index.html','utf8');
+  assert.match(page,/id="org-pool-isolation"><option value="">Keep current /);
+});
+
+test('a save that leaves the workflow field blank says that the limit stayed',async()=>{
+  const {ctx,element}=sharedPoolForm({'/api/v1/github/organization-pools':{allowedWorkflows:['a','b']}});
+  element('org-pool-name').value='runnerhub';
+  element('org-pool-workflows').value='';
+  await vm.runInContext('saveOrganizationPool(true)',ctx);
+  assert.match(element('org-pool-status').textContent,/still limited to 2 workflow\(s\), because a blank field keeps the limit/);
+  element('org-pool-workflows').value='a,b';
+  await vm.runInContext('saveOrganizationPool(true)',ctx);
+  assert.doesNotMatch(element('org-pool-status').textContent,/still limited/);
+  assert.match(fs.readFileSync(__dirname+'/index.html','utf8'),/cannot remove a workflow limit.*"allowedWorkflows": \[\]/);
+});
+
+test('refused pool data disappears from the repositories while a form is open',async()=>{
+  const endpoints={'/api/v1/pools':[]};
+  const {ctx,element}=createDashboard(endpoints);
+  await vm.runInContext('refresh()',ctx);
+  element('repos').innerHTML='MARKER';
+  const find=element('repos').querySelector;
+  element('repos').querySelector=selector=>selector==='.repo-config[open]'?{}:find?.(selector);
+  await vm.runInContext('refresh()',ctx);
+  assert.equal(element('repos').innerHTML,'MARKER');
+  endpoints['/api/v1/pools']=httpError(403,'refused');
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('repos').innerHTML,/Runner pools could not be loaded/);
+});
+
+test('turning a shared pool on or off sends no settings from the page',async()=>{
+  const {ctx,element,requestOptions}=sharedPoolForm({});
+  vm.runInContext("Object.assign(organizationPoolRecords.get('org1'),{allowedWorkflows:['old'],maxConcurrency:9,isolation:'container-dind',resources:{cpuMillis:1},admissionWeight:4})",ctx);
+  element('org-pool-workflows').value='acme/api/.github/workflows/ci.yml@main';
+  element('org-pool-concurrency').value='3';
+  for(const enabled of [true,false]){
+    await vm.runInContext('saveOrganizationPool('+enabled+",organizationPoolRecords.get('org1'))",ctx);
+    assert.deepEqual(JSON.parse(requestOptions.get('/api/v1/github/organization-pools').body),
+      {organization:'acme',installationId:77,scaleSetName:'runnerhub',allowedRepositories:['acme/web'],enabled});
+  }
+});
+
+test('the migration preview lists every pool setting',()=>{
+  // A field that pools gain must be shown, or named here with a reason.
+  const notShown=['id','name','scope','labels','scaleSetName','githubInstallationId','allowedRepositories','scaleSetDisabled', // identity and the move itself
+    'trustClass','learningResetAt','githubRepositoryIds'];
+  const model=fs.readFileSync(__dirname+'/../internal/core/model.go','utf8').match(/type RunnerPool struct \{([\s\S]*?)\n\}/)[1];
+  const fields=[...model.matchAll(/json:"([^",]+)/g)].map(x=>x[1]);
+  assert.ok(fields.includes('admissionWeight'));
+  const shown=source.match(/function organizationMigrationSettings[\s\S]*?\n\}/)[0]+source.match(/function poolEgressPolicy[\s\S]*?\n\}/)[0];
+  assert.deepEqual(fields.filter(x=>!notShown.includes(x)&&!new RegExp('pool\\??\\.'+x+'\\b').test(shown)),[]);
+});
+
+test('the migration preview names the fixed and the adaptive warm runners',()=>{
+  const {ctx}=createDashboard();
+  const shown=pool=>{ctx.pool={maxConcurrency:4,...pool};return vm.runInContext('organizationMigrationSettings(pool,[],true)',ctx).match(/Warm runners: <strong>(.*?)<\/strong>/)[1]};
+  assert.equal(shown({minIdle:0}),'none');
+  assert.equal(shown({minIdle:1}),'1 for up to 1800 s');
+  assert.equal(shown({minIdle:0,adaptiveWarmMax:2,maxIdleAgeSeconds:600}),'adaptive, 0 to 2 (minimum idle 0) for up to 600 s');
+});
+
+test('a moved repository edits the shared pool that serves it, not its disabled pools',()=>{
+  const {ctx,element}=createDashboard();
+  const scope={kind:'repository',owner:'acme',repository:'api'};
+  ctx.repos=[{fullName:'acme/api',account:'acme',accountType:'organization',private:true,installationId:77}];
+  const org={scope:{kind:'organization',owner:'acme'},githubInstallationId:77,allowedRepositories:['acme/api','acme/web'],resources:{cpuMillis:3000,memoryBytes:2**33}};
+  ctx.pools=[{id:'ded',scope,scaleSetName:'runnerhub',githubInstallationId:77,scaleSetDisabled:true,resources:{cpuMillis:1000,memoryBytes:2**30}},
+    {id:'ded-pub',scope,scaleSetName:'runnerhub-publisher',isolation:'container-dind',githubInstallationId:77,scaleSetDisabled:true,resources:{}},
+    {...org,id:'org1',scaleSetName:'runnerhub',isolation:'container-trusted',maxConcurrency:4},
+    {...org,id:'org2',scaleSetName:'runnerhub-publisher',isolation:'container-dind',maxConcurrency:1}];
+  const draw=()=>{vm.runInContext('renderRepos(repos,pools,[],[],[],[])',ctx);return element('repos').innerHTML};
+  let html=draw();
+  assert.match(html,/Configure shared pool resources/);
+  assert.match(html,/applies to all 2 of its repositories/);
+  assert.match(html,/data-resource-action="update"[^>]*data-pool-id="org1"/);
+  assert.doesNotMatch(html,/data-resource-action="update"[^>]*data-pool-id="ded"/);
+  assert.match(html,/Publisher jobs use the shared pool @acme \/ runnerhub-publisher/);
+  assert.doesNotMatch(html,/data-publisher-action/);
+  // After a move back the dedicated pools serve the repository again.
+  ctx.pools=ctx.pools.map(p=>({...p,scaleSetDisabled:p.scope.kind==='organization'}));
+  html=draw();
+  assert.match(html,/Configure runner resources/);
+  assert.match(html,/data-resource-action="update"[^>]*data-pool-id="ded"/);
+  assert.match(html,/data-publisher-action/);
+  assert.doesNotMatch(html,/shared pool resources|use the shared pool/);
+});
+
+test('shared pool usage shows missing measurements as unknown',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.usage={pools:[{organization:'acme',label:'runnerhub',eligibleRepositories:3,maxConcurrency:4,demand:{runningJobs:1,startingRunners:0,availableJobs:null},
+    before:{startedJobs:2,queueWait:{samples:2,p50Seconds:10,p95Seconds:90}},after:{startedJobs:1,queueWait:{samples:0,p50Seconds:null,p95Seconds:null}},
+    repositories:[{repository:'acme/<x>',runningJobs:0,sharedSince:null}]}],limitations:['note']};
+  vm.runInContext('renderOrganizationPoolUsage(usage)',ctx);
+  const html=element('org-pool-usage').innerHTML;
+  assert.match(html,/3 eligible repositories · 1 of 4 running · 0 starting · unknown waiting/);
+  assert.match(html,/1\.5m · 2\/2/);
+  assert.match(html,/— · 0\/1/);
+  assert.match(html,/no job yet/);
+  assert.doesNotMatch(html,/acme\/<x>/);
+});
+
+test('grants say when the App cannot read members, and hosts to check are listed',async()=>{
+  const problem='The GitHub App has no permission to read the members of <acme>.';
+  let hosts=[{id:'h1',name:'<one>',state:'offline',enrolledBy:'github:gone',adminAccess:'no'},
+    {id:'h2',name:'two',state:'online',schedulingDisabled:true,enrolledBy:'github:maybe',adminAccess:'unknown'},
+    {id:'h3',name:'three',state:'online',enrolledBy:'github:boss',renewedBy:'github:<gone>',adminAccess:'no'}];
+  const {ctx,element}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',access:bossAccess},
+    '/api/v1/access-grants':[{id:'g1',kind:'org',name:'acme',role:'viewer',problem},{id:'g2',kind:'team',name:'acme/ops',role:'admin',problem}],
+    '/api/v1/access-grants/hosts':()=>hosts
+  });
+  await vm.runInContext('loadAuth()',ctx);
+  await vm.runInContext('loadAccessGrants()',ctx);
+  const html=element('access-grants').innerHTML;
+  assert.equal(html.split('no permission to read the members of &lt;acme&gt;').length,2); // Said once.
+  assert.match(html,/viewer \(see note\)/);
+  const review=element('access-hosts').innerHTML;
+  assert.match(review,/&lt;one&gt;/);
+  assert.match(review,/None under this name/);
+  assert.match(review,/github:&lt;gone&gt;/);
+  assert.match(review,/None under at least one of these names/);
+  assert.match(review,/Unknown: an organization or team grant/);
+  assert.match(review,/online \(scheduling disabled\)/);
+  hosts=[];
+  await vm.runInContext('loadAccessGrants()',ctx);
+  assert.equal(element('access-hosts').innerHTML,'');
+});
+
+test('a failed host check does not hide the grants',async()=>{
+  const {ctx,element}=createDashboard({
+    '/auth/github/status':{enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',access:bossAccess},
+    '/api/v1/access-grants':[{id:'g1',kind:'user',name:'octocat',role:'viewer'}],
+    '/api/v1/access-grants/hosts':()=>{throw new Error('store <down>')}
+  });
+  await vm.runInContext('loadAuth()',ctx);
+  await vm.runInContext('loadAccessGrants()',ctx);
+  assert.match(element('access-grants').innerHTML,/octocat/);
+  assert.match(element('access-hosts').innerHTML,/Could not check who enrolled your hosts: .*&lt;down&gt;/);
+});
+
+test('owner-only enrollment blocks the machine form for granted admins only',async()=>{
+  const status={enabled:true,authenticated:true,csrf:'csrf',user:'octocat',role:'admin',ownerOnlyEnrollment:true};
+  const {ctx,element}=createDashboard({'/auth/github/status':()=>status});
+  const blocked=()=>[element('add-machine').disabled,element('machine-scan-fingerprint').disabled,
+    !element('machine-owner-only').classList.contains('hidden')].map(Boolean);
+  await vm.runInContext('loadAuth()',ctx);
+  assert.deepEqual(blocked(),[true,true,true]);
+  status.owner=true;
+  await vm.runInContext('loadAuth()',ctx);
+  assert.deepEqual(blocked(),[false,false,false]);
+  delete status.owner;delete status.ownerOnlyEnrollment;
+  await vm.runInContext('loadAuth()',ctx);
+  assert.deepEqual(blocked(),[false,false,false]);
+});
+
+const signedOutFleet=/Sign in to view your runner fleet/;
+
+test('people the API accepts without GitHub get the dashboard, their name and role, and no sign-out',async()=>{
+  for(const [access,account,status] of [
+    [{via:'proxy',user:'alice <a@x>',role:'viewer',owner:false},'alice <a@x> · viewer',/sign-in proxy signed you in as alice <a@x> with viewer access/],
+    [{via:'local',user:'local',role:'admin',owner:true},'No sign-in · admin',/every program on this machine has admin access/]
+  ]){
+    const {ctx,element,calls}=createDashboard({'/auth/github/status':{enabled:false,access}});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    assert.ok(calls.includes('/api/v1/hosts'));
+    assert.doesNotMatch(element('fleet-overview').innerHTML,signedOutFleet);
+    assert.match(element('data-freshness').textContent,/^Updated/);
+    assert.equal(element('account').textContent,account);
+    assert.match(element('authstatus').textContent,status);
+    assert.equal(element('logout').classList.contains('hidden'),true);
+    assert.equal(element('login').classList.contains('hidden'),true);
+    // These need a GitHub session.
+    assert.equal(calls.some(path=>path.startsWith('/api/v1/github/')||path.startsWith('/api/v1/access-grants')),false);
+    await vm.runInContext('loadHistory()',ctx);
+    assert.ok(calls.some(path=>path.startsWith('/api/v1/workers/history')));
+  }
+});
+
+test('a visitor without access sees only the sign-in page',async()=>{
+  for(const status of [{enabled:false},{enabled:true,authenticated:false},{enabled:false,setupUrl:'/setup/github-app'}]){
+    const {ctx,element,calls}=createDashboard({'/auth/github/status':status});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    assert.deepEqual(calls,['/auth/github/status']);
+    assert.match(element('fleet-overview').innerHTML,signedOutFleet);
+    assert.equal(element('account').textContent,'');
+    assert.equal(element('data-freshness').textContent,'Sign in required');
+  }
+});
+
+test('losing or changing a proxy sign-in clears what the last person saw',async()=>{
+  const access={via:'proxy',user:'alice',role:'admin',owner:true};
+  const {ctx,element,endpoints}=createDashboard({
+    '/auth/github/status':{enabled:false,access},
+    '/api/v1/hosts':[{id:'h1',name:'alice-box',state:'online',priority:0,userTags:{}}]
+  });
+  element('apitoken').value='';
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('hosts').innerHTML,/alice-box/);
+  endpoints['/auth/github/status']={enabled:false,access:{...access,user:'bob',role:'viewer'}};
+  endpoints['/api/v1/hosts']=new Error('offline');
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('account').textContent,'bob · viewer');
+  assert.doesNotMatch(element('hosts').innerHTML,/alice-box/);
+  endpoints['/auth/github/status']={enabled:false};
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('account').textContent,'');
+  assert.match(element('fleet-overview').innerHTML,signedOutFleet);
+});
+
+test('the status request carries the API token, and a new token is checked at once',async()=>{
+  const sent=[];
+  const {ctx,element}=createDashboard({'/auth/github/status':(_path,options)=>{
+    sent.push(options.headers.authorization);
+    return {enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin',
+      access:options.headers.authorization?{via:'key',user:'ci',role:'viewer',owner:false}:{via:'github',user:'github:boss',role:'admin',owner:true}};
+  }});
+  await vm.runInContext('refresh()',ctx);
+  assert.equal(element('account').textContent,'API key ci · viewer');
+  // The GitHub session is still there to sign out of.
+  assert.equal(element('logout').classList.contains('hidden'),false);
+  element('apitoken').value='';
+  element('apitoken').handlers.input();
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('account').textContent,'API key ci · viewer');
+  element('apitoken').handlers.change();
+  await flushMicrotasks();
+  assert.deepEqual(sent,['Bearer test-token','Bearer test-token',undefined]);
+  assert.equal(element('account').textContent,'@boss');
+});
+
+test('owner-only enrollment follows the credential the API uses',async()=>{
+  const {ctx,element,endpoints}=createDashboard({'/auth/github/status':{enabled:false,ownerOnlyEnrollment:true,access:{via:'proxy',user:'alice',role:'operator',owner:false}}});
+  await vm.runInContext('loadAuth()',ctx);
+  assert.equal(element('add-machine').disabled,true);
+  endpoints['/auth/github/status']={enabled:true,authenticated:true,user:'octocat',role:'admin',ownerOnlyEnrollment:true,access:{via:'key',user:'ops',role:'admin',owner:true}};
+  await vm.runInContext('loadAuth()',ctx);
+  assert.equal(element('add-machine').disabled,false);
+});
+
+test('back and forward on Activity reload the history for every visitor the API accepts',async()=>{
+  for(const [status,loads] of [
+    [{enabled:false,access:{via:'proxy',user:'alice',role:'viewer',owner:false}},1],
+    [{enabled:false,access:{via:'local',user:'local',role:'admin',owner:true}},1],
+    [{enabled:false},0]
+  ]){
+    const {ctx,element,calls}=createDashboard({'/auth/github/status':status});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    vm.runInContext('activityPageVisible=()=>true',ctx);
+    calls.length=0;
+    ctx.window.handlers.popstate.at(-1)();
+    await flushMicrotasks();
+    assert.equal(calls.filter(path=>path.startsWith('/api/v1/workers/history')).length,loads);
+  }
+});
+
+test('with a GitHub session and another credential, the dashboard follows the one the API uses',async()=>{
+  const github={enabled:true,authenticated:true,csrf:'csrf',user:'boss',owner:true,role:'admin'};
+  for(const [access,token,account,text,section] of [
+    [{via:'proxy',user:'alice',role:'viewer',owner:false},'','alice · viewer',/signed you in as alice with viewer access.*also signed in with GitHub as @boss/,false],
+    [{via:'key',user:'ci',role:'viewer',owner:false},'k','API key ci · viewer',/API key "ci" with viewer access.*@boss/,false],
+    [undefined,'wrong','API key not accepted',/does not accept the API key.*@boss/,false],
+    [{via:'key',user:'ops',role:'admin',owner:true},'k','API key ops · admin',/with admin access.*@boss/,true],
+    [bossAccess,'','@boss',/^Connected repositories can run/,true]
+  ]){
+    const {ctx,element,calls}=createDashboard({'/auth/github/status':{...github,access}});
+    element('apitoken').value=token;
+    await vm.runInContext('refresh()',ctx);
+    assert.equal(element('account').textContent,account);
+    assert.equal(element('account').title,account);
+    assert.match(element('authstatus').textContent,text);
+    assert.equal(!element('access-section').classList.contains('hidden'),section,account);
+    assert.equal(calls.includes('/api/v1/access-grants'),section,account);
+  }
+});
+
+test('an expired proxy sign-in clears the page and offers a reload',async()=>{
+  const html=(status,extra={})=>({raw:{ok:status<300,status,headers:new Map([['content-type','text/html; charset=utf-8']]),
+    text:async()=>'<h1>login</h1>',json:async()=>JSON.parse('<h1>login</h1>'),...extra}});
+  const redirect={raw:{type:'opaqueredirect',ok:false,status:0,headers:new Map(),text:async()=>'',json:async()=>JSON.parse('')}};
+  for(const answer of [html(401),html(200),redirect,html(401,{headers:new Map([['content-type','text/plain']])}),html(403),html(403,{headers:new Map([['content-type','application/json']])})]){
+    const status={enabled:false,access:{via:'proxy',user:'alice',role:'admin',owner:true}};
+    const {ctx,element,endpoints,calls,requestOptions}=createDashboard({'/auth/github/status':status,
+      '/api/v1/hosts':[{id:'h1',name:'alice-box',state:'online',priority:0,userTags:{}}]});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    assert.match(element('hosts').innerHTML,/alice-box/);
+    // Without this, a redirect to another site looks like an outage.
+    assert.equal(requestOptions.get('/auth/github/status').redirect,'manual');
+    endpoints['/auth/github/status']=answer;
+    calls.length=0;
+    await vm.runInContext('refresh(true)',ctx);
+    assert.deepEqual(calls,['/auth/github/status']);
+    assert.match(element('fleet-overview').innerHTML,/sign-in may have expired.*href="\/">Reload</);
+    assert.match(element('authstatus').textContent,/sign-in may have expired/);
+    assert.equal(element('account').textContent,'');
+    assert.equal(element('msg').textContent,'');
+    assert.doesNotMatch(element('hosts').innerHTML,/alice-box/);
+    // It recovers by itself once the person has signed in again elsewhere.
+    endpoints['/auth/github/status']=status;
+    await vm.runInContext('refresh()',ctx);
+    assert.equal(element('account').textContent,'alice · admin');
+    assert.match(element('hosts').innerHTML,/alice-box/);
+  }
+  const {ctx,element,endpoints,requestOptions}=createDashboard({'/api/v1/hosts':html(200)});
+  await assert.rejects(vm.runInContext("j('/api/v1/hosts')",ctx),{message:/sign-in may have expired/,status:401});
+  assert.equal(requestOptions.get('/api/v1/hosts').redirect,'manual');
+  // An outage is not an expired sign-in.
+  endpoints['/auth/github/status']=html(502);
+  await vm.runInContext('refresh(true)',ctx);
+  assert.doesNotMatch(element('authstatus').textContent,/expired/);
+});
+
+// A page with every id of index.html. Whether a real document is cleared too is
+// tested in dashboard-browser.cjs, which needs a browser.
+function wholePage(dash){
+  const page=[...fs.readFileSync(__dirname+'/index.html','utf8').matchAll(/<([a-z0-9]+)\b[^>]*?\sid="([^"]+)"/g)].map(([,tag,id])=>{
+    const node=dash.element(id);
+    node.tagName=tag.toUpperCase();
+    Object.defineProperty(node,'childNodes',{get(){return this.innerHTML||this.textContent?[{}]:[]}});
+    node.replaceChildren=()=>{node.innerHTML=node.textContent=''};
+    return node;
+  });
+  assert.ok(page.length>150);
+  dash.ctx.Option=class{};
+  dash.ctx.document.body.childNodes=page;
+  vm.runInContext('rememberPage()',dash.ctx);
+  const fixed=['apitoken','login','install','logout','legacy-auth','refresh-now','auto-refresh','repo-show-public'];
+  return {
+    fill(){
+      for(const node of page){
+        if(fixed.includes(node.id))continue;
+        if(/^(INPUT|TEXTAREA)$/.test(node.tagName))node.value='MARKER';
+        else node.textContent='MARKER';
+        if(!['account','authstatus','data-freshness'].includes(node.id))node.innerHTML='MARKER';
+      }
+    },
+    left:()=>page.filter(node=>[node.innerHTML,node.textContent,node.value,node.title].some(x=>String(x).includes('MARKER'))).map(node=>node.id)
+  };
+}
+const nextTask=()=>new Promise(resolve=>setTimeout(resolve,5));
+
+test('signing out in any way leaves nothing of the fleet on the page, also after late answers',async()=>{
+  const proxy={enabled:false,access:{via:'proxy',user:'MARKER',role:'admin',owner:true}};
+  const github={enabled:true,authenticated:true,csrf:'csrf',user:'MARKER',owner:true,role:'admin',access:bossAccess};
+  const html={raw:{ok:false,status:401,headers:new Map([['content-type','text/html']])}};
+  for(const [before,after,token,action] of [
+    [proxy,html,'','refresh(true)'],
+    [proxy,{raw:{...html.raw,status:403}},'','refresh(true)'],
+    [proxy,{enabled:false},'','refresh(true)'],
+    [github,{enabled:true,authenticated:false},'','logout()'],
+    [{...proxy,access:{...proxy.access,via:'key'}},{enabled:false},'secret','els.token.value="";els.token.handlers.input();els.token.handlers.change()']
+  ]){
+    const dash=createDashboard({'/auth/github/status':before,'/auth/logout':{},'/api/v1/hosts':[{id:'h',name:'MARKER',state:'online',userTags:{}}],
+      '/api/v1/pools':[{id:'p',name:'MARKER',scope:{kind:'repository',owner:'MARKER',repository:'r'}}],
+      '/api/v1/github/connected-repositories':[{fullName:'MARKER/r',private:true,installationId:42}],'/api/v1/github/installations':[{id:42,account:'MARKER'}]});
+    const {ctx,element,endpoints,calls,location,session}=dash;
+    element('apitoken').value=token;
+    const page=wholePage(dash);
+    await vm.runInContext('refresh()',ctx);
+    assert.match(element('data-freshness').textContent,/^Updated/,element('fleet-data-warning').textContent);
+    vm.runInContext("setMachineBootstrap('working',{name:'MARKER',operationId:'o'})",ctx);
+    location.search='?h_repository=MARKER&other=1';
+    let answerHistory,refuseChange;
+    endpoints['/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=']=()=>new Promise(resolve=>{answerHistory=resolve});
+    endpoints['/api/v1/change']=()=>new Promise((_,reject)=>{refuseChange=reject});
+    void vm.runInContext('loadHistory()',ctx);
+    void vm.runInContext("j('/api/v1/change').catch(e=>message('MARKER: '+e.message))",ctx);
+    await flushMicrotasks();
+    // A feature that reports its own result once the refresh is over.
+    const report=vm.runInContext("async()=>{await refresh();document.getElementById('hosts').innerHTML='MARKER'}",ctx);
+    page.fill();
+    endpoints['/auth/github/status']=after;
+    await vm.runInContext(action,ctx);
+    await report();
+    await nextTask();
+    assert.equal(element('data-freshness').textContent,'Sign in required');
+    assert.deepEqual(page.left(),[],action);
+    assert.equal(location.search,'?other=1');
+    assert.equal(session.has('runnerhub-machine-bootstrap-v1'),false);
+    answerHistory({items:[{id:'w',repository:'MARKER',state:'deleted'}],total:1});
+    refuseChange(new Error('MARKER is busy'));
+    await nextTask();
+    assert.deepEqual(page.left(),[],action+', after late answers');
+    // What the features remember must not bring anything back either.
+    calls.length=0;
+    vm.runInContext('rerenderRepositories();updateBulkCount();renderMachineBootstrap();updateHistoryFilterSuggestions();void refreshRecentOperations();void refreshMachineOperation();void loadHistory()',ctx);
+    await nextTask();
+    assert.deepEqual(page.left(),[],action);
+    assert.deepEqual(calls,[]);
+    // Nor may the next person to sign in see it.
+    for(const path of Object.keys(endpoints))if(path.startsWith('/api/'))delete endpoints[path];
+    endpoints['/auth/github/status']={enabled:false,access:{via:'proxy',user:'bob',role:'viewer',owner:false}};
+    await vm.runInContext('refresh(true)',ctx);
+    vm.runInContext('rerenderRepositories();renderMachineBootstrap()',ctx);
+    assert.match(element('data-freshness').textContent,/^Updated/);
+    assert.deepEqual(page.left(),[],action+', then someone else');
+  }
+});
+
+test('an answer for the previous person never reaches the next one',async()=>{
+  const as=user=>({enabled:false,access:{via:'proxy',user,role:'admin',owner:true}});
+  for(const failed of [false,true]){
+    const {ctx,element,endpoints}=createDashboard({'/auth/github/status':as('alice')});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    let answer;
+    endpoints['/api/v1/slow']=()=>new Promise((resolve,reject)=>{answer=failed?reject:resolve});
+    const late=vm.runInContext("j('/api/v1/slow')",ctx);
+    await flushMicrotasks();
+    endpoints['/auth/github/status']=as('bob');
+    await vm.runInContext('refresh(true)',ctx);
+    answer(failed?new Error('alice-box is busy'):{name:'alice-box'});
+    // Not even as an error: the caller could put a name into the message.
+    assert.equal(await Promise.race([late.then(()=>'answered',()=>'failed'),nextTask()]),undefined);
+  }
+});
+
+test('a signed-out visitor keeps the history filters of the link they opened',async()=>{
+  const refused=Object.assign(new Error('unauthorized'),{status:401,response:{error:'unauthorized'}});
+  const dash=createDashboard({'/auth/github/status':{enabled:false},'/api/v1/operations?limit=10':refused});
+  dash.element('apitoken').value='';
+  dash.location.search='?h_repository=a%2Fb';
+  wholePage(dash);
+  const early=vm.runInContext('restoreHistoryFiltersFromURL();refreshRecentOperations()',dash.ctx);
+  await vm.runInContext('refresh()',dash.ctx);
+  await early;
+  await nextTask();
+  assert.equal(dash.element('history-repo').value,'a/b');
+  assert.equal(dash.location.search,'?h_repository=a%2Fb');
+});
+
+const proxyUser=(user,role='admin')=>({enabled:false,access:{via:'proxy',user,role,owner:role==='admin'}});
+const proxyPage=status=>({raw:{ok:status<300,status,headers:new Map([['content-type','text/html']]),text:async()=>'<h1>no</h1>',json:async()=>JSON.parse('<h1>')}});
+
+test("a proxy's 403 page for a request asks once who is looking and clears nothing by itself",async()=>{
+  const {ctx,element,endpoints,calls}=createDashboard({'/auth/github/status':proxyUser('alice'),
+    '/api/v1/hosts':[{id:'h',name:'alice-box',state:'online',userTags:{}}],'/api/v1/latency?window=30d':{pools:[]}});
+  element('apitoken').value='';
+  await vm.runInContext('refresh()',ctx);
+  for(const path of ['/api/v1/hosts','/api/v1/pools','/api/v1/change'])endpoints[path]=proxyPage(403);
+  calls.length=0;
+  await vm.runInContext('refresh()',ctx);
+  await nextTask();
+  assert.equal(calls.filter(path=>path==='/auth/github/status').length,1);
+  assert.match(element('hosts').innerHTML,/alice-box/);
+  assert.match(element('fleet-data-warning').textContent,/proxy in front of RunnerHub refused this \(HTTP 403\)/);
+  await assert.rejects(vm.runInContext("j('/api/v1/change')",ctx),error=>/refused this/.test(error.message)&&error.status===undefined);
+  assert.equal(calls.filter(path=>path==='/auth/github/status').length,1);
+  // The same refusal clears the page if the sign-in really is over.
+  vm.runInContext('signInCheckedAt=0',ctx);
+  endpoints['/auth/github/status']=proxyPage(403);
+  await assert.rejects(vm.runInContext("j('/api/v1/change')",ctx));
+  await nextTask();
+  assert.equal(element('data-freshness').textContent,'Sign in required');
+  assert.doesNotMatch(element('hosts').innerHTML,/alice-box/);
+});
+
+test('a page that Back brings out of memory stays hidden until the same person is confirmed',async()=>{
+  const down=proxyPage(502);
+  for(const [answer,shown,kept] of [[proxyUser('alice'),true,true],[proxyUser('alice','viewer'),true,true],
+    [proxyUser('bob'),true,false],[proxyPage(403),true,false],[{enabled:false},true,false],[down,false,true],[new Error('offline'),false,true]]){
+    const dash=createDashboard({'/auth/github/status':proxyUser('alice'),'/api/v1/hosts':[{id:'h',name:'alice-box',state:'online',userTags:{}}]});
+    const {ctx,element,document,endpoints}=dash;
+    const hidden=()=>document.body.classList.names.has('checking-sign-in');
+    element('apitoken').value='';
+    wholePage(dash);
+    await vm.runInContext('refresh()',ctx);
+    element('machine-password').value='secret';
+    vm.runInContext('hidePage()',ctx); // pagehide
+    assert.equal(hidden(),true);
+    endpoints['/auth/github/status']=()=>new Promise(()=>{});
+    vm.runInContext('checkRestoredPage()',ctx);
+    await nextTask();
+    assert.equal(hidden(),true);
+    vm.runInContext('activeRefreshController.abort()',ctx);
+    await nextTask();
+    assert.equal(hidden(),true);
+    // A status that was asked for before the page was put away proves nothing.
+    let old;
+    endpoints['/auth/github/status']=()=>new Promise(resolve=>{old=resolve});
+    vm.runInContext('pageHidden=false;void refresh(true)',ctx);
+    await flushMicrotasks();
+    vm.runInContext('hidePage()',ctx);
+    let now;
+    endpoints['/auth/github/status']=()=>new Promise(resolve=>{now=resolve});
+    old(proxyUser('alice'));
+    await flushMicrotasks();
+    assert.equal(hidden(),true);
+    vm.runInContext('checkRestoredPage()',ctx);
+    await nextTask();
+    assert.equal(hidden(),true);
+    assert.match(element('sign-in-check').textContent,/Checking your sign-in/);
+    endpoints['/auth/github/status']=answer;
+    now(proxyPage(502));
+    await nextTask();
+    // Without an answer it says why, and the timer asks again.
+    if(hidden())await vm.runInContext('refresh()',ctx);
+    assert.equal(hidden(),!shown);
+    if(!shown)assert.match(element('sign-in-check').textContent,/stays hidden.*(HTTP 502|offline)/);
+    else assert.equal(element('sign-in-check').textContent,'');
+    assert.equal(element('machine-password').value,kept?'secret':'');
+    if(!shown){
+      endpoints['/auth/github/status']=proxyUser('alice');
+      await vm.runInContext('refresh()',ctx);
+      assert.equal(hidden(),false);
+    }
+  }
+});
+
+test("adding a machine for the last person writes nothing into the next person's page",async()=>{
+  for(const failed of [false,true]){
+    const {ctx,element,endpoints,session}=createDashboard({'/auth/github/status':proxyUser('alice')});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    for(const id of ['machine-address','machine-user','machine-name','machine-host-fingerprint'])element(id).value='alice-box';
+    let answer;
+    endpoints['/api/v1/hosts/bootstrap-operations']=()=>new Promise((resolve,reject)=>{answer=failed?reject:resolve});
+    void vm.runInContext('addMachine()',ctx);
+    const never=()=>new Promise(()=>{});
+    Object.assign(endpoints,{'/api/v1/fleet-alert-delivery/test':never,'/api/v1/deployer/apps':never,'/api/v1/operations/o':never});
+    void vm.runInContext("sendAlertDeliveryTest();loadManagedDeployerApps(true);changeAccess(()=>j('/api/v1/fleet-alert-delivery/test'));refreshMachineOperation.call(machineBootstrap.operationId='o')",ctx);
+    await flushMicrotasks();
+    assert.equal(vm.runInContext('machineOperationPolling&&accessGrantsBusy&&alertTestPending&&deployerAppsBusy',ctx),true);
+    assert.match(session.get('runnerhub-machine-bootstrap-v1'),/alice-box/);
+    endpoints['/auth/github/status']=proxyUser('bob');
+    await vm.runInContext('refresh(true)',ctx);
+    answer(failed?new Error('alice-box'):{id:'o',target:'alice-box'});
+    await nextTask();
+    assert.equal(session.has('runnerhub-machine-bootstrap-v1'),false);
+    assert.doesNotMatch(element('machine-bootstrap-status').innerHTML+element('msg').textContent,/alice-box/);
+    // The next person's own actions are not blocked by it.
+    assert.equal(vm.runInContext('machineOperationPolling||bulkConnecting||accessGrantsBusy||alertTestPending||deployerAppsBusy',ctx),false);
+  }
+});
+
+test('another role of the same person keeps forms and results, and drops only what it may not see',async()=>{
+  const refused=Object.assign(new Error('x'),{status:403,response:{error:'forbidden'}});
+  const down=Object.assign(new Error('x'),{status:500,response:{error:'down'}});
+  const {ctx,element,endpoints,session}=createDashboard({'/auth/github/status':proxyUser('alice'),
+    '/api/v1/hosts':[{id:'h',name:'visible-box',state:'online',userTags:{}}],
+    '/api/v1/audit?limit=12':[{actor:'x',action:'secret-action',result:'ok'}],'/api/v1/scalesets/status':[{poolId:'secret'}],
+    '/api/v1/operations?limit=10':[{id:'o',target:'secret-machine',state:'succeeded'}],
+    '/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=':{items:[{id:'w',repository:'secret/repo',state:'deleted'}],total:1}});
+  element('apitoken').value='';
+  await vm.runInContext('refresh()',ctx);
+  await vm.runInContext('loadHistory()',ctx);
+  await nextTask();
+  assert.match(element('history-results').innerHTML,/secret\/repo/);
+  assert.match(element('machine-operations').innerHTML,/secret-machine/);
+  element('machine-name').value='half-typed';
+  element('smoke-job-url').value='https://example.test';
+  vm.runInContext("setMachineBootstrap('succeeded',{name:'my-machine'});message('Saved.','success');hostDrafts.set('h',{priority:5});bulkSelected.add('a/b');connectAllResults.set('a/b',{ok:true})",ctx);
+  endpoints['/auth/github/status']=proxyUser('alice','viewer');
+  endpoints['/api/v1/audit?limit=12']=refused;
+  // What cannot be read now may be something the role lost.
+  endpoints['/api/v1/operations?limit=10']=down;
+  endpoints['/api/v1/scalesets/status']=down;
+  assert.equal(vm.runInContext('snapshot.scalesets.length',ctx),1);
+  await vm.runInContext('refresh(true)',ctx);
+  await nextTask();
+  assert.equal(element('account').textContent,'alice · viewer');
+  assert.match(element('hosts').innerHTML,/visible-box/);
+  assert.equal(vm.runInContext('snapshot.scalesets',ctx),undefined);
+  for(const id of ['audit','machine-operations','history-results'])assert.doesNotMatch(element(id).innerHTML,/secret/,id);
+  assert.equal(element('machine-name').value,'half-typed');
+  assert.equal(element('smoke-job-url').value,'https://example.test');
+  assert.equal(element('msg').textContent,'Saved.');
+  assert.match(element('machine-bootstrap-status').innerHTML,/my-machine/);
+  assert.match(session.get('runnerhub-machine-bootstrap-v1'),/my-machine/);
+  assert.equal(vm.runInContext('hostDrafts.size+bulkSelected.size+connectAllResults.size',ctx),3);
+});
+
+test('history entries from before a sign-out or of someone else do not fill the filters',async()=>{
+  const {ctx,element,endpoints,location,history}=createDashboard({'/auth/github/status':proxyUser('alice')});
+  element('apitoken').value='';
+  await vm.runInContext('refresh()',ctx);
+  element('history-repo').value='alice/secret';
+  vm.runInContext('writeHistoryFiltersToURL()',ctx);
+  const old={state:history.state,search:location.search};
+  const back=entry=>{history.state=entry.state;location.search=entry.search;ctx.window.handlers.popstate.at(-1)()};
+  element('history-repo').value='';
+  back(old); // Her own.
+  assert.equal(element('history-repo').value,'alice/secret');
+  endpoints['/auth/github/status']=proxyPage(403);
+  await vm.runInContext('refresh(true)',ctx);
+  for(const user of ['alice','bob']){
+    endpoints['/auth/github/status']=proxyUser(user);
+    await vm.runInContext('refresh(true)',ctx);
+    back(old);
+    assert.equal(element('history-repo').value,'');
+    assert.equal(location.search,'');
+  }
+  // A jump within the page makes an entry without a mark. It is the visitor's own.
+  back({state:null,search:'?h_repository=bob%2Fapp'});
+  assert.equal(element('history-repo').value,'bob/app');
+});
+
+test("signing in on the proxy's own pages, which reloads the dashboard, also ends the last visit",async()=>{
+  for(const [status,same] of [[proxyUser('alice','viewer'),true],[proxyUser('bob'),false],[{enabled:false},false]]){
+    const storage=new Map([['runnerhub-hidden-repo-accounts','["alice-org"]']]),session=new Map();
+    const first=createDashboard({'/auth/github/status':proxyUser('alice')},storage,session);
+    first.element('apitoken').value='';
+    await vm.runInContext('refresh()',first.ctx);
+    first.element('history-repo').value='alice/secret';
+    vm.runInContext("writeHistoryFiltersToURL();setMachineBootstrap('succeeded',{name:'alice-box'})",first.ctx);
+    for(const link of [false,true]){
+      const next=createDashboard({'/auth/github/status':status},storage,new Map(session));
+      next.element('apitoken').value='';
+      next.history.state=link?null:first.history.state;
+      next.location.search=first.location.search;
+      vm.runInContext('openHistoryEntry()',next.ctx);
+      await vm.runInContext('refresh()',next.ctx);
+      // A link that was opened just now belongs to whoever opened it.
+      assert.equal(next.element('history-repo').value,same||link?'alice/secret':'');
+      assert.equal(next.session.has('runnerhub-machine-bootstrap-v1'),same);
+      assert.equal(/alice-box/.test(next.element('machine-bootstrap-status').innerHTML),same);
+    }
+    // Kept after a sign-out, for the same person's return.
+    assert.equal(storage.has('runnerhub-hidden-repo-accounts'),status.access?.user!=='bob');
+  }
+});
+
+test('an API key counts once it is complete, not while it is typed',async()=>{
+  const {ctx,element,calls,requestOptions,session}=createDashboard({'/auth/github/status':proxyUser('alice')});
+  const key=element('apitoken');
+  key.value='';key.handlers.input();key.handlers.change();
+  await nextTask();
+  element('machine-name').value='half-typed';
+  for(const text of ['s','se','sec']){key.value=text;key.handlers.input()}
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(requestOptions.get('/api/v1/hosts').headers.authorization,undefined);
+  assert.equal(element('machine-name').value,'half-typed');
+  assert.equal(session.get('runnerhub-token'),'');
+  calls.length=0;
+  key.handlers.change();key.handlers.blur();
+  await nextTask();
+  assert.equal(calls.filter(path=>path==='/auth/github/status').length,1);
+  assert.equal(requestOptions.get('/api/v1/hosts').headers.authorization,'Bearer sec');
+  assert.equal(session.get('runnerhub-token'),'sec');
+});
+
+test('an API key that hides the sign-in from the proxy is named as a possible cause',async()=>{
+  const refused=status=>({raw:{ok:false,status,type:status?'basic':'opaqueredirect',headers:new Map([['content-type','text/html']])}});
+  for(const [token,status,hint] of [['k',401,true],['',401,false],['k',0,false]]){
+    const {ctx,element}=createDashboard({'/auth/github/status':refused(status)});
+    element('apitoken').value=token;
+    await vm.runInContext('refresh()',ctx);
+    for(const text of [element('authstatus').textContent,element('fleet-overview').innerHTML]){
+      assert.match(text,/may have expired/);
+      assert.equal(/clear the API key/.test(text),hint);
+    }
+  }
+});
+
+test('an outage is named with its status, keeps the page, and the message goes once a refresh works',async()=>{
+  const down={raw:{ok:false,status:502,headers:new Map([['content-type','text/html']]),text:async()=>'<h1>Bad Gateway</h1>',json:async()=>JSON.parse('<')}};
+  const ok={enabled:false,access:{via:'proxy',user:'alice',role:'admin',owner:true}};
+  const hosts=[{id:'h',name:'alice-box',state:'online',userTags:{}}];
+  const {ctx,element,endpoints}=createDashboard({'/auth/github/status':ok,'/api/v1/hosts':hosts});
+  element('apitoken').value='';
+  await vm.runInContext('refresh()',ctx);
+  endpoints['/auth/github/status']=endpoints['/api/v1/hosts']=down;
+  await vm.runInContext('refresh(true)',ctx);
+  assert.match(element('msg').textContent,/unavailable \(HTTP 502\)/);
+  assert.match(element('fleet-data-warning').textContent,/hosts: HTTP 502/);
+  assert.match(element('hosts').innerHTML,/alice-box/);
+  endpoints['/auth/github/status']=ok;endpoints['/api/v1/hosts']=hosts;
+  await vm.runInContext('refresh()',ctx);
+  assert.equal(element('msg').textContent,'');
+});
+
+test('the queue latency table goes when the API starts refusing, but stays through an outage',async()=>{
+  const path='/api/v1/latency?window=30d';
+  const {ctx,element,endpoints}=createDashboard({[path]:{pools:[{poolId:'p',poolName:'secret-pool'}]}});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('queue-latency').innerHTML,/secret-pool/);
+  for(const [status,kept] of [[500,true],[403,false]]){
+    endpoints[path]=Object.assign(new Error('no'),{status,response:{error:'no'}});
+    await vm.runInContext('refresh(true)',ctx);
+    assert.equal(/secret-pool/.test(element('queue-latency').innerHTML),kept);
+  }
+});
+
+test('lists that never loaded read as unavailable, not as an empty fleet',async()=>{
+  const down=()=>{throw new TypeError('Failed to fetch')};
+  const endpoints={'/api/v1/hosts':down,'/api/v1/pools':down,'/api/v1/workers?excludeDeleted=true':down,
+    '/api/v1/fleet-alerts':down};
+  const {ctx,element}=createDashboard(endpoints);
+  await vm.runInContext('refresh()',ctx);
+  for(const id of ['fleet-overview','hosts','pools','active-runners','workers'])
+    assert.match(element(id).innerHTML,/could not be loaded/,id);
+  assert.equal(element('data-freshness').textContent,'Refresh failed');
+  assert.equal(element('fleet-alerts').innerHTML,'');
+  assert.match(element('fleet-data-warning').textContent,/hosts, pools, workers, fleetAlerts: Failed to fetch/);
+  assert.doesNotMatch(element('fleet-data-warning').textContent,/API token/);
+});
+
+test('an outage after a good load keeps the data and its time',async()=>{
+  const endpoints={'/api/v1/hosts':[{id:'h1',name:'box',state:'online',userTags:{}}]};
+  const {ctx,element}=createDashboard(endpoints);
+  await vm.runInContext('refresh()',ctx);
+  const down=()=>{throw new TypeError('Failed to fetch')};
+  for(const path of ['/api/v1/hosts','/api/v1/pools','/api/v1/workers?excludeDeleted=true'])endpoints[path]=down;
+  await vm.runInContext('refresh(true)',ctx);
+  assert.match(element('hosts').innerHTML,/box/);
+  assert.match(element('data-freshness').textContent,/^Refresh failed · data from /);
+});
+
+test('a rejected API token is named in the warning',async()=>{
+  const denied=Object.assign(new Error('unauthorized'),{status:401,response:{error:'unauthorized'}});
+  const {ctx,element}=createDashboard({'/api/v1/hosts':denied,'/api/v1/pools':denied});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('fleet-data-warning').textContent,/^The API token was not accepted\./);
+  assert.match(element('hosts').innerHTML,/could not be loaded/);
+});
+
+test('a proxy error page is reported by status, not shown as HTML',async()=>{
+  const {ctx}=createDashboard();
+  ctx.fetch=async()=>({ok:false,status:502,text:async()=>'<html><h1>502 Bad Gateway</h1></html>'});
+  await assert.rejects(vm.runInContext("j('/api/v1/x')",ctx),error=>error.message==='HTTP 502');
+});
+
+test('wide tables scroll from the keyboard and wrap free-text columns',()=>{
+  const {ctx}=createDashboard();
+  const html=vm.runInContext(`tab([{a:'<b>',b:'x'}],[['Repository',r=>r.a],['Age',r=>r.b]])`,ctx);
+  assert.match(html,/^<div class="table-wrap" tabindex="0" role="region" aria-label="Table: Repository, Age"/);
+  assert.match(html,/<td><div class="cell-wrap">&lt;b&gt;<\/div><\/td><td>x<\/td>/);
+});
+
+const failRead=()=>{throw new TypeError('Failed to fetch')};
+const httpError=(status,detail)=>Object.assign(new Error(detail),{status,response:{error:detail,detail}});
+const statusRepo={fullName:'acme/app',private:true,installationId:7,defaultBranch:'main'};
+const connectedPool={id:'p1',githubInstallationId:7,scaleSetName:'runnerhub',scope:{kind:'repository',owner:'acme',repository:'app'},maxConcurrency:6,resources:{cpuMillis:8000,memoryBytes:2**34}};
+
+test('each repository hotspot table keeps its own focus identity',()=>{
+  const {ctx}=createDashboard();
+  const key=name=>vm.runInContext(`renderEfficiencyHotspots([{workflow:'w',jobName:'j'}],'${name}')`,ctx).match(/data-focus-key="([^"]+)"/)[1];
+  assert.notEqual(key('acme/one'),key('acme/two'));
+});
+
+test('the data time is the oldest list still shown, not the latest success',async()=>{
+  const endpoints={};
+  const {ctx,element}=createDashboard(endpoints);
+  await vm.runInContext('refresh()',ctx);
+  vm.runInContext('snapshotAt.hosts=Date.UTC(2020,0,1,3,4,5)',ctx);
+  const old=vm.runInContext('fmtClock(snapshotAt.hosts)',ctx);
+  endpoints['/api/v1/hosts']=failRead;
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('data-freshness').textContent,'Partial update · data from '+old);
+  endpoints['/api/v1/pools']=endpoints['/api/v1/workers?excludeDeleted=true']=failRead;
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('data-freshness').textContent,'Refresh failed · data from '+old);
+});
+
+test('no repository is offered Connect while the pool list is unknown',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/pools':failRead,'/api/v1/github/connected-repositories':[statusRepo]});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('repos').innerHTML,/Runner pools could not be loaded/);
+  assert.doesNotMatch(element('repos').innerHTML,/data-resource-action|Not connected/);
+  assert.match(element('ci-efficiency').innerHTML,/CI efficiency could not be loaded/);
+  assert.match(element('repository-onboarding-checks').innerHTML,/could not be checked/);
+});
+
+test('lists that failed are not counted as zero or reported as none',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/pools':[connectedPool],'/api/v1/github/connected-repositories':[statusRepo],
+    '/api/v1/hosts':failRead,'/api/v1/scalesets/status':failRead,'/api/v1/audit?limit=12':failRead,
+    '/api/v1/github/installations':failRead});
+  await vm.runInContext('refresh()',ctx);
+  const checks=element('repository-onboarding-checks').innerHTML;
+  assert.doesNotMatch(checks,/0 of 0 host|0 account installation|0 of 1 ready/);
+  assert.match(checks,/3 could not be checked/);
+  assert.match(element('audit').innerHTML,/Audit events could not be loaded/);
+  assert.match(element('repos').innerHTML,/Listener unknown/);
+  assert.match(element('repos').innerHTML,/Account list could not be loaded/);
+});
+
+test('unknown listener status is not shown as zero ready',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/pools':[connectedPool],'/api/v1/scalesets/status':failRead,'/api/v1/runtime-health':failRead});
+  await vm.runInContext('refresh()',ctx);
+  const overview=element('fleet-overview').innerHTML;
+  assert.match(overview,/— \/ 1/);
+  assert.match(overview,/Listener status could not be loaded/);
+  assert.doesNotMatch(overview,/listener unknown|runtime unknown/);
+});
+
+test('the repository card asks the server to create, never to overwrite',async()=>{
+  const {ctx,calls,requestOptions}=createDashboard();
+  const panel={querySelector:selector=>({value:selector.includes('cpu')?'2.5':selector.includes('memory')?'4':'2',checked:false,dataset:{}})};
+  ctx.button={dataset:{resourceAction:'connect',repo:'acme/app',installation:'7'},closest:()=>panel};
+  vm.runInContext('readEgress=()=>({})',ctx);
+  await vm.runInContext('saveRepositoryResources(button)',ctx);
+  assert.ok(calls.includes('/api/v1/github/connect'));
+  assert.equal(JSON.parse(requestOptions.get('/api/v1/github/connect').body).createOnly,true);
+});
+
+test('a viewer or operator refused the deployer status sees no failure warning',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/deployer/status':httpError(403,'deployer configuration requires admin access')});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('data-freshness').textContent,/^Updated · /);
+  assert.equal(element('fleet-data-warning').textContent,'');
+  assert.equal(element('deployer-summary').textContent,'Admin only');
+});
+
+test('a sign-in status failure is cleared once the status loads again',async()=>{
+  const endpoints={'/auth/github/status':new Error('boom')};
+  const {ctx,element}=createDashboard(endpoints);
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('msg').textContent,/Sign-in status could not be checked: boom/);
+  delete endpoints['/auth/github/status'];
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('msg').textContent,'');
+});
+
+test('a failed first sign-in check is not shown as signed out',async()=>{
+  const {ctx,element}=createDashboard({'/auth/github/status':new Error('boom')});
+  element('apitoken').value='';
+  vm.runInContext("els.token.value=''",ctx);
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('fleet-overview').innerHTML,/could not be loaded/);
+  assert.doesNotMatch(element('fleet-overview').innerHTML,/Sign in|API token/);
+  assert.equal(element('data-freshness').textContent,'Refresh failed');
+});
+
+test('a proxy error on the sign-in status keeps the session and its data',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/hosts':[{id:'h1',name:'box',state:'online',userTags:{}}]});
+  vm.runInContext("els.token.value=''",ctx);
+  await vm.runInContext('refresh()',ctx);
+  const fetch=ctx.fetch;
+  ctx.fetch=async(path,options)=>path==='/auth/github/status'
+    ?{ok:false,status:502,json:async()=>({error:'bad gateway'})}:fetch(path,options);
+  await vm.runInContext('refresh(true)',ctx);
+  assert.match(element('hosts').innerHTML,/box/);
+  assert.equal(element('account').textContent,'@tester');
+});
+
+test('a rejected token shows the field the warning points to',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/hosts':httpError(401,'unauthorized')});
+  element('legacy-auth').classList.toggle('hidden',true);
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('fleet-data-warning').textContent,/Advanced: API token/);
+  assert.equal(element('legacy-auth').classList.contains('hidden'),false);
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('legacy-auth').classList.contains('hidden'),false);
+});
+
+// Two pages, their nav links and headings, enough for the real navigation code.
+function fakeNavigation(dashboard){
+  const {ctx,document,element,location}=dashboard;
+  const focused=[],handlers={},frames=[];
+  const views=['overview','repositories'].map(page=>{
+    const heading={focus(){focused.push(page)}};
+    return {dataset:{pageView:page},classList:{toggle(){}},querySelector:()=>heading};
+  });
+  const links=views.map(view=>{
+    const page=view.dataset.pageView;
+    const link={dataset:{page},handlers:{},getAttribute:()=>'#'+page+'-section',setAttribute(){},removeAttribute(){},
+      addEventListener(name,handler){this.handlers[name]=handler},
+      click(){this.handlers.click({preventDefault(){}})}};
+    return link;
+  });
+  document.querySelectorAll=selector=>selector.startsWith('.page-nav')?links:selector==='[data-page-view]'?views:[];
+  document.addEventListener=(name,handler)=>{handlers[name]=handler};
+  ctx.window.addEventListener=(name,handler)=>{handlers[name]=handler};
+  ctx.window.scrollTo=()=>{};
+  ctx.requestAnimationFrame=frame=>frames.push(frame);
+  element('apitoken').focus=()=>focused.push('token');
+  vm.runInContext('initPageNav()',ctx);
+  return {focused,handlers,links,location,views,flush:()=>frames.splice(0).forEach(frame=>frame())};
+}
+
+test('the API token link opens and focuses the token field',()=>{
+  const dashboard=createDashboard();
+  const nav=fakeNavigation(dashboard);
+  let prevented=false;
+  nav.handlers.click({target:{closest:selector=>selector==='[data-use-token]'?{}:null},preventDefault(){prevented=true}});
+  assert.ok(prevented);
+  assert.equal(dashboard.element('legacy-auth').open,true);
+  assert.deepEqual(nav.focused,['repositories','token']);
+});
+
+test('a link to another page moves focus to its heading',()=>{
+  const dashboard=createDashboard();
+  const nav=fakeNavigation(dashboard);
+  nav.flush();
+  dashboard.document.activeElement={closest:()=>nav.views[0]};
+  nav.location.hash='#repositories-section';
+  nav.handlers.popstate();
+  nav.flush();
+  assert.deepEqual(nav.focused,['repositories']);
+});
+
+test('host and repository cards are named and the workflow text is labelled',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext("renderHosts([{id:'h1',name:'box',state:'online',userTags:{}}])",ctx);
+  assert.match(element('hosts').innerHTML,/<article class="host-card"[^>]* aria-label="box"/);
+  ctx.repo=statusRepo;
+  vm.runInContext('renderRepos([repo],[],[],[],[],[])',ctx);
+  assert.match(element('repos').innerHTML,/<article class="repo"[^>]* aria-label="acme\/app"/);
+  assert.match(vm.runInContext('vercelProfileEditor(repo,null,null,null,true,true)',ctx),/<textarea [^>]*aria-label="Production workflow"/);
+});
+
+test('lists read as loading until the first answer',()=>{
+  const page=fs.readFileSync(__dirname+'/index.html','utf8');
+  for(const [id,what] of [['hosts','hosts'],['pools','pools'],['active-runners','runners'],['workers','runner activity']])
+    assert.ok(page.includes('<div id="'+id+'"><div class="empty">Loading '+what+'…</div></div>'),id);
+});
+
+test('a null list answer is an empty list, not a failed load',async()=>{
+  for(const installations of [null,[{account:'acme',accountType:'Organization'}]]){
+    const {ctx,element}=createDashboard({'/api/v1/hosts':null,'/api/v1/pools':null,'/api/v1/audit?limit=12':null,
+      '/api/v1/github/installations':installations,'/api/v1/github/connected-repositories':null});
+    await vm.runInContext('refresh()',ctx);
+    for(const id of ['hosts','pools','audit','repos','repository-onboarding-checks'])
+      assert.doesNotMatch(element(id).innerHTML,/could not be loaded|Could not be loaded/,id);
+    assert.match(element('repos').innerHTML,/Add personal account/);
+    assert.match(element('repos').innerHTML,/No repositories are available/);
+  }
+});
+
+test('refused fleet alerts and their buttons are removed',async()=>{
+  for(const status of [401,403]){
+    const endpoints={'/api/v1/fleet-alerts':[{id:'a1',state:'active',title:'Host offline'}]};
+    const {ctx,element}=createDashboard(endpoints);
+    await vm.runInContext('refresh()',ctx);
+    assert.match(element('fleet-alerts').innerHTML,/data-fleet-alert-server-action/);
+    endpoints['/api/v1/fleet-alerts']=httpError(status,'refused');
+    await vm.runInContext('refresh()',ctx);
+    assert.equal(element('fleet-alerts').innerHTML,'');
+  }
+});
+
+test('clearing the token before sign-in status ever loaded removes its data',async()=>{
+  const {ctx,element}=createDashboard({'/auth/github/status':new Error('boom'),
+    '/api/v1/hosts':[{id:'h1',name:'secretbox',state:'online',userTags:{}}],
+    '/api/v1/fleet-alerts':[{id:'a1',state:'active',title:'secretbox offline'}]});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('hosts').innerHTML,/secretbox/);
+  vm.runInContext("els.token.value=''",ctx);
+  await vm.runInContext('refresh()',ctx);
+  for(const id of ['hosts','fleet-alerts','fleet-overview'])assert.doesNotMatch(element(id).innerHTML,/secretbox/,id);
+  assert.equal(vm.runInContext('Object.keys(snapshot).length',ctx),0);
+});
+
+test('a session-only refusal does not blame the API token',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/github/connected-repositories':httpError(401,'github login required'),
+    '/api/v1/github/installations':httpError(401,'github login required')});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('fleet-data-warning').textContent,/github login required/);
+  assert.doesNotMatch(element('fleet-data-warning').textContent,/token was not accepted/);
+});
+
+test('another deployer refusal is still reported as a failure',async()=>{
+  const {ctx,element}=createDashboard({'/api/v1/deployer/status':httpError(403,'forbidden')});
+  await vm.runInContext('refresh()',ctx);
+  assert.match(element('fleet-data-warning').textContent,/deployer: forbidden/);
+});
+
+test('an error status on sign-in is ignored even when its body looks like one',async()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext("els.token.value=''",ctx);
+  await vm.runInContext('refresh()',ctx);
+  const fetch=ctx.fetch;
+  ctx.fetch=async(path,options)=>path==='/auth/github/status'
+    ?{ok:false,status:502,json:async()=>({enabled:false,authenticated:false})}:fetch(path,options);
+  await vm.runInContext('refresh(true)',ctx);
+  assert.equal(element('account').textContent,'@tester');
+  assert.match(element('msg').textContent,/HTTP 502/);
+});
+
+test('no preflight repository is chosen while the pool list is unknown',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.repo=statusRepo;
+  vm.runInContext('populatePreflightRepositories([repo],null)',ctx);
+  assert.equal(element('preflight-repo').value,'');
+  vm.runInContext('populatePreflightRepositories([repo],[])',ctx);
+  assert.equal(element('preflight-repo').value,'acme/app');
+});
+
+test('removing or replacing the token leaves no names or counts on screen',async()=>{
+  for(const next of ['','other-token']){
+    const dash=createDashboard({'/auth/github/status':{enabled:true,authenticated:false},
+      '/api/v1/hosts':[{id:'h1',name:'MARKER',state:'online',userTags:{}}]});
+    const {ctx,element}=dash,page=wholePage(dash);
+    await vm.runInContext('refresh()',ctx);
+    assert.match(element('hosts').innerHTML,/MARKER/);
+    page.fill();
+    ctx.fetch=async path=>path==='/auth/github/status'
+      ?{json:async()=>({enabled:true,authenticated:false})}:{ok:false,status:401,text:async()=>'unauthorized'};
+    vm.runInContext(`els.token.value='${next}'`,ctx);
+    await vm.runInContext('refresh(true)',ctx);
+    await nextTask();
+    assert.deepEqual(page.left(),[],'next token: '+next);
+  }
+});
+
+test('a late action cannot turn an unknown sign-in into signed out',async()=>{
+  const {ctx,element}=createDashboard({'/auth/github/status':new Error('boom')});
+  await vm.runInContext('refresh()',ctx);
+  vm.runInContext("els.token.value=''",ctx);
+  await vm.runInContext('refresh()',ctx);
+  await vm.runInContext("j('/api/v1/hosts').catch(()=>{})",ctx);
+  await nextTask();
+  assert.match(element('fleet-overview').innerHTML,/could not be loaded/);
+  assert.equal(element('data-freshness').textContent,'Refresh failed');
+});
+
+test('a role change forgets when each list arrived',async()=>{
+  const {ctx}=createDashboard();
+  assert.equal(vm.runInContext('snapshotAt.hosts=1;apiTokenRejected=true;clearDashboardData();Object.keys(snapshotAt).length+Number(apiTokenRejected)',ctx),0);
 });

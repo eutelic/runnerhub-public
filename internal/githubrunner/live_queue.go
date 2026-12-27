@@ -45,6 +45,8 @@ type appHTTPError struct {
 	status  int
 	headers http.Header
 	message string
+	// operation picks the advice for a refusal; see operationRefusal.
+	operation string
 }
 
 func (e *appHTTPError) Error() string { return e.message }
@@ -85,6 +87,13 @@ func RateLimitRetryAt(err error) time.Time {
 			return failure.RetryAt
 		}
 	}
+	var catalog *CatalogStatusError
+	if errors.As(err, &catalog) && catalog.RateLimited {
+		if !catalog.RetryAt.IsZero() {
+			return catalog.RetryAt
+		}
+		return time.Now().UTC().Add(time.Minute)
+	}
 	return time.Time{}
 }
 
@@ -95,6 +104,9 @@ func (b *HTTPBackend) LiveQueue(ctx context.Context, scope core.GitHubScope) (gi
 	}
 	token, err := tokens.ActionsReadToken(ctx, scope)
 	if err != nil {
+		if failure := apiVersionFailure(err); failure != nil {
+			return githubqueue.QueuedJobsReport{}, failure
+		}
 		var upstream *appHTTPError
 		if errors.As(err, &upstream) {
 			return githubqueue.QueuedJobsReport{}, classifyQueueFailure(upstream.status, upstream.headers, upstream.message)
@@ -151,6 +163,9 @@ func (b *HTTPBackend) liveQueueGET(ctx context.Context, token, path string, out 
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
+		if failure := apiVersionFailure(err); failure != nil {
+			return failure
+		}
 		return err
 	}
 	defer resp.Body.Close()

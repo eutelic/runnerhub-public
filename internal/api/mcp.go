@@ -270,7 +270,7 @@ func (s *Service) mcpConnections(w http.ResponseWriter, r *http.Request) {
 
 func mcpConnectionForm(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
 	if !mcpSameOrigin(r) || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-		http.Error(w, "invalid form origin", http.StatusForbidden)
+		http.Error(w, "RunnerHub refused this form because it did not come from its own page. If you were on the MCP connections page, let your reverse proxy pass on the original Host header.", http.StatusForbidden)
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, 1025))

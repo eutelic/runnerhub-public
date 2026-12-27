@@ -37,6 +37,10 @@ const (
 	// until the host can enforce the rules again.
 	EgressIsolationStopped = "workers_stopped"
 
+	// WorkerNetworkUnavailableTag explains why a host that isolates its workers
+	// from each other cannot give the next one a network of its own.
+	WorkerNetworkUnavailableTag = "docker.worker-network-unavailable-reason"
+
 	maxEgressAllowEntries = 32
 	minEgressAllowPrefix  = 8
 )
@@ -168,6 +172,12 @@ func (w Worker) AllowsMoreEgress(p RunnerPool) bool {
 			return !exact && a.Prefix.Bits() <= d.Prefix.Bits() && a.Prefix.Contains(d.Prefix.Addr()) && (a.Port == 0 || a.Port == d.Port)
 		})
 	})
+}
+
+// AllowsMoreEgress reports whether workers of p can reach something that other's
+// profile blocks.
+func (p RunnerPool) AllowsMoreEgress(other RunnerPool) bool {
+	return Worker{EgressPolicy: p.EgressPolicy, EgressAllow: p.EgressAllow}.AllowsMoreEgress(other)
 }
 
 func validateTrustedEgress(p RunnerPool) error {

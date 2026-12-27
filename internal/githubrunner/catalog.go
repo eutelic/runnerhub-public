@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/githubqueue"
 	"io"
 	"net/http"
 	"net/url"
@@ -56,15 +57,19 @@ func NewHTTPCatalog(client *http.Client, tokens TokenSource, base string) (*HTTP
 	if err != nil {
 		return nil, err
 	}
-	return &HTTPCatalog{client: client, tokens: tokens, base: u, apiVersion: defaultAPIVersion}, nil
+	return &HTTPCatalog{client: withAPIVersions(client, u), tokens: tokens, base: u, apiVersion: defaultAPIVersion}, nil
 }
+
+// ListRepositories returns with an error those repositories that GitHub did
+// describe completely.
 func (c *HTTPCatalog) ListRepositories(ctx context.Context, scope core.GitHubScope) ([]Repository, error) {
 	token, err := c.tokens.Token(ctx, scope)
 	if err != nil {
 		return nil, err
 	}
 	var out []Repository
-	total := -1
+	var unverified error
+	total, seen := -1, 0
 	for page := 1; ; page++ {
 		var response struct {
 			Total        *int                `json:"total_count"`
@@ -72,24 +77,25 @@ func (c *HTTPCatalog) ListRepositories(ctx context.Context, scope core.GitHubSco
 		}
 		path := "/installation/repositories?per_page=100&page=" + strconv.Itoa(page)
 		if err := c.get(ctx, path, token, &response); err != nil {
-			return nil, err
+			return out, err
 		}
 		if response.Total == nil || response.Repositories == nil || (page > 1 && total != *response.Total) {
-			return nil, errors.New("incomplete or changing installation repository list")
+			return out, errors.New("incomplete or changing installation repository list")
 		}
 		total = *response.Total
 		for _, r := range response.Repositories {
-			repo, err := r.verified()
-			if err != nil {
-				return nil, err
+			if repo, err := r.verified(); err != nil {
+				unverified = err
+			} else {
+				out = append(out, repo)
 			}
-			out = append(out, repo)
 		}
-		if len(out) == total {
-			return out, nil
+		seen += len(response.Repositories)
+		if seen == total {
+			return out, unverified
 		}
-		if len(out) > total || len(response.Repositories) < 100 {
-			return nil, errors.New("incomplete installation repository list")
+		if seen > total || len(response.Repositories) < 100 {
+			return out, errors.New("incomplete installation repository list")
 		}
 	}
 }
@@ -128,6 +134,70 @@ func (c *HTTPCatalog) GetRepository(ctx context.Context, owner, repo string) (Re
 	}
 	return r.verified()
 }
+
+// RepositoryResolver finds the repository that a possibly outdated name leads to.
+type RepositoryResolver interface {
+	// ResolveRepository returns GitHub's ID of the repository, also when GitHub
+	// redirects the name because the repository was renamed or transferred. It
+	// asks as the App's installation, or as the one on scope if that is 0, and
+	// returns 0 if the installation sees no such repository.
+	ResolveRepository(ctx context.Context, scope core.GitHubScope, installationID int64, name string) (int64, error)
+}
+
+// RenamedRepositoryCatalog describes the repository that a possibly outdated name
+// leads to. The API's catalog for admission does not offer it, because a failed
+// lookup by name already refuses new runners.
+type RenamedRepositoryCatalog interface {
+	// FollowRepository asks like RepositoryResolver, and fails if GitHub does not
+	// clearly say what the repository is and who can see it.
+	FollowRepository(ctx context.Context, scope core.GitHubScope, installationID int64, name string) (Repository, error)
+}
+
+func (c *HTTPCatalog) FollowRepository(ctx context.Context, scope core.GitHubScope, installationID int64, name string) (Repository, error) {
+	r, err := c.follow(ctx, scope, installationID, name)
+	if err != nil {
+		return Repository{}, err
+	}
+	return r.verified()
+}
+
+func (c *HTTPCatalog) follow(ctx context.Context, scope core.GitHubScope, installationID int64, name string) (catalogRepository, error) {
+	var r catalogRepository
+	owner, repo, ok := strings.Cut(name, "/")
+	if !ok || core.ValidateGitHubScope(core.GitHubScope{Kind: core.ScopeRepository, Owner: owner, Repository: repo}) != nil {
+		return r, errors.New("repository must be owner/name")
+	}
+	token, err := c.resolveToken(ctx, scope, installationID)
+	if err != nil {
+		return r, err
+	}
+	return r, c.get(ctx, "/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo), token, &r)
+}
+
+func (c *HTTPCatalog) ResolveRepository(ctx context.Context, scope core.GitHubScope, installationID int64, name string) (int64, error) {
+	r, err := c.follow(ctx, scope, installationID, name)
+	var status *CatalogStatusError
+	if errors.As(err, &status) && status.Status == http.StatusNotFound {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if r.ID <= 0 {
+		return 0, errors.New("GitHub returned no repository ID")
+	}
+	return r.ID, nil
+}
+
+// resolveToken avoids a token for one repository: GitHub refuses to create that
+// one for a name that the repository no longer has.
+func (c *HTTPCatalog) resolveToken(ctx context.Context, scope core.GitHubScope, installationID int64) (string, error) {
+	if app, ok := c.tokens.(*GitHubAppTokenSource); ok && scope.Kind == core.ScopeRepository {
+		return app.metadataToken(ctx, scope, installationID)
+	}
+	return c.tokens.Token(ctx, scope)
+}
+
 func (c *HTTPCatalog) ListRunnerGroups(ctx context.Context, org string) ([]RunnerGroup, error) {
 	scope := core.GitHubScope{Kind: core.ScopeOrganization, Owner: org}
 	token, err := c.tokens.Token(ctx, scope)
@@ -164,17 +234,26 @@ func (c *HTTPCatalog) GetRunnerGroup(ctx context.Context, org string, id int64) 
 		PublicAccess *bool `json:"allows_public_repositories"`
 		IsDefault    *bool `json:"default"`
 		IsInherited  *bool `json:"inherited"`
+		IsRestricted *bool `json:"restricted_to_workflows"`
 	}
 	if err := c.get(ctx, "/orgs/"+url.PathEscape(org)+"/actions/runner-groups/"+strconv.FormatInt(id, 10), token, &g); err != nil {
 		return RunnerGroup{}, err
 	}
-	if g.PublicAccess == nil || g.IsDefault == nil || g.IsInherited == nil {
+	if g.PublicAccess == nil || g.IsDefault == nil || g.IsInherited == nil || g.IsRestricted == nil {
 		return RunnerGroup{}, errors.New("GitHub returned incomplete runner group policy")
 	}
 	g.AllowsPublicRepositories = *g.PublicAccess
 	g.Default, g.Inherited = *g.IsDefault, *g.IsInherited
+	g.RestrictedToWorkflows = *g.IsRestricted
+	// An empty list is an answer: the group runs no workflow. A missing one is not.
+	if g.RestrictedToWorkflows && g.SelectedWorkflows == nil {
+		return RunnerGroup{}, errors.New("GitHub returned a workflow-restricted runner group without its workflows")
+	}
 	return g.RunnerGroup, nil
 }
+
+// ListRunnerGroupRepositories returns with an error those repositories that
+// GitHub did describe completely.
 func (c *HTTPCatalog) ListRunnerGroupRepositories(ctx context.Context, org string, id int64) ([]Repository, error) {
 	if strings.TrimSpace(org) == "" || id <= 0 {
 		return nil, errors.New("organization and runner group id required")
@@ -185,7 +264,8 @@ func (c *HTTPCatalog) ListRunnerGroupRepositories(ctx context.Context, org strin
 		return nil, err
 	}
 	var out []Repository
-	total := -1
+	var unverified error
+	total, seen := -1, 0
 	for page := 1; ; page++ {
 		var response struct {
 			Total        *int                `json:"total_count"`
@@ -193,24 +273,25 @@ func (c *HTTPCatalog) ListRunnerGroupRepositories(ctx context.Context, org strin
 		}
 		path := "/orgs/" + url.PathEscape(org) + "/actions/runner-groups/" + strconv.FormatInt(id, 10) + "/repositories?per_page=100&page=" + strconv.Itoa(page)
 		if err := c.get(ctx, path, token, &response); err != nil {
-			return nil, err
+			return out, err
 		}
 		if response.Total == nil || response.Repositories == nil || (page > 1 && total != *response.Total) {
-			return nil, errors.New("incomplete or changing runner group repository list")
+			return out, errors.New("incomplete or changing runner group repository list")
 		}
 		total = *response.Total
 		for _, r := range response.Repositories {
-			repo, err := r.verified()
-			if err != nil {
-				return nil, err
+			if repo, err := r.verified(); err != nil {
+				unverified = err
+			} else {
+				out = append(out, repo)
 			}
-			out = append(out, repo)
 		}
-		if len(out) == total {
-			return out, nil
+		seen += len(response.Repositories)
+		if seen == total {
+			return out, unverified
 		}
-		if len(out) > total || len(response.Repositories) < 100 {
-			return nil, errors.New("incomplete runner group repository list")
+		if seen > total || len(response.Repositories) < 100 {
+			return out, errors.New("incomplete runner group repository list")
 		}
 	}
 }
@@ -222,6 +303,7 @@ func (c *HTTPCatalog) ListRunnerGroupRepositories(ctx context.Context, org strin
 type CatalogStatusError struct {
 	Status      int
 	RateLimited bool
+	RetryAt     time.Time // when to ask again after a rate limit; see RateLimitRetryAt
 }
 
 func (e *CatalogStatusError) Error() string {
@@ -249,7 +331,12 @@ func (c *HTTPCatalog) get(ctx context.Context, path, token string, out any) erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &CatalogStatusError{Status: resp.StatusCode, RateLimited: catalogRateLimited(resp)}
+		failure := &CatalogStatusError{Status: resp.StatusCode, RateLimited: catalogRateLimited(resp)}
+		if failure.RateLimited {
+			h := resp.Header
+			failure.RetryAt = githubqueue.RetryAt(time.Now().UTC(), h.Get("Retry-After"), h.Get("X-RateLimit-Remaining"), h.Get("X-RateLimit-Reset"))
+		}
+		return failure
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
 }

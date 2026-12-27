@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 const (
@@ -170,7 +172,24 @@ func (s *Service) managedError(err error) string {
 	if errors.As(err, &rpc) {
 		return fmt.Sprintf("TrueNAS %s failed (code %d); check the TrueNAS job log and app permissions", rpc.method, rpc.code)
 	}
-	return s.managedDetail(err.Error())
+	publicerr.LogText("deployer", s.managedDetail(err.Error()))
+	return publicDeploymentDetail(deployerReasons.Replace(publicerr.Describe(err)))
+}
+
+// deployerReasons rewords reasons for the deployer, which has its own log.
+var deployerReasons = strings.NewReplacer(
+	publicerr.Generic, "the deployer could not complete the request to TrueNAS; see the runnerhub-deployer log",
+	publicerr.Network, "the deployer could not reach TrueNAS; check that TrueNAS is running, and its address and certificate, then see the runnerhub-deployer log",
+	publicerr.File, "the deployer could not use its data folder; check the folder's permissions, then see the runnerhub-deployer log",
+)
+
+// publicDeploymentDetail replaces a detail that names an address or a path. The
+// audit log of an older deployer still has some.
+func publicDeploymentDetail(detail string) string {
+	if publicerr.Reveals(detail) {
+		return "TrueNAS did not complete this redeploy; check the app and its job log in TrueNAS"
+	}
+	return detail
 }
 
 func (s *Service) loadManaged() (map[string]bool, error) {
@@ -280,7 +299,7 @@ func (s *Service) recentManagedDeploymentResults() (map[string]*ManagedDeploymen
 			continue
 		}
 		results[record.App] = &ManagedDeploymentStatus{
-			Result: record.Result, CompletedAt: record.CompletedAt, Detail: s.managedDetail(record.Detail),
+			Result: record.Result, CompletedAt: record.CompletedAt, Detail: publicDeploymentDetail(s.managedDetail(record.Detail)),
 		}
 	}
 	return results, nil
@@ -458,7 +477,7 @@ func (s *Service) applyManagedAction(w http.ResponseWriter, r *http.Request, app
 			return
 		}
 		if err := s.setManaged(app, *input.Enabled); err != nil {
-			http.Error(w, "save app setting: "+err.Error(), http.StatusInternalServerError)
+			http.Error(w, "save app setting: "+s.managedError(err), http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"name": app, "enabled": *input.Enabled})
@@ -584,11 +603,15 @@ func detachedPullContext(r *http.Request) (context.Context, context.CancelFunc) 
 }
 
 // pullRedeploy runs TrueNAS app.pull_images with redeploy for app and records
-// the outcome. The caller holds the per-app lock.
-func (s *Service) pullRedeploy(w http.ResponseWriter, r *http.Request, app string) {
+// the outcome. The caller holds the per-app lock. source is the publication
+// behind an automatic redeploy, for the audit log; it is empty for a manual one.
+func (s *Service) pullRedeploy(w http.ResponseWriter, r *http.Request, app string, source latestRedeployRequest) {
 	ctx, cancel := detachedPullContext(r)
 	defer cancel()
-	record := deploymentRecord{ID: deploymentID(), Target: app, App: app, RequestedAt: time.Now().UTC(), Result: "failed"}
+	record := deploymentRecord{
+		ID: deploymentID(), Target: app, App: app, RequestedAt: time.Now().UTC(), Result: "failed",
+		Repository: source.Repository, Image: source.Image, SHA: source.SHA, RunID: source.RunID,
+	}
 	err := s.TrueNAS.RedeployAndWait(ctx, app)
 	record.CompletedAt = time.Now().UTC()
 	if err == nil {
@@ -617,7 +640,17 @@ func (s *Service) redeployManual(w http.ResponseWriter, r *http.Request, app str
 		http.Error(w, "redeployment is not enabled for this app", http.StatusForbidden)
 		return
 	}
-	s.pullRedeploy(w, r, app)
+	s.pullRedeploy(w, r, app, latestRedeployRequest{})
+}
+
+// latestRedeployRequest is the signed redeploy-latest body. Only Image decides
+// anything; the rest identifies the publication in the audit log. Control
+// planes from before those fields existed send only Image.
+type latestRedeployRequest struct {
+	Image      string `json:"image"`
+	Repository string `json:"repository,omitempty"`
+	SHA        string `json:"sha,omitempty"`
+	RunID      string `json:"runId,omitempty"`
 }
 
 // redeployLatest handles automatic publishing: pull :latest only if, at
@@ -625,18 +658,22 @@ func (s *Service) redeployManual(w http.ResponseWriter, r *http.Request, app str
 // custom Compose app running exactly the signed :latest image. The poll's
 // inventory snapshot can be stale by the time this request runs.
 func (s *Service) redeployLatest(w http.ResponseWriter, r *http.Request, app string, body []byte, current []ManagedApp) {
-	var input struct {
-		Image string `json:"image"`
-	}
+	var input latestRedeployRequest
 	// The tag is case-sensitive: :LATEST is a different tag.
 	if err := json.Unmarshal(body, &input); err != nil || !strings.HasPrefix(strings.ToLower(input.Image), "ghcr.io/") ||
 		!strings.HasSuffix(input.Image, ":latest") {
 		http.Error(w, "exact GHCR :latest image required", http.StatusBadRequest)
 		return
 	}
+	if (input.Repository != "" && !autoRepositoryPattern.MatchString(input.Repository)) ||
+		(input.SHA != "" && !commitSHAPattern.MatchString(input.SHA)) ||
+		(input.RunID != "" && !runIDPattern.MatchString(input.RunID)) {
+		http.Error(w, "invalid publication details", http.StatusBadRequest)
+		return
+	}
 	if err := latestRedeployEligible(current, app, input.Image); err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	s.pullRedeploy(w, r, app)
+	s.pullRedeploy(w, r, app, input)
 }

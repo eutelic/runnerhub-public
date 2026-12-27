@@ -30,6 +30,8 @@ function calls between features instead of introducing async module loading.
   operation workflows. Their callbacks use the shared API helper and refresh path.
 - `access.js`: the owner-only Access section on the Repositories page, which lists,
   adds and removes GitHub sign-in grants. The API enforces the owner check.
+- `forget.js`: puts the page back as it was before any data arrived, when someone
+  signs out or someone else signs in.
 - `navigation.js`, `events.js`, `app.js`: page navigation, delegated bindings and
   startup, respectively.
 
@@ -37,6 +39,39 @@ A new feature belongs in one of these files or a new manifest entry. Keep state
 initialization before event installation and startup last. Functions may call
 other features in the private bundle, but API calls belong in explicit actions
 or the refresh path, never in a render/format helper.
+
+## Failed reads, wide tables and keyboard use
+
+A list that never loaded is unknown, not empty. Its card says it "could not be
+loaded", and counts built from it (listeners ready, onboarding checks) say so
+instead of showing zero. Without the pool list, Repositories offers no Connect
+button, and without the host list bulk connect skips publisher and fast runners,
+saying their availability is unknown. A list that loaded before keeps its last
+values, except after a 401 or 403, which removes them. An empty answer, `[]` or
+`null`, is an empty list.
+
+The header gives the age of the oldest host, pool or worker list on screen that
+could not be refreshed ("data from <time>"), and says "Refresh failed" when all
+three failed. A failed sign-in status check, including a proxy error, keeps the
+current session; before the first answer the page says the status is unknown,
+not "signed out". Removing or replacing a token puts the whole page back, as for
+any change of person (see "Signing out and changing person"). A rejected API token
+is named in the warning, and the token field is shown; a refusal that concerns only
+the GitHub session does not name the token. A proxy's HTML error page is reported as
+its status code. The deployer status is admin-only, so its refusal to viewers and
+operators is not a failure.
+
+The repository card, bulk connect and "Connect all" send `createOnly: true` to
+`POST /api/v1/github/connect`, which then answers 409 if the repository already
+has a connected, enabled standard pool. With it, turning a disabled pool back on
+keeps that pool's size, isolation, name, admission weight and learned sizing.
+Without the field the request updates the pool, as before; the preflight "Create /
+connect pool" button does this.
+
+`tab()`, pool status and CI efficiency tables can be focused to scroll them from
+the keyboard. Free-text columns (`WRAPPED_COLUMNS` in `format.js`) wrap. "Use an
+API token" opens and focuses the token field, and a link to another page moves
+focus to that page's heading.
 
 ## First-run repository setup
 
@@ -52,6 +87,13 @@ default branch, prefilled with the same `smokeWorkflow` text as "Copy smoke
 workflow". It is offered only where an enabled pool answers `runs-on: runnerhub`.
 The user commits the file on GitHub; RunnerHub writes nothing to the repository.
 
+The guided preflight ends with "How to connect this repository": shared
+organization standard, restricted shared publisher, or dedicated pool. The server
+decides what is available and recommended (`connectionOptions`); choosing one only
+fills in the matching form. Moving repositories to or from a shared pool always
+shows the server's preview first, and changing the form discards that preview. See
+[Shared organization pools](SHARED_POOLS.md).
+
 ## Fleet alerts and notifications
 
 `GET /api/v1/fleet-alerts` returns durable alerts. States are `observing`,
@@ -59,7 +101,9 @@ The user commits the file on GitHub; RunnerHub writes nothing to the repository.
 per-pool listener observation became part of the fleet-wide listener incident,
 whose ID is always `listeners:none-ready`. The dashboard hides `grouped` rows.
 `acknowledgedSeverity` records what the
-operator acknowledged; Acknowledge is offered again after a later rise.
+operator acknowledged; Acknowledge is offered again after a later rise, or when a
+further repository of a `runners_exposed` alert becomes public. `sources` lists the
+repositories that alert has named.
 
 `GET /api/v1/fleet-alert-delivery` reports whether webhook delivery is configured
 and, in `destinations`, each destination's name, filters and last attempt. Any
@@ -70,6 +114,61 @@ only if every destination accepted the test, and `results` has one entry for eac
 Neither returns the URL path, token or response body. Configuration and the
 payload are described in [Self-hosting](SELF_HOSTING.md#alert-notifications).
 
+## Who is looking
+
+`GET /auth/github/status` is public and tells the dashboard who is looking.
+`enabled`, `authenticated`, `user` and `role` describe the GitHub sign-in. `access`
+describes the credential the API uses for this browser, whatever it is: `via` is
+`github`, `key`, `device`, `proxy` or `local` (keyless mode), with `user` and `role`.
+`owner` is true for any admin who isn't there through an access grant, including an
+admin API key or proxy admin, and means they may add machines when only the owner
+can. It isn't enough for `/api/v1/access-grants`, which also needs the owner's own
+GitHub session. `access` comes from the same check as every API request. If it is
+missing, the API refuses the visitor, and the dashboard shows only the sign-in page.
+Features that read GitHub as the person, such as the repository list, still need
+`authenticated`.
+
+If a sign-in proxy answers this request with a redirect, a `401`, a `403` or a web
+page instead, the dashboard says that the sign-in may have expired and offers a
+reload. If it answers `401` while an API key is entered, the message also suggests
+clearing the key, because the key replaces the sign-in that the browser sends to the
+proxy. Any other error page is reported as an outage with its HTTP status. The
+dashboard then keeps what it shows, and the message goes away once the status can be
+read again.
+
+The status is read again every 60 seconds, also with auto-refresh off, when the tab
+becomes visible again, and at once when another request gets a `401` or a proxy's
+`403` page. Such a refusal causes at most one check every 10 seconds and clears
+nothing by itself. An API key counts once you press Enter or leave the field.
+
+## Signing out and changing person
+
+When the visitor turns out to be signed out, or someone else, the whole page goes
+back to how it was before any data arrived. This includes filters, half-filled forms
+and the history filters in the address. If only the role of the same person changed,
+forms and the results of actions stay, and all data is read again.
+
+- A new feature needs no code for this as long as its data is only in the page. If it
+  also keeps data in a variable and can draw it again without asking the API, reset
+  that variable in `forgetPage()`, or in `clearDashboardData()` if it depends on the
+  role.
+- Requests must go through `j()`. It never answers an action that the previous person
+  started, not even with an error, so code after the `await` does not run, `finally`
+  included. Reset a "busy" variable in `forgetPage()`.
+- Back can bring the whole page out of the browser's memory. It stays hidden until the
+  sign-in is checked, and returns with its forms if it is still the same person. During
+  an outage it stays hidden and says why.
+- `sessionStorage` holds the person of this tab's current visit, under
+  `runnerhub-visit`. This also covers a proxy that signs people out and in on its own
+  pages. Entries of the browser history from an earlier visit don't fill the filters;
+  a link that was just opened does.
+- The names of hidden repository accounts are in `localStorage`, and are removed when
+  someone else signs in in the same tab. They stay after a sign-out, and for someone
+  who uses a new tab.
+- An API key stays in its field and in `sessionStorage` until you clear it or close the
+  tab, also when a proxy or GitHub sign-in ends. Clear it before someone else uses the
+  tab.
+
 ## Scheduling and reservations
 
 `GET /api/v1/hosts` keeps its existing host fields and adds `accounting`: the
@@ -77,7 +176,9 @@ scheduler's placement-domain capacity, reservations, active count and busy count
 Agents in one domain display the same totals; do not sum those totals per agent.
 Disabled/offline agents cannot reduce the domain's physical capacity, but any
 unarchived agent's lower [CPU overcommit](CPU_OVERCOMMIT.md) factor applies. `capacity` is
-always physical; `effectiveCpuMillis` is the CPU that placement may reserve now. Archived
+always physical; `effectiveCpuMillis` is the CPU that placement may reserve now.
+`capacityHostIds` lists the agents whose heartbeats supplied `capacity`, and `domainSource`
+is `configured` for a set placement domain or `host` when a host is its own domain. Archived
 identities resolve to their merged host for retained cleanup reservations.
 
 `GET /api/v1/workers` adds `reservedResources` computed by the scheduler. This
@@ -85,6 +186,30 @@ uses actual provider/isolation and aggregate capability, and retains reservation
 for terminal workers with a provider handle until cleanup finishes. The UI must
 not recalculate DinD multipliers, resource occupancy or admission rules. Missing
 accounting is shown as unknown, never fabricated zero capacity usage.
+Without a filter the response holds every worker ever recorded, which can be tens
+of megabytes. Use `excludeDeleted=true`, or `window=7d`, `30d` or `90d` for the
+non-deleted workers plus those updated in that time, as the Diagnostics page does.
+
+To read the list in pages, add `limit` (1 to 1000). It works with `pool`,
+`excludeDeleted` and `window`. The body is still an array, now sorted by worker
+ID. Because IDs never change, a worker that is updated while you read is neither
+skipped nor repeated. If more workers follow, the response has a
+`Link: <…>; rel="next"` header with the URL of the next page, which sets `after`
+to the last ID you received. The last page has no such header.
+
+Paging is opt-in. Without `limit` the response is complete, as before, and newest
+first. `after` without `limit`, or a `limit` out of range, returns status 400.
+
+Runtime health and recommendations do not read all of a pool's history either.
+They use non-deleted workers, recent ones (the last day for runtime health, the
+last 7 days for recommendations, plus a day for clock differences) and at least
+the pool's newest 50. The average provision, registration, execution and cleanup
+times in recommendations therefore cover recent jobs only.
+
+Recommended sizes and automatic sizing read back as far as they need for the
+latest 50 jobs with at least two usage samples, up to 90 days. The size is the
+same as with the whole history. The counts of stale and incompatible jobs cover
+only the jobs that were read.
 
 Pool eligibility messages use the existing recommendation's `capacity` reasons;
 pool concurrency uses backend active counts. Worker timestamps can enrich a

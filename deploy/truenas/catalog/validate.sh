@@ -57,7 +57,26 @@ grep -Fq 'private: true' <<<"$metrics_key"
 grep -Fq 'default: ""' <<<"$metrics_key"
 grep -A1 -F '{% if values.runnerhub.metrics_key %}' "$template" | grep -Fq 'RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key'
 grep -Fq 'host_path: /var/run/docker.sock' "$app/app.yaml"
-grep -Fq 'lib_version: 2.3.22' "$app/app.yaml"
+grep -Fq 'lib_version: 2.3.24' "$app/app.yaml"
+
+# Upstream conventions that reviewers check: a new app starts at 1.0.0, offers
+# the standard form fields and keeps its README short.
+grep -Fxq 'version: 1.0.0' "$app/app.yaml"
+for variable in TZ additional_envs networks additional_storage; do
+  grep -Eq "^ *- variable: $variable\$" "$app/questions.yaml" || {
+    echo "catalog form is missing $variable" >&2
+    exit 1
+  }
+done
+for name in control agent scaleset; do
+  grep -Fq -- "- value: runnerhub-$name" <<<"$(sed -n '/variable: networks/,/variable: storage$/p' "$app/questions.yaml")"
+done
+# Without a shared network, adding only one service to another network cuts it off.
+grep -Fq 'tpl.networks.create_internal("runnerhub-net")' "$template"
+for service in control agent scaleset.x; do
+  grep -Fq "do $service.add_network(runnerhub_net)" "$template"
+done
+test "$(sed '/x-readme:warnings:start/,$d' "$app/README.md" | wc -l)" -le 8
 
 
 # Check the staged catalog's port contract without relying on optional YAML

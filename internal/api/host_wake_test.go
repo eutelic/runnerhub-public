@@ -22,7 +22,14 @@ import (
 type hookStore struct {
 	*store.SQLite
 	beforeEnqueue, afterList func()
+	afterUpdate              func()
 	getHostErr               error // returned once
+}
+
+func (s *hookStore) UpdateHost(ctx context.Context, id string, mutate func(*core.Host) error) (core.Host, error) {
+	h, err := s.SQLite.UpdateHost(ctx, id, mutate)
+	runOnce(&s.afterUpdate)
+	return h, err
 }
 
 func (s *hookStore) GetHost(ctx context.Context, id string) (core.Host, error) {

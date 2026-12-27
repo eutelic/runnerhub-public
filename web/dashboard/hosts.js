@@ -18,6 +18,12 @@ function hostEgressText(host){
   if(reason==='not checked')return 'not checked (runs when a pool needs it)';
   return 'unavailable ('+(reason||'not reported; update the agent')+')';
 }
+function hostNetworkNote(host){
+  const reason=(host?.systemTags||{})['docker.worker-network-unavailable-reason'];
+  if(!reason||String(host?.provider||'').toLowerCase()!=='docker')return '';
+  if(reason==='docker_test_network_name_taken')return '<div class="host-identity-note">No new isolated runners: a Docker network that is not RunnerHub\'s has the name of its test network. The agent log names it; remove it.</div>';
+  return '<div class="host-identity-note">No new isolated runners: Docker has no free network ('+esc(String(reason).replace(/_/g,' '))+'). The host comes back by itself when one is free.</div>';
+}
 // Describe the domain's overcommit in words; the scheduler decides the numbers.
 function hostCPUOvercommitText(host){
   const accounting=host?.accounting;
@@ -64,11 +70,11 @@ function hostMaintenanceCurrent(host){
   return window&&new Date(window.end)>new Date()?window:null;
 }
 function hostAvailabilityBadge(host){
-  if(!host?.unavailable)return '';
+  if(!host?.unavailable||host.unavailable.kind==='sleep')return '';
   return ' <span class="badge warn" title="'+esc(host.unavailable.reason)+'">'+(host.unavailable.kind==='maintenance'?'In maintenance':'Outside schedule')+'</span>';
 }
 function hostAvailabilityNote(host){
-  if(host?.unavailable)return '<div class="host-identity-note">No new runners: '+esc(host.unavailable.reason)+'. Running jobs finish.</div>';
+  if(host?.unavailable&&host.unavailable.kind!=='sleep')return '<div class="host-identity-note">No new runners: '+esc(host.unavailable.reason)+'. Running jobs finish.</div>';
   const window=hostMaintenanceCurrent(host);
   return window?'<div class="host-identity-note">Maintenance planned from '+esc(new Date(window.start).toLocaleString())+
     ' to '+esc(new Date(window.end).toLocaleString())+': '+esc(window.reason)+'</div>':'';
@@ -166,6 +172,47 @@ async function saveHostWakeSettings(button){
     await refresh(true);
   }catch(e){message(e.message,'error')}finally{button.disabled=false}
 }
+function hostStateBadge(host){
+  const state=String(host.state||'unknown').toLowerCase();
+  if(host.sleepState==='sleeping')return '<span class="badge neutral" title="RunnerHub put this host to sleep because it was idle.">Sleeping</span>';
+  return '<span class="'+(state==='online'?'badge':state==='offline'?'badge warn':'badge neutral')+'">'+esc(host.state||'unknown')+'</span>'+
+    (host.sleepState==='going_to_sleep'?' <span class="badge neutral">Going to sleep…</span>':'');
+}
+function hostSleepNote(host){
+  if(host?.sleepState==='sleeping')return '<div class="host-identity-note">RunnerHub put this host to sleep '+esc(fmtTime(host.sleep?.acceptedAt))+
+    ' because it was idle. Queued jobs that no awake host can take wake it.</div>';
+  return host?.idleSleepNote?'<div class="host-identity-note">Idle sleep: '+esc(host.idleSleepNote)+'</div>':'';
+}
+// The field shares the availability drafts, so edits survive a refresh.
+function hostIdleSleepForm(host,hosts){
+  const id=esc(host.id),draft=hostAvailabilityDrafts.get(host.id)||{},verified=host.wakeVerified;
+  const sender=(hosts||[]).find(h=>h.id===verified?.viaHostId);
+  const button=(action,label)=>'<button type="button" class="secondary compact" data-focus-key="host:'+id+':sleep-'+action+'" data-host-sleep-id="'+id+
+    '" data-host-sleep-settings="'+action+'">'+label+'</button>';
+  return '<div class="resource-grid"><label>Sleep after idle minutes (admin, experimental)<input type="number" min="10" max="10080" step="1" data-focus-key="host:'+id+
+    ':availability-sleepAfter" data-host-availability-id="'+id+'" data-host-availability-field="sleepAfter" value="'+esc(draft.sleepAfter??host.idleSleep?.afterMinutes??'')+'" placeholder="30"></label>'+
+    '<div class="resource-note muted">'+(verified?'Wake verified '+esc(fmtTime(verified.at))+' via '+esc(sender?.name||verified.viaHostId)+'.':
+      'Wake not verified: let the machine sleep, then wake it with the Wake button.')+
+    ' Idle sleep suspends the whole machine. It also needs automatic wake, and an agent started with RUNNERHUB_ALLOW_IDLE_SLEEP=true. '+
+    'Do not use it on the machine that runs RunnerHub. It has not been tried on real hardware.</div></div>'+
+    button('save','Save idle sleep')+(host.idleSleep?button('clear','Turn off idle sleep'):'');
+}
+async function saveHostIdleSleep(button){
+  const id=button.dataset.hostSleepId,clear=button.dataset.hostSleepSettings==='clear';
+  const input=els.hosts.querySelector('[data-host-availability-id="'+CSS.escape(id)+'"][data-host-availability-field="sleepAfter"]');
+  const afterMinutes=Number(String(input?.value||'').trim());
+  if(!clear&&(!Number.isInteger(afterMinutes)||afterMinutes<10||afterMinutes>10080))return message('Enter the idle time in whole minutes, from 10 to 10080.','error');
+  button.disabled=true;
+  try{
+    await j('/api/v1/hosts/'+encodeURIComponent(id)+'/idle-sleep',
+      clear?{method:'DELETE'}:{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({afterMinutes})});
+    const draft={...hostAvailabilityDrafts.get(id)};
+    delete draft.sleepAfter;
+    hostAvailabilityDrafts.set(id,draft);
+    message(clear?'Idle sleep turned off.':'Idle sleep saved. The host sleeps after '+afterMinutes+' minutes without work.','success');
+    await refresh(true);
+  }catch(e){message(e.message,'error')}finally{button.disabled=false}
+}
 async function wakeHost(button){
   button.disabled=true;
   try{
@@ -209,6 +256,28 @@ function hostManagedUpdateNote(host){
 function hostAgentVersionReport(){
   const report=snapshot.versions?.agents;
   return report&&Array.isArray(report.hosts)?report:null;
+}
+// Lists the Actions runner version of each image in use. GitHub gives no jobs to
+// versions it no longer supports, so those also show above the list.
+function runnerVersionsHTML(report){
+  const runners=Array.isArray(report?.pools)?report.pools:[];
+  if(!runners.length)return '';
+  const known=value=>value&&!isZeroTime(value);
+  const day=value=>new Date(value).toLocaleDateString([],{dateStyle:'medium',timeZone:'UTC'});
+  const names=r=>esc((r.pools||[]).join(', '));
+  const support=r=>known(r.supportEndsAt)?(r.supportEndsEstimated?'about ':'')+day(r.supportEndsAt):'';
+  const status=r=>({current:'Up to date',outdated:'Newer version available',ending:r.supportEndsEstimated?'Support may end soon':'Support ends soon',ended:'Support has ended',refused:'Refused by GitHub'})[r.status]||'Unknown';
+  const notes=runners.filter(r=>['refused','ended','ending'].includes(r.status)).map(r=>
+    '<div class="resource-note warn"><strong>'+(r.status==='refused'?'GitHub refuses runner version ':r.status==='ended'?'GitHub support has ended for runner version ':r.supportEndsEstimated?'GitHub support may end soon for runner version ':'GitHub support ends soon for runner version ')+
+    esc(r.version)+'</strong>'+(support(r)&&r.status!=='refused'?' ('+esc(support(r))+')':'')+': '+names(r)+'. '+
+    (r.image?'Update the runner image':'Update the runner on '+(r.host?'host '+esc(r.host):'the host'))+(r.latestVersion?' to version '+esc(r.latestVersion):'')+'.</div>').join('');
+  const rows=runners.map(r=>'<tr><td>'+names(r)+'</td><td>'+esc(r.version||'Unknown')+(r.image?'':' (from '+(r.host?'host '+esc(r.host):'the host')+')')+'</td><td>'+
+    (known(r.releasedAt)?esc(Number(r.ageDays||0)+' days'):'—')+'</td><td>'+esc(r.latestVersion||'—')+'</td><td>'+esc(support(r)||'—')+'</td><td>'+esc(status(r))+'</td></tr>').join('');
+  const checked=!report.checkEnabled?'The check for new runner versions is off.':
+    known(report.checkedAt)?'Releases checked '+esc(fmtTime(report.checkedAt))+'.':'GitHub has not answered the check for new runner versions yet.';
+  return notes+'<details class="host-settings" data-runner-versions><summary data-focus-key="runner-versions">Runner versions ('+runners.length+')</summary>'+
+    '<div class="table-wrap"><table><thead><tr><th>Pools</th><th>Version</th><th>Age</th><th>Latest</th><th>Support ends</th><th>Status</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+    '<div class="host-meta">'+checked+'</div></details>';
 }
 async function forceHostAgentUpdate(button){
   const id=button.dataset.hostUpdateForce;
@@ -301,7 +370,8 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       new Date(b.lastSeenAt||0)-new Date(a.lastSeenAt||0)||
       String(a.name||'').localeCompare(String(b.name||'')));
   const nameCounts=new Map();
-  const sharedCapacityCandidates=new Set();
+  const sharedCapacityCandidates=new Map();
+  const placementDomain=h=>h.accounting?.domain||(h.placementDomainId?'domain:'+h.placementDomainId:'host:'+h.id);
   for(const h of hosts){
     if(String(h.state||'').toLowerCase()==='archived')continue;
     const name=String(h.name||'').trim().toLowerCase();
@@ -310,8 +380,16 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
   for(let i=0;i<hosts.length;i++)for(let j=i+1;j<hosts.length;j++){
     const a=hosts[i],b=hosts[j];
     if(String(a.state||'').toLowerCase()==='archived'||String(b.state||'').toLowerCase()==='archived'||String(a.provider||'').toLowerCase()===String(b.provider||'').toLowerCase())continue;
-    const dimensions=['cpuMillis','memoryBytes','diskBytes','gpus'];
-    if(dimensions.every(k=>Number(a.capacity?.[k]||0)===Number(b.capacity?.[k]||0))&&Number(a.capacity?.cpuMillis||0)>0&&Number(a.capacity?.memoryBytes||0)>0){sharedCapacityCandidates.add(a.id);sharedCapacityCandidates.add(b.id)}
+    if(placementDomain(a)===placementDomain(b))continue;
+    // An operator who gave both a domain has already said they are separate.
+    if((a.placementDomainId&&b.placementDomainId)||(a.separateMachineHostIds||[]).includes(b.id))continue;
+    const read=(h,k)=>Number(h.capacity?.[k]||0);
+    // Disk is free space, read by each agent at its own moment.
+    const disks=[read(a,'diskBytes'),read(b,'diskBytes')];
+    if(['cpuMillis','memoryBytes','gpus'].every(k=>read(a,k)===read(b,k))&&read(a,'cpuMillis')>0&&read(a,'memoryBytes')>0&&
+      Math.min(...disks)>0&&Math.abs(disks[0]-disks[1])<=Math.max(...disks)*0.01){
+      for(const [h,other] of [[a,b],[b,a]])sharedCapacityCandidates.set(h.id,[...(sharedCapacityCandidates.get(h.id)||[]),other]);
+    }
   }
   const versions=[...new Set(online.map(h=>String(h.agentVersion||'').trim()).filter(Boolean))];
   const warnings=[];
@@ -326,13 +404,15 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
   }else if(versions.length>1)warnings.push('<div class="resource-note warn"><strong>Different agent revisions on online hosts:</strong> '+
     online.map(h=>esc(h.name)+' ('+esc(String(h.agentVersion||'unknown').slice(0,8))+')').join(', ')+
     '. Revision hashes alone cannot establish which agent is newer; verify the intended deployment version before updating.</div>');
+  warnings.push(runnerVersionsHTML(snapshot.versions?.runners));
   const fallbackDinD=online.filter(h=>h.tags?.['isolation.container-dind']==='true'&&h.tags?.['feature.aggregateResourceGroups']!=='true');
   if(fallbackDinD.length)warnings.push('<div class="resource-note warn"><strong>DinD aggregate budget unavailable:</strong> '+
     fallbackDinD.map(h=>esc(h.name||h.id)).join(', ')+
     ' will keep conservative x2 CPU/RAM reservation until the aggregate cgroup probe passes.</div>');
   const disabledCount=hosts.filter(h=>String(h.state||'').toLowerCase()!=='archived'&&h.schedulingDisabled===true).length;
+  const sleeping=offline.filter(h=>h.sleepState==='sleeping').length;
   const summary='<div class="host-counts">'+online.length+' online · '+offline.length+
-    ' offline · '+archived.length+' archived · '+(hosts.length-archived.length)+' active records · '+disabledCount+' disabled for scheduling</div>';
+    ' offline'+(sleeping?' ('+sleeping+' sleeping)':'')+' · '+archived.length+' archived · '+(hosts.length-archived.length)+' active records · '+disabledCount+' disabled for scheduling</div>';
   const previousByHost=new Map();
   const hostByID=new Map(hosts.map(h=>[h.id,h]));
   const currentHostID=id=>{
@@ -383,9 +463,13 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
         esc(sharedMachine.suggestedPlacementDomainId||'')+'">Use one placement domain</button></div>'
       : '';
     const sharedCapacityNote=!sharedMachine&&sharedCapacityCandidates.has(h.id)
-      ? '<div class="host-identity-note">A different provider agent advertises the same CPU, RAM, disk, and GPU capacity. Verify whether it shares this physical machine, then set the same placement domain on both identities. Matching capacity alone does not merge or link hosts.</div>'
+      ? '<div class="host-identity-note"><strong>Possibly the same machine as '+esc(sharedCapacityCandidates.get(h.id).map(o=>o.name||o.id).join(', '))+
+        '</strong>: a different provider agent reports the same CPU, RAM and GPUs and about the same disk, but uses another placement domain ('+
+        esc([h,...sharedCapacityCandidates.get(h.id)].map(placementDomain).join(', '))+'). If they share hardware, RunnerHub can reserve it more than once. '+
+        'To fix that, enter the same Placement domain under Capacity and scheduling settings on each of them. '+
+        'Do not do this for separate machines: RunnerHub would then use only one machine\'s capacity. To hide this note for separate machines, give each its own Placement domain.</div>'
       : '';
-    const offlineNote=state==='offline'
+    const offlineNote=state==='offline'&&h.sleepState!=='sleeping'
       ? '<div class="host-identity-note">Offline cause is not confirmed by heartbeat data. Check agent logs or use Repair / re-enroll.</div>'
       : '';
     const activeUpdate=hostUpdateOperations.get(h.id);
@@ -416,10 +500,9 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       '</div>':'';
     const auditBadge=h.resourceAuditVerdict==='leaks suspected'
       ? ' <span class="badge warn" title="'+esc(h.resourceAuditReason||'')+'">Docker leaks suspected</span>' : '';
-    const badgeClass=state==='online'?'badge':state==='offline'?'badge warn':'badge neutral';
-    return '<article class="host-card" data-host-id="'+esc(h.id)+'">'+
+    return '<article class="host-card" data-host-id="'+esc(h.id)+'" aria-label="'+esc(h.name||h.id)+'">'+
       '<div class="host-card-top"><div class="host-heading"><strong>'+esc(h.name)+'</strong> '+
-      '<span class="'+badgeClass+'">'+esc(h.state||'unknown')+'</span>'+ 
+      hostStateBadge(h)+
       (state==='archived'?'':' <span class="badge neutral">'+(h.schedulingDisabled?'Scheduling disabled':'Scheduling enabled')+'</span>'+hostAvailabilityBadge(h)+hostWakeBadge(h))+auditBadge+outdatedBadge+'</div>'+
       (state==='online'&&String(h.provider||'').toLowerCase()==='docker'&&!managedNote
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':update-check" data-host-update-check="'+esc(h.id)+'">Update agent</button>' : '')+
@@ -434,12 +517,13 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':android" data-host-android="'+esc(h.id)+'">Set up KVM</button>' : '')+'</div>'+
       '<div class="host-meta">Provider: '+esc(h.provider||'unknown')+' · Last seen: '+esc(!isZeroTime(h.lastSeenAt)?fmtAge(h.lastSeenAt)+' ago':'unknown')+
       (h.enrolledBy?' · Enrolled by '+esc(h.enrolledBy):'')+
+      (h.renewedBy?' · Credential renewed by '+esc(h.renewedBy):'')+
       ' · ID <code title="'+esc(h.id)+'">'+esc(h.id)+'</code></div>'+
       (h.placementDomainId?'<div class="host-identity-note">Shared physical placement domain <code>'+esc(h.placementDomainId)+'</code>; reservations shown here include every agent in that domain.</div>':'')+
       '<div class="host-meta">Workers: '+(used?.busy??'unknown')+' busy / '+(used?.active??'unknown')+' active · Agent revision: '+
       '<code title="'+esc(version)+'">'+esc(version?version.slice(0,8):'unknown')+'</code></div>'+
       (h.schedulingDisabled&&state!=='archived'?'<div class="host-identity-note">New runners will not be assigned here. Existing running workers are not stopped.</div>':'')+
-      (state==='archived'?'':hostAvailabilityNote(h)+hostWakeNote(h))+
+      (state==='archived'?'':hostAvailabilityNote(h)+hostNetworkNote(h)+hostWakeNote(h)+hostSleepNote(h))+
       (managedNote&&state!=='archived'?'<div class="host-identity-note">'+esc(managedNote)+'</div>':'')+
       sameNameNote+sharedMachineNote+sharedCapacityNote+offlineNote+mergedNote+previousNote+updateNote+updateOperationNote+
       (state==='archived'?'':'<details class="host-settings" data-host-settings="'+esc(h.id)+'"><summary data-focus-key="host:'+esc(h.id)+':settings-summary">Capacity and scheduling settings</summary>'+
@@ -462,7 +546,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       '<div class="resource-grid"><label>CPU overcommit factor (admin)<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':cpu-overcommit-input" data-host-cpu-overcommit-input="'+esc(h.id)+
       '" type="number" min="1" max="2" step="0.05" value="'+esc(hostCPUOvercommitDrafts.get(h.id)??Number(h.cpuOvercommitPercent||100)/100)+'"></label>'+
       '<div class="resource-note muted">1 reserves physical CPU only. Above 1, more jobs share the CPU and may run slower when they peak together. RAM, disk and GPUs are never overcommitted. Keep 1 on a NAS or for latency-sensitive jobs.</div></div>'+
-      '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-cpu-overcommit" data-host-cpu-overcommit="'+esc(h.id)+'">Save CPU overcommit</button>'+hostAvailabilitySettings(h)+hostWakeForm(h,hosts)+'</details>')+'</article>';
+      '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-cpu-overcommit" data-host-cpu-overcommit="'+esc(h.id)+'">Save CPU overcommit</button>'+hostAvailabilitySettings(h)+hostWakeForm(h,hosts)+hostIdleSleepForm(h,hosts)+'</details>')+'</article>';
   }).join('');
   const html=summary+warnings.join('')+'<div class="host-list">'+(cards||'<div class="empty">No hosts match this filter.</div>')+'</div>';
   renderPreservingTableScroll(els.hosts,html);

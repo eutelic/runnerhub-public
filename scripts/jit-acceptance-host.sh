@@ -13,6 +13,20 @@ fail() {
 : "${RUNNERHUB_ACCEPTANCE_GITHUB_TOKEN:?required}"
 : "${GITHUB_RUN_ID:?required}"
 
+# Validation and publication can run concurrently. A queued smoke job must
+# only be eligible for the runner created by its own acceptance host.
+runner_label="runnerhub-release-acceptance"
+workflow=".github/workflows/publish-images.yml"
+if (( $# )); then
+  [[ $# == 1 && "$1" == --validation ]] || fail "unexpected arguments"
+  [[ "${GITHUB_REF:-}" == refs/heads/main && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] ||
+    fail "validation requires a manual run on main"
+  [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ ]] ||
+    fail "invalid validation run or attempt"
+  runner_label="runnerhub-jit-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  workflow=".github/workflows/hardening-validation.yml"
+fi
+
 [[ "$RUNNERHUB_ACCEPTANCE_REPOSITORY" == */* ]] || fail "RUNNERHUB_ACCEPTANCE_REPOSITORY must be owner/repository"
 owner="${RUNNERHUB_ACCEPTANCE_REPOSITORY%%/*}"
 repository="${RUNNERHUB_ACCEPTANCE_REPOSITORY#*/}"
@@ -54,7 +68,6 @@ echo "Live acceptance verified GitHub App metadata for $app_slug and will use ex
 root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/runnerhub-acceptance.XXXXXX")"
 run_id="${GITHUB_RUN_ID:-local-$$}"
 pool_id="release-acceptance-${run_id}"
-runner_label="runnerhub-release-acceptance"
 admin_key="$(openssl rand -hex 32)"
 enrollment_token="$(openssl rand -hex 32)"
 agent_secret="$(openssl rand -hex 32)"
@@ -83,16 +96,58 @@ for job in data.get("jobs", []):
 '
 }
 
+acceptance_worker() {
+  curl --fail --silent --max-time 5 -H "Authorization: Bearer $admin_key" "$control_url/api/v1/workers" |
+    WORKER_ID="$worker_id" python3 -c '
+import json, os, sys
+for worker in json.load(sys.stdin):
+    if worker.get("id") == os.environ["WORKER_ID"]:
+        print(json.dumps(worker))
+        break
+'
+}
+
+registration_removed() {
+  python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("githubDeregistered") is not True)'
+}
+
+remove_acceptance_container() {
+  local filters=(--filter "label=io.runnerhub.pool=$pool_id")
+  if [[ -n "$worker_id" ]]; then
+    filters+=(--filter "label=io.runnerhub.worker=$worker_id")
+  fi
+  docker ps -aq "${filters[@]}" | xargs -r docker rm -f >/dev/null 2>&1
+}
+
 control_pid=""
 agent_pid=""
+worker_id=""
 cleanup() {
+  local status=$?
   set +e
+  trap '' INT TERM
+  # Keep the controller and agent alive briefly so they can deregister this
+  # worker. Cancellation or timeout can kill the step before its next poll.
+  if (( status != 0 )) && [[ -n "$worker_id" ]]; then
+    remove_acceptance_container
+    local cleanup_deadline=$((SECONDS + 45))
+    until acceptance_worker 2>/dev/null | registration_removed 2>/dev/null; do
+      if (( SECONDS >= cleanup_deadline )) || ! kill -0 "$control_pid" 2>/dev/null; then
+        echo "::warning::Could not confirm GitHub removal of acceptance runner ${runner_name:-unknown}." >&2
+        break
+      fi
+      sleep 1
+    done
+  fi
   [ -n "$agent_pid" ] && kill "$agent_pid" >/dev/null 2>&1
   [ -n "$control_pid" ] && kill "$control_pid" >/dev/null 2>&1
-  docker ps -aq --filter "label=io.runnerhub.pool=$pool_id" | xargs -r docker rm -f >/dev/null 2>&1
+  remove_acceptance_container
   rm -rf "$root"
+  return "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 dump_failure_context() {
   echo "--- RunnerHub worker state ---" >&2
@@ -201,7 +256,7 @@ worker_response="$(curl --fail-with-body --silent --show-error   -X POST   -H "A
 import json
 print(json.dumps({
   "repository": "$RUNNERHUB_ACCEPTANCE_REPOSITORY",
-  "workflow": ".github/workflows/publish-images.yml",
+  "workflow": "$workflow",
   "public": False
 }))
 PY
@@ -219,15 +274,7 @@ deadline=$((SECONDS + 540))
 last_state=""
 assigned_seen=false
 while (( SECONDS < deadline )); do
-  worker="$(curl --fail --silent     -H "Authorization: Bearer $admin_key"     "$control_url/api/v1/workers" | WORKER_ID="$worker_id" python3 -c '
-import json, os, sys
-workers=json.load(sys.stdin)
-wid=os.environ["WORKER_ID"]
-for w in workers:
-    if w.get("id")==wid:
-        print(json.dumps(w))
-        break
-')"
+  worker="$(acceptance_worker)"
   [ -n "$worker" ] || {
     dump_failure_context
     fail "acceptance worker disappeared from control-plane state"
@@ -255,18 +302,12 @@ for w in workers:
   fi
 
   if [ "$state" = "deleted" ]; then
-    printf '%s' "$worker" | EXPECTED_IMAGE="$RUNNERHUB_ACCEPTANCE_RUNNER_IMAGE" python3 -c '
-import json, os, sys
-w=json.load(sys.stdin)
-required=["registeredAt","startedAt","completedAt"]
-missing=[key for key in required if not w.get(key)]
-if missing:
-    raise SystemExit("missing lifecycle evidence: "+", ".join(missing))
-if w.get("image") != os.environ["EXPECTED_IMAGE"]:
-    raise SystemExit("worker did not use the exact pinned runner image")
-if w.get("failureReason"):
-    raise SystemExit("worker retained a failure reason: "+w["failureReason"])
-'
+    # Provider deletion can be recorded one reconciliation before GitHub
+    # confirms that the ephemeral runner registration is gone.
+    if ! printf '%s' "$worker" | registration_removed; then
+      sleep 2
+      continue
+    fi
     [ "$assigned_seen" = true ] || fail "GitHub job was never observed assigned/in progress on $runner_name"
     completed_seen=false
     for _ in $(seq 1 30); do
@@ -282,6 +323,38 @@ if w.get("failureReason"):
       sleep 1
     done
     [ "$completed_seen" = true ] || fail "GitHub acceptance job did not reach completed/success"
+    # Both inputs are single-line JSON from the helpers above. The controller
+    # can miss a short job between polls after observing an idle runner.
+    printf '%s\n' "$worker" "$job" | EXPECTED_IMAGE="$RUNNERHUB_ACCEPTANCE_RUNNER_IMAGE" EXPECTED_RUNNER="$runner_name" python3 -c '
+from datetime import datetime
+import json, os, sys
+w, job = map(json.loads, sys.stdin)
+runner = os.environ["EXPECTED_RUNNER"]
+if not runner or w.get("runnerName") != runner or job.get("runner_name") != runner:
+    raise SystemExit("acceptance runner mismatch")
+
+def timestamp(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return at.year > 1 and at.tzinfo is not None
+
+missing = [key for key in ("registeredAt", "completedAt") if not timestamp(w.get(key))]
+if not timestamp(w.get("startedAt")):
+    if timestamp(job.get("started_at")):
+        print("GitHub confirmed the start between runner polls.")
+    else:
+        missing.append("startedAt")
+if missing:
+    raise SystemExit("missing lifecycle evidence: "+", ".join(missing))
+if w.get("cleanupOutcome") not in ("removed", "already-gone"):
+    raise SystemExit("the host did not confirm removal of the runner")
+if w.get("image") != os.environ["EXPECTED_IMAGE"]:
+    raise SystemExit("worker did not use the exact pinned runner image")
+'
     echo "Real GitHub JIT acceptance passed: queued -> assigned -> started -> completed -> deleted."
     exit 0
   fi

@@ -83,6 +83,12 @@ func (d *egressDocker) Run(_ context.Context, _ string, a ...string) (string, er
 		}
 		var out []string
 		for name, n := range d.networks {
+			if strings.Contains(joined, workerNetworkLabel) {
+				if n.Labels[workerNetworkLabel] != "" {
+					out = append(out, name+"|"+n.Labels["io.runnerhub.worker"])
+				}
+				continue
+			}
 			if n.Labels[egressLabel] != "" {
 				out = append(out, name+"|"+n.Labels[egressAllowLabel]+"|"+n.Labels["io.runnerhub.worker"])
 			}
@@ -90,6 +96,8 @@ func (d *egressDocker) Run(_ context.Context, _ string, a ...string) (string, er
 		return strings.Join(out, "\n"), nil
 	case strings.Contains(joined, "role=egress-firewall"):
 		return d.helperOut, d.helperErr
+	case strings.HasSuffix(joined, " /etc/resolv.conf"):
+		return "search lan\nnameserver 192.168.1.1\nnameserver fe80::1\nnameserver 127.0.0.53\n", nil
 	case strings.Contains(joined, "--entrypoint /bin/bash"):
 		return "1001:1001:123", nil
 	case a[0] == "run" && a[1] == "-d", a[0] == "create":

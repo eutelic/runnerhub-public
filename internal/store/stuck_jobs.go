@@ -33,6 +33,9 @@ type StuckJobAction struct {
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+	// ClockCheckedAt and UncorrectedAt are used by CorrectDates.
+	ClockCheckedAt time.Time `json:"clockCheckedAt,omitzero"`
+	UncorrectedAt  time.Time `json:"uncorrectedAt,omitzero"`
 }
 
 // StuckJobStore persists the watchdog's actions and reads back its audit trail.
@@ -42,7 +45,8 @@ type StuckJobStore interface {
 	ClaimStuckJobAction(context.Context, StuckJobAction) (bool, error)
 	UpdateStuckJobAction(context.Context, StuckJobAction) error
 	DeleteStuckJobAction(context.Context, string) error
-	// ListStuckJobActions returns all retained actions, oldest first.
+	// ListStuckJobActions returns all retained actions in the order in which
+	// they were claimed. Their dates can be wrong.
 	ListStuckJobActions(context.Context) ([]StuckJobAction, error)
 	// ListStuckJobEvents returns the watchdog's audit events, newest first.
 	ListStuckJobEvents(context.Context, int) ([]core.AuditEvent, error)

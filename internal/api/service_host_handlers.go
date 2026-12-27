@@ -9,6 +9,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/fleet"
 	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 	"net/http"
@@ -31,13 +32,22 @@ func (s *Service) hosts(w http.ResponseWriter, r *http.Request) {
 		// SharedMachine is set when fingerprints link this host to other
 		// live identities; Mismatched means capacity is double-counted.
 		SharedMachine *fleet.SharedMachineGroup `json:"sharedMachine,omitempty"`
-		WakeState     string                    `json:"wakeState,omitempty"`
+		// SeparateMachineHostIDs are look-alike hosts that fingerprints prove
+		// to be other machines. The hashes themselves are never returned.
+		SeparateMachineHostIDs []string `json:"separateMachineHostIds,omitempty"`
+		WakeState              string   `json:"wakeState,omitempty"`
+		// SleepState is set while RunnerHub puts or has put the host to sleep.
+		// IdleSleepNote says why an enabled idle sleep has not done so yet.
+		SleepState    string `json:"sleepState,omitempty"`
+		IdleSleepNote string `json:"idleSleepNote,omitempty"`
 	}
 	views := make([]hostView, 0, len(v))
 	now := time.Now()
 	sharedByHost := sharedMachineGroupsByHost(v)
 	for _, host := range v {
-		view := hostView{Host: host, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID], WakeState: host.WakeState(now)}
+		view := hostView{Host: host, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID],
+			SeparateMachineHostIDs: separateMachineHostIDs(host, v), WakeState: host.WakeState(now),
+			SleepState: host.SleepState(now), IdleSleepNote: s.idleSleep.note(host)}
 		if host.Provider == "docker" {
 			view.ResourceAuditVerdict, view.ResourceAuditReason = host.ResourceAuditVerdict(now)
 		}
@@ -51,8 +61,7 @@ type scanSSHHostKeyRequest struct {
 }
 
 func (s *Service) scanSSHHostKey(w http.ResponseWriter, r *http.Request) {
-	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
-		problem(w, 403, errors.New("SSH host-key scan requires admin access"))
+	if !s.hostEnrollmentAllowed(w, r, "SSH host-key scan") {
 		return
 	}
 	scanner, ok := s.MachineBootstrap.(machinebootstrap.HostKeyScanner)
@@ -71,7 +80,7 @@ func (s *Service) scanSSHHostKey(w http.ResponseWriter, r *http.Request) {
 	}
 	fingerprints, err := scanner.ScanHostKey(r.Context(), in.Address)
 	if err != nil {
-		problem(w, 502, err)
+		problemForRequester(w, 502, err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"fingerprints": fingerprints})
@@ -122,8 +131,7 @@ func tagMap(values []string) (map[string]string, error) {
 	return out, nil
 }
 func (s *Service) bootstrapHost(w http.ResponseWriter, r *http.Request) {
-	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
-		problem(w, http.StatusForbidden, errors.New("machine bootstrap requires admin access"))
+	if !s.hostEnrollmentAllowed(w, r, "machine bootstrap") {
 		return
 	}
 	if s.MachineBootstrap == nil || strings.TrimSpace(s.MachineBootstrapURL) == "" || s.Hub == nil {
@@ -176,8 +184,8 @@ func (s *Service) bootstrapHost(w http.ResponseWriter, r *http.Request) {
 	finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if errors.Is(err, errLateEnrollment) {
-		s.recordLateEnrollment(finalCtx, opID, host.ID, actor(r.Context()))
-		problem(w, http.StatusBadGateway, errors.New("agent enrolled with scheduling disabled; inspect the host before retrying"))
+		s.recordLateEnrollment(finalCtx, opID, host.ID, actor(r.Context()), previousAgentWarning(err))
+		problem(w, http.StatusBadGateway, errors.New("agent enrolled with scheduling disabled; inspect the host before retrying"+previousAgentWarning(err)))
 		return
 	}
 	if err != nil {
@@ -193,8 +201,12 @@ func (s *Service) bootstrapHost(w http.ResponseWriter, r *http.Request) {
 			stage = "bootstrap-timed-out"
 			detail = "Client disconnected or timed out; the remote outcome is unknown."
 		}
+		refusal := bootstrapRefusal(err)
+		if state == "failed" && refusal != "" {
+			detail = refusal
+		}
 		if opID != "" {
-			s.transitionHostOperation(finalCtx, opID, state, stage, detail, host.ID)
+			s.transitionHostOperation(finalCtx, opID, state, stage, detail+previousAgentWarning(err), host.ID)
 		}
 		_ = s.Store.AppendAudit(finalCtx, core.AuditEvent{
 			Actor: actor(r.Context()), Action: "bootstrap_host", ResourceType: "host", ResourceID: host.ID,
@@ -204,12 +216,15 @@ func (s *Service) bootstrapHost(w http.ResponseWriter, r *http.Request) {
 		if in.Mode == "android-emulator" {
 			detail = "native Android bootstrap did not confirm hardware.kvm; check SSH, device access for runnerhub-android and agent logs"
 		}
-		problem(w, http.StatusBadGateway, errors.New(detail))
+		if refusal != "" {
+			detail = refusal
+		}
+		problem(w, http.StatusBadGateway, publicerr.New(detail+previousAgentWarning(err), nil)) // Fixed text, which can name a path on the machine.
 		return
 	}
 	if opID != "" {
 		s.transitionHostOperation(finalCtx, opID, "succeeded", "agent-ready",
-			"New agent identity confirmed. Review previous identities separately.", host.ID)
+			bootstrapSucceededDetail, host.ID)
 	}
 	_ = s.Store.AppendAudit(finalCtx, core.AuditEvent{
 		Actor: actor(r.Context()), Action: "bootstrap_host", ResourceType: "host",
@@ -268,6 +283,9 @@ func writeHostMutationError(w http.ResponseWriter, err error, archivedMsg string
 
 func (s *Service) drain(w http.ResponseWriter, r *http.Request) {
 	h, err := s.mutateHost(r.Context(), r.PathValue("id"), func(h *core.Host) error {
+		if err := refuseAsleep(*h); err != nil {
+			return err
+		}
 		if h.State == core.HostOnline {
 			h.State = core.HostDraining
 		}
@@ -356,6 +374,9 @@ func (s *Service) updateHost(w http.ResponseWriter, r *http.Request) {
 			h.Priority = *in.Priority
 		}
 		if in.State != nil {
+			if err := refuseAsleep(*h); err != nil {
+				return err
+			}
 			if !core.CanTransitionHost(h.State, *in.State) {
 				return hostStatusError{409, fmt.Errorf("invalid host transition %s -> %s", h.State, *in.State)}
 			}
@@ -425,6 +446,9 @@ func (s *Service) bulkDrain(w http.ResponseWriter, r *http.Request) {
 			if h.State != core.HostOnline {
 				return errHostUnchanged
 			}
+			if err := refuseAsleep(*h); err != nil {
+				return err
+			}
 			h.State = core.HostDraining
 			return nil
 		})
@@ -466,7 +490,7 @@ func (s *Service) updatePoolImage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	p.Image = strings.TrimSpace(in.Image)
+	p.Image = images.ReplaceRetired(strings.TrimSpace(in.Image))
 	resetLearningForConfigChange(&before, &p)
 	if err := core.ValidateRunnerPoolUpdate(before, p); err != nil {
 		problem(w, 400, err)
@@ -476,7 +500,7 @@ func (s *Service) updatePoolImage(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, err)
 		return
 	}
-	if !s.commitPoolUpdate(w, r, p) {
+	if _, ok := s.commitPoolUpdate(w, r, before, p); !ok {
 		return
 	}
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "update_pool_image", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: p.Image})

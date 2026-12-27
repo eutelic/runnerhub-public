@@ -3,6 +3,8 @@
 package failure
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -86,6 +88,43 @@ func TestListenerKilledDuringAdmission(t *testing.T) {
 	f.gh.finish(jobs...)
 	f.completed(jobs)
 	f.wantResults(jobs, "succeeded")
+	f.idle()
+}
+
+// The listener dies after GitHub made a runner for it, but before the reply. The
+// next listener doesn't know the runner's ID, and must find and remove it.
+func TestListenerKilledBeforeRunnerReply(t *testing.T) {
+	f := newFleet(t, 1)
+	killed := make(chan struct{})
+	var once sync.Once
+	f.gh.mu.Lock()
+	f.gh.drop = func(path string) (lost bool) {
+		if strings.HasSuffix(path, "/generatejitconfig") {
+			once.Do(func() {
+				f.listener.stop(syscall.SIGKILL)
+				close(killed)
+				lost = true
+			})
+		}
+		return lost
+	}
+	f.gh.mu.Unlock()
+	jobs := f.gh.enqueue(1)
+	<-killed
+	f.eventually("the runner nobody knows", func() (exists bool) {
+		f.gh.view(func() { exists = len(f.gh.runners) == 1 })
+		return exists
+	})
+	f.gh.expireSession()
+	f.listener.ageRequestNotes(time.Hour)
+	f.listener.start()
+	f.gh.finish(jobs...)
+	f.completed(jobs)
+	f.wantResults(jobs, "succeeded")
+	// The listener looks for lost runners whenever it handles a message.
+	more := f.gh.enqueue(1)
+	f.gh.finish(more...)
+	f.completed(more)
 	f.idle()
 }
 
@@ -358,6 +397,53 @@ func TestJobAssignedDuringScaleDown(t *testing.T) {
 	f.idle()
 	if n := f.listener.unexpectedExits(); n != 0 {
 		t.Errorf("listener exited %d times", n)
+	}
+}
+
+// A whole job runs on an idle runner just before the listener asks GitHub to
+// remove it. GitHub answers that the runner is gone, while the messages about
+// the job still wait. The job must be recorded, not an idle removal.
+func TestJobEndsDuringScaleDown(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listener killed=%v", killed), func(t *testing.T) {
+			f := newFleet(t, 1)
+			ended := make(chan *fakeJob, 1)
+			f.idleRunner(&f.gh.beforeRemoval, func(int64) {
+				j := f.gh.enqueue(1)[0]
+				f.gh.finish(j)
+				f.gh.view(func() { j.state = jobAssigned })
+				for f.gh.countJobs([]*fakeJob{j}, jobCompleted) == 0 && t.Context().Err() == nil {
+					time.Sleep(time.Millisecond)
+				}
+				if killed {
+					f.listener.stop(syscall.SIGKILL)
+					f.gh.expireSession()
+				}
+				ended <- j
+			})
+			var jobs []*fakeJob
+			select {
+			case j := <-ended:
+				jobs = append(jobs, j)
+			case <-time.After(settle):
+				t.Fatalf("the idle runner was not removed\n%s", f.describe())
+			}
+			if killed {
+				f.listener.start()
+			}
+			f.completed(jobs)
+			f.wantResults(jobs, "succeeded")
+			f.idle()
+			// The start was handled too late, or ignored.
+			f.eventually("the job's times", func() bool {
+				for _, w := range f.cp.workers() {
+					if w.JobID != "" {
+						return w.StartedAtEstimated && !w.StartedAt.Before(w.CreatedAt) && w.StartedAt.Before(w.CompletedAt)
+					}
+				}
+				return false
+			})
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -314,6 +315,10 @@ type fakeScaleSetRunnerClient struct {
 	jit           *scaleset.RunnerScaleSetJitRunnerConfig
 	generateErr   error
 	removeErr     error
+	removeErrs    map[int64]error
+	named         map[string]*scaleset.RunnerReference
+	namedErr      error
+	namedCalls    []string
 }
 
 func (f *fakeScaleSetRunnerClient) GenerateJitRunnerConfig(_ context.Context, _ *scaleset.RunnerScaleSetJitRunnerSetting, _ int) (*scaleset.RunnerScaleSetJitRunnerConfig, error) {
@@ -328,9 +333,14 @@ func (f *fakeScaleSetRunnerClient) GetRunner(context.Context, int) (*scaleset.Ru
 	return nil, scaleset.RunnerNotFoundError
 }
 
+func (f *fakeScaleSetRunnerClient) GetRunnerByName(_ context.Context, name string) (*scaleset.RunnerReference, error) {
+	f.namedCalls = append(f.namedCalls, name)
+	return f.named[name], f.namedErr
+}
+
 func (f *fakeScaleSetRunnerClient) RemoveRunner(_ context.Context, id int64) error {
 	f.removeCalls = append(f.removeCalls, id)
-	return f.removeErr
+	return cmp.Or(f.removeErrs[id], f.removeErr)
 }
 
 func TestHandleDesiredRunnerCountWaitsForCapacityBeforeGeneratingJIT(t *testing.T) {
@@ -376,6 +386,60 @@ func TestHandleDesiredRunnerCountWaitsForCapacityBeforeGeneratingJIT(t *testing.
 	}
 	if gh.generateCalls != 0 {
 		t.Fatalf("generated %d JIT runners despite no capacity", gh.generateCalls)
+	}
+}
+
+// The control plane reports a pool unhealthy while GitHub refuses its runner
+// version. The listener then asks for no runner, so GitHub keeps the job
+// queued, and it takes the job once the pool has a newer image.
+func TestScaleKeepsJobsQueuedWhileRunnerVersionIsRefused(t *testing.T) {
+	refused := true
+	created := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/workers":
+			_ = json.NewEncoder(w).Encode([]workerResponse{})
+		case "/api/v1/pools/pool-a/scale-admission":
+			_ = json.NewEncoder(w).Encode(scaleAdmissionResponse{Healthy: !refused, Verified: true, Reasons: []string{"GitHub refuses runner version 2.337.0"}})
+		case "/api/v1/pools/pool-a/health":
+			limit := 2
+			if refused {
+				limit = 0
+			}
+			_ = json.NewEncoder(w).Encode(poolHealthResponse{Healthy: !refused, CapacityLimit: &limit, Reasons: []string{"GitHub refuses runner version 2.337.0"}})
+		case "/api/v1/pools/pool-a/scale-workers":
+			var in struct {
+				RunnerName string `json:"runnerName"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Error(err)
+			}
+			created++
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(workerResponse{ID: "w1", PoolID: "pool-a", State: "requested", RunnerName: in.RunnerName, GitHubRunnerID: 123})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	gh := &fakeScaleSetRunnerClient{jit: &scaleset.RunnerScaleSetJitRunnerConfig{
+		Runner: &scaleset.RunnerReference{ID: 123, Name: "runner"}, EncodedJITConfig: "jit"}}
+	s := &scaler{names: map[string]string{}, max: 2, scaleSetID: 7, github: gh, logger: slog.Default(),
+		hub: runnerHubClient{base: srv.URL, poolID: "pool-a", http: srv.Client()}}
+	for range 3 {
+		if _, err := s.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gh.generateCalls != 0 || created != 0 {
+		t.Fatalf("generated %d JIT configurations and %d workers for a refused runner", gh.generateCalls, created)
+	}
+	refused = false
+	if _, err := s.HandleDesiredRunnerCount(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if gh.generateCalls != 1 || created != 1 {
+		t.Fatalf("after the update: %d JIT configurations and %d workers, want 1 and 1", gh.generateCalls, created)
 	}
 }
 
@@ -1090,5 +1154,25 @@ func TestMalformedCooldownCannotStrandInstallation(t *testing.T) {
 	tracker.observe(&http.Response{StatusCode: 403, Header: h})
 	if until, limited := tracker.cooldown(now); limited {
 		t.Fatalf("implausible installation cooldown until %v", until)
+	}
+}
+
+func TestJobEventsNameTheGitHubRunner(t *testing.T) {
+	var events []scaleEvent
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var event scaleEvent
+		_ = json.NewDecoder(r.Body).Decode(&event)
+		events = append(events, event)
+	}))
+	defer srv.Close()
+	sc := &scaler{names: map[string]string{}, logger: slog.Default(), hub: runnerHubClient{base: srv.URL, token: "t", poolID: "p", http: srv.Client()}}
+	if err := sc.HandleJobStarted(t.Context(), &scaleset.JobStarted{RunnerID: 42, RunnerName: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.HandleJobCompleted(t.Context(), &scaleset.JobCompleted{RunnerID: 42, RunnerName: "r", Result: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].State != "busy" || events[0].GitHubRunnerID != 42 || events[1].State != "completed" || events[1].GitHubRunnerID != 42 {
+		t.Errorf("events %+v", events)
 	}
 }

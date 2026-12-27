@@ -90,6 +90,22 @@ func TestSharedMachinePlacementDomainActionRequiresAdmin(t *testing.T) {
 	if hostsBody.Code != 200 || !strings.Contains(hostsBody.Body.String(), `"sharedMachine":{"id":"`+group.ID) {
 		t.Fatalf("host view must carry the shared-machine warning: %s", hostsBody.Body.String())
 	}
+	// host-other reports another fingerprint than host-android, but only a
+	// different provider makes the Compute page compare two hosts.
+	var views []struct {
+		ID       string   `json:"id"`
+		Separate []string `json:"separateMachineHostIds"`
+	}
+	if err := json.Unmarshal(hostsBody.Body.Bytes(), &views); err != nil {
+		t.Fatal(err)
+	}
+	separate := map[string]string{}
+	for _, v := range views {
+		separate[v.ID] = strings.Join(v.Separate, ",")
+	}
+	if separate["host-other"] != "host-android" || separate["host-android"] != "host-other" || separate["host-docker"] != "" {
+		t.Fatalf("separate machines=%v", separate)
+	}
 	// Viewers (and MCP, which reuses these routes) see only derived findings.
 	for _, body := range []string{hostsBody.Body.String(), rr.Body.String()} {
 		for _, secret := range []string{"machineFingerprints", strings.Repeat("d", 16), strings.Repeat("e", 16)} {

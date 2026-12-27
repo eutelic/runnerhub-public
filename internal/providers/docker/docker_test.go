@@ -359,6 +359,33 @@ func TestCreateAllowsExplicitPullPolicy(t *testing.T) {
 	}
 }
 
+// An operator setting and an older control plane can both still name an earlier
+// built-in image, which GitHub refuses.
+func TestCreateReplacesRetiredRunnerImage(t *testing.T) {
+	const retired = "ghcr.io/actions/actions-runner:2.337.0@sha256:e5496277be5d09bc968b3d64911b74e219ac4a3f2edce956a3ecf9271bea1ef4"
+	for _, allowed := range [][]string{{retired}, nil} {
+		for _, asked := range []string{retired, images.DefaultRunnerImage} {
+			f := &fakeRunner{fn: func(_ string, a ...string) (string, error) {
+				if len(a) > 0 && a[0] == "run" {
+					return strings.Repeat("a", 64) + "\n", nil
+				}
+				return "", nil
+			}}
+			p, err := newWithRunner(Config{StateDir: t.TempDir(), AllowedImages: allowed}, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.Create(context.Background(), provider.WorkerSpec{WorkerID: "w1", PoolID: "p1", RunnerName: "r1", JITConfig: "jit", Image: asked, Isolation: core.IsolationContainerTrusted}); err != nil {
+				t.Fatalf("allowed=%v asked=%s: %v", allowed, asked, err)
+			}
+			got := strings.Join(f.calls[0], " ")
+			if !strings.Contains(got, images.DefaultRunnerImage) || strings.Contains(got, retired) {
+				t.Fatalf("allowed=%v asked=%s: %s", allowed, asked, got)
+			}
+		}
+	}
+}
+
 func TestRejectsInvalidPullPolicy(t *testing.T) {
 	if _, err := newWithRunner(Config{PullPolicy: "sometimes"}, &fakeRunner{}); err == nil {
 		t.Fatal("invalid Docker pull policy accepted")
@@ -736,6 +763,46 @@ func TestSanitizeDiagnosticsBoundsOutputAndRedactsJWT(t *testing.T) {
 	}
 	if !strings.HasPrefix(got, "[truncated]\n") {
 		t.Fatalf("expected truncation marker, got prefix %q", got[:min(20, len(got))])
+	}
+}
+
+// GitHub refuses old runner versions. The runner prints that and its start script
+// exits 0, unless it is told to return a special code.
+func TestInspectReportsRefusedRunnerVersion(t *testing.T) {
+	const refusal = "PRIVATE LINE\nAn error occurred: Runner version v2.337.0 is deprecated and cannot receive messages.\n"
+	for name, tc := range map[string]struct {
+		output string
+		exit   string
+		state  core.WorkerState
+		detail string
+	}{
+		"exit 0":           {refusal, "0", core.WorkerFailed, core.DeprecatedRunnerDetail("2.337.0")},
+		"exit 7":           {refusal, "7", core.WorkerFailed, core.DeprecatedRunnerDetail("2.337.0")},
+		"printed by a job": {"Running job: build\n" + refusal, "0", core.WorkerCompleted, "container exited successfully"},
+		"healthy":          {"Listening for Jobs\n", "0", core.WorkerCompleted, "container exited successfully"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeRunner{fn: func(_ string, a ...string) (string, error) {
+				switch joined := strings.Join(a, " "); {
+				case strings.HasPrefix(joined, "inspect runner123 --format"):
+					return `{"Running":false,"ExitCode":` + tc.exit + `,"Status":"exited"}`, nil
+				case joined == "logs runner123":
+					return tc.output, nil
+				}
+				return "", nil
+			}}
+			p, err := newWithRunner(Config{StateDir: t.TempDir(), AllowedImages: []string{"img"}}, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := p.Inspect(t.Context(), provider.WorkerHandle{ProviderID: "runner123"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.State != tc.state || st.SafeDetail != tc.detail || st.Diagnostics != "" || st.ExitCode == nil {
+				t.Fatalf("state=%+v", st)
+			}
+		})
 	}
 }
 

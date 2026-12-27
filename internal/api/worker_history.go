@@ -21,6 +21,11 @@ type workerHistoryPage struct {
 	Limit   int           `json:"limit"`
 	Offset  int           `json:"offset"`
 	HasMore bool          `json:"hasMore"`
+	// RetentionDays is the age at which finished records are deleted, if set.
+	RetentionDays int `json:"retentionDays,omitempty"`
+	// RetentionHeldBack is set while nothing is deleted, because the control
+	// plane has not run for long enough without a break or a clock change.
+	RetentionHeldBack bool `json:"retentionHeldBack,omitempty"`
 }
 
 type historyFilter struct {
@@ -107,6 +112,11 @@ func (s *Service) workerHistory(w http.ResponseWriter, r *http.Request) {
 		for i := range page.Items {
 			page.Items[i].ProviderDiagnostics = ""
 		}
+	}
+	if s.HistoryRetention > 0 {
+		page.RetentionDays = int(s.HistoryRetention / (24 * time.Hour))
+		listened, err := store.ListenedFor(r.Context(), s.Store, time.Now())
+		page.RetentionHeldBack = err != nil || listened < store.HistoryListening
 	}
 	writeJSON(w, 200, page)
 }

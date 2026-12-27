@@ -237,6 +237,9 @@
     const requested = [...new Set(list(selected).map(x => String(x).toLowerCase()))];
     const repoByName = new Map(list(repositories).map(r => [String(r?.fullName || '').toLowerCase(), r]));
     const configured = list(pools);
+    // Without a host list, say that availability is unknown rather than absent.
+    const hostsKnown = Array.isArray(hosts);
+    const unknownHosts = 'The host list could not be loaded, so publisher and fast host availability is unknown.';
     const online = list(hosts).filter(h => h?.state === 'online');
     const publisherAvailable = online.some(h => h?.tags?.['isolation.container-dind'] === 'true');
     const fastAvailable = online.some(h => h?.tags?.fast === 'true');
@@ -258,17 +261,17 @@
       const base = {installationId:Number(repo.installationId),repository:name};
       if(!enabled('runnerhub')) {
         operations.push({kind:'standard', repository:name, endpoint:'/api/v1/github/connect',
-          payload:{...base,scaleSetName:'runnerhub',isolation:'container-trusted',
+          payload:{...base,scaleSetName:'runnerhub',isolation:'container-trusted',createOnly:true,
             maxConcurrency:2,resources:{cpuMillis:2500,memoryBytes:4294967296,diskBytes:21474836480}}});
       }
       if(options?.publisher && !enabled('runnerhub-publisher')) {
-        if(!publisherAvailable) skipped.push({repository:name,reason:'No online Docker-capable publisher host.'});
+        if(!publisherAvailable) skipped.push({repository:name,reason:hostsKnown?'No online Docker-capable publisher host.':unknownHosts});
         else operations.push({kind:'publisher',repository:name,endpoint:'/api/v1/github/publisher',
           payload:{...base,enabled:true,maxConcurrency:1,
             resources:{cpuMillis:2500,memoryBytes:8589934592,diskBytes:42949672960}}});
       }
       if(options?.fast && !enabled('runnerhub-fast')) {
-        if(!fastAvailable) skipped.push({repository:name,reason:'No online host tagged fast.'});
+        if(!fastAvailable) skipped.push({repository:name,reason:hostsKnown?'No online host tagged fast.':unknownHosts});
         else operations.push({kind:'fast',repository:name,endpoint:'/api/v1/github/profile',
           payload:{...base,enabled:true,name:'fast',tags:['fast'],isolation:'container-trusted',
             maxConcurrency:2,resources:{cpuMillis:2500,memoryBytes:4294967296,diskBytes:21474836480}}});
@@ -356,7 +359,7 @@
       ['RunnerHub worker created', worker?.createdAt, workerSource],
       ['Runner registration started', worker?.registrationStartedAt, workerSource],
       ['Runner registered', worker?.registeredAt, workerSource],
-      ['Job execution started', worker?.startedAt, workerSource],
+      ['Job execution started' + (worker?.startedAtEstimated ? ' (estimated)' : ''), worker?.startedAt, workerSource],
       ['Job completed', worker?.completedAt, workerSource]
     ].map(([label, raw, source]) => ({
       label, timestamp: observedTimestamp(raw, now), source
@@ -405,7 +408,32 @@
     return {summary, rows};
   }
 
-  const api = {describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
+  // One row per physical capacity budget, from GET /api/v1/hosts. Agents that
+  // share a domain report the same totals there, so they must not be added up.
+  // Rows identify hosts by ID only: no names, addresses or fingerprints.
+  function summarizePlacementDomains(hosts) {
+    const rows = new Map();
+    for (const host of Array.isArray(hosts) ? hosts : []) {
+      const account = host.accounting;
+      if (!account?.domain || host.state === 'archived') continue;
+      if (!rows.has(account.domain)) rows.set(account.domain, {
+        domain: account.domain, domainSource: account.domainSource, hosts: [],
+        capacity: account.capacity, effectiveCpuMillis: account.effectiveCpuMillis,
+        capacityFrom: {source: 'agent heartbeat', rule: account.capacityHostIds?.length > 1 ? 'lowest value of all agents' : 'single agent', hostIds: account.capacityHostIds},
+        reserved: account.reserved, activeWorkers: account.activeWorkers, likelySameMachineAs: []
+      });
+      const row = rows.get(account.domain);
+      row.hosts.push({id: host.id, provider: host.provider, state: host.state});
+      if (host.sharedMachine?.mismatched) {
+        for (const domain of host.sharedMachine.placementDomainKeys || []) {
+          if (domain !== row.domain && !row.likelySameMachineAs.includes(domain)) row.likelySameMachineAs.push(domain);
+        }
+      }
+    }
+    return [...rows.values()].sort((a, b) => a.domain < b.domain ? -1 : 1);
+  }
+
+  const api = {summarizePlacementDomains, describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
   scope.RunnerHubQueueDiagnostics = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

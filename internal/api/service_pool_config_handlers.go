@@ -68,6 +68,7 @@ func (s *Service) resetPoolLearning(w http.ResponseWriter, r *http.Request) {
 type warmSettingsRequest struct {
 	MinIdle           *int `json:"minIdle,omitempty"`
 	MaxIdleAgeSeconds *int `json:"maxIdleAgeSeconds,omitempty"`
+	AdaptiveWarmMax   *int `json:"adaptiveWarmMax,omitempty"`
 }
 
 func (in warmSettingsRequest) apply(p *core.RunnerPool) {
@@ -77,10 +78,13 @@ func (in warmSettingsRequest) apply(p *core.RunnerPool) {
 	if in.MaxIdleAgeSeconds != nil {
 		p.MaxIdleAgeSeconds = *in.MaxIdleAgeSeconds
 	}
+	if in.AdaptiveWarmMax != nil {
+		p.AdaptiveWarmMax = *in.AdaptiveWarmMax
+	}
 }
 
 func (s *Service) allowWarmEdit(w http.ResponseWriter, r *http.Request, in warmSettingsRequest) bool {
-	if (in.MinIdle != nil || in.MaxIdleAgeSeconds != nil) && !s.canEditWarmSettings(r) {
+	if (in.MinIdle != nil || in.MaxIdleAgeSeconds != nil || in.AdaptiveWarmMax != nil) && !s.canEditWarmSettings(r) {
 		problem(w, http.StatusForbidden, errors.New("admin role required to update warm runner settings"))
 		return false
 	}
@@ -94,6 +98,22 @@ type updatePoolResourcesRequest struct {
 	MaxConcurrency    int                `json:"maxConcurrency,omitempty"`
 	Isolation         core.IsolationMode `json:"isolation,omitempty"`
 	AutoTuneResources *bool              `json:"autoTuneResources,omitempty"`
+	AdmissionWeight   *int               `json:"admissionWeight,omitempty"`
+}
+
+var errAdmissionWeightAdmin = errors.New("admin role required to update the admission weight")
+
+// setAdmissionWeight stores the default as an omitted field, so pools that
+// never use weights keep the record that older controllers wrote.
+func setAdmissionWeight(p *core.RunnerPool, weight int) error {
+	if weight < 1 || weight > core.MaxAdmissionWeight {
+		return fmt.Errorf("admission weight must be between 1 and %d", core.MaxAdmissionWeight)
+	}
+	if weight == 1 {
+		weight = 0
+	}
+	p.AdmissionWeight = weight
+	return nil
 }
 
 func (s *Service) canEditWarmSettings(r *http.Request) bool {
@@ -124,6 +144,16 @@ func (s *Service) updatePoolResources(w http.ResponseWriter, r *http.Request) {
 	}
 	in.apply(&p)
 	in.applyEgress(&p)
+	if in.AdmissionWeight != nil {
+		if !s.canEditWarmSettings(r) {
+			problem(w, http.StatusForbidden, errAdmissionWeightAdmin)
+			return
+		}
+		if err := setAdmissionWeight(&p, *in.AdmissionWeight); err != nil {
+			problem(w, 400, err)
+			return
+		}
+	}
 	if !core.NonNegative(in.Resources) {
 		problem(w, 400, errors.New("resource requests cannot be negative"))
 		return
@@ -166,44 +196,60 @@ func (s *Service) updatePoolResources(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, err)
 		return
 	}
-	if !s.commitPoolUpdate(w, r, p) {
+	notice, ok := s.commitPoolUpdate(w, r, before, p)
+	if !ok {
 		return
 	}
-	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "update_pool_resources", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: fmt.Sprintf("cpu=%dm memory=%d max=%d isolation=%s minIdle=%d maxIdleAgeSeconds=%d", p.Resources.CPUMillis, p.Resources.MemoryBytes, p.MaxConcurrency, p.Isolation, p.MinIdle, p.MaxIdleAgeSeconds) + " " + egressAuditDetail(p)})
-	writeJSON(w, 200, p)
+	adaptive := ""
+	if before.AdaptiveWarmMax != 0 || p.AdaptiveWarmMax != 0 {
+		adaptive = fmt.Sprintf(" adaptiveWarmMax=%d", p.AdaptiveWarmMax)
+	}
+	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "update_pool_resources", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: fmt.Sprintf("cpu=%dm memory=%d max=%d isolation=%s minIdle=%d maxIdleAgeSeconds=%d admissionWeight=%d", p.Resources.CPUMillis, p.Resources.MemoryBytes, p.MaxConcurrency, p.Isolation, p.MinIdle, p.MaxIdleAgeSeconds, p.AdmissionTurnSize()) + adaptive + " " + egressAuditDetail(p)})
+	writeJSON(w, 200, savedPool{p, notice})
 }
 
 // commitPoolUpdate verifies and saves an edit to an existing pool. The
 // GitHub preflight always runs and fails closed without a catalog. An
 // organization pool also gets the shared-pool checks used by onboarding and
 // is committed under the admission lock so in-flight admissions are fenced.
-func (s *Service) commitPoolUpdate(w http.ResponseWriter, r *http.Request, p core.RunnerPool) bool {
+// The notice tells an admin when a looser profile gets around a restriction.
+func (s *Service) commitPoolUpdate(w http.ResponseWriter, r *http.Request, before, p core.RunnerPool) (notice string, ok bool) {
+	pools, err := s.Store.ListPools(r.Context())
+	if err != nil {
+		problem(w, http.StatusInternalServerError, err)
+		return "", false
+	}
 	if p.Scope.Kind == core.ScopeOrganization {
-		pools, err := s.Store.ListPools(r.Context())
-		if err != nil {
-			problem(w, http.StatusInternalServerError, err)
-			return false
-		}
 		if err := s.checkOrganizationPool(p, pools); err != nil {
 			problem(w, http.StatusConflict, err)
-			return false
+			return "", false
 		}
 	}
-	if !s.checkPoolWrite(w, r, p) {
-		return false
+	posture, err := s.inspectSecurity(r.Context(), p)
+	if !checkPoolWrite(w, posture, err) {
+		return "", false
+	}
+	if p.AllowsMoreEgress(before) {
+		notice = s.egressNotice(r, p, s.identifyRestrictedPools(r.Context(), p, pools))
 	}
 	if err := s.storePool(r, p); err != nil {
 		problem(w, http.StatusInternalServerError, err)
-		return false
+		return "", false
 	}
-	return true
+	return notice, true
 }
 
 func (s *Service) storePool(r *http.Request, p core.RunnerPool) error {
 	if p.Scope.Kind == core.ScopeOrganization {
 		return s.saveOrganizationPool(r, p)
 	}
-	return s.Store.UpsertPool(r.Context(), p)
+	return s.savePool(r.Context(), p)
+}
+
+// savedPool is the reply to a saved pool.
+type savedPool struct {
+	core.RunnerPool
+	Notice string `json:"notice,omitempty"`
 }
 
 type connectRepositoryRequest struct {
@@ -216,6 +262,9 @@ type connectRepositoryRequest struct {
 	Isolation         core.IsolationMode `json:"isolation,omitempty"`
 	Resources         core.Resources     `json:"resources,omitempty"`
 	AutoTuneResources *bool              `json:"autoTuneResources,omitempty"`
+	// CreateOnly refuses to change a repository that is already connected, for
+	// callers that offer "Connect" and may be looking at an outdated pool list.
+	CreateOnly bool `json:"createOnly,omitempty"`
 }
 
 func normalizeConnectResources(requested, fallback core.Resources) core.Resources {
@@ -440,22 +489,16 @@ func (s *Service) configurePublisherRepository(w http.ResponseWriter, r *http.Re
 		problem(w, 500, err)
 		return
 	}
-	var existing *core.RunnerPool
-	for i := range pools {
-		p := pools[i]
-		if p.Scope.Kind == core.ScopeRepository && strings.EqualFold(p.Scope.Owner, parts[0]) && strings.EqualFold(p.Scope.Repository, parts[1]) && isPublisherPool(p) {
-			existing = &p
-			break
-		}
-	}
+	existing := repositoryPool(pools, parts[0], parts[1], repo.ID, isPublisherPool)
 	if !in.Enabled {
 		if existing == nil {
 			writeJSON(w, 200, map[string]any{"enabled": false})
 			return
 		}
+		existing = storedPool(pools, existing.ID)
 		existing.GitHubInstallationID = 0
 		existing.ScaleSetDisabled = true
-		if err := s.Store.UpsertPool(r.Context(), *existing); err != nil {
+		if err := s.savePool(r.Context(), *existing); err != nil {
 			problem(w, 500, err)
 			return
 		}
@@ -502,16 +545,21 @@ func (s *Service) configurePublisherRepository(w http.ResponseWriter, r *http.Re
 		problem(w, 403, fmt.Errorf("publisher runners unavailable: %w", err))
 		return
 	}
-	if !s.checkRepositoryPool(w, r, p, pools) {
+	egressNotice, ok := s.checkRepositoryPool(w, r, &p, pools)
+	if !ok {
 		return
 	}
-	if err := s.Store.UpsertPool(r.Context(), p); err != nil {
+	if err := s.savePool(r.Context(), p); err != nil {
 		problem(w, 500, err)
 		return
 	}
 	_, _ = s.setScaleSetStatus(p.ID, "pending", "waiting for publisher scale-set listener")
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "enable_publisher", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(p)})
-	writeJSON(w, 202, map[string]any{"enabled": true, "pool": p})
+	out := map[string]any{"enabled": true, "pool": p}
+	if egressNotice != "" {
+		out["notice"] = egressNotice
+	}
+	writeJSON(w, 202, out)
 }
 
 type configureRunnerProfileRequest struct {
@@ -576,15 +624,13 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 		problem(w, 500, err)
 		return
 	}
-	var existing *core.RunnerPool
-	for i := range pools {
-		p := pools[i]
-		if p.Scope.Kind == core.ScopeRepository && strings.EqualFold(p.Scope.Owner, parts[0]) && strings.EqualFold(p.Scope.Repository, parts[1]) && strings.EqualFold(strings.TrimSpace(p.ScaleSetName), name) {
-			existing = &p
-			break
-		}
-	}
+	existing := repositoryPool(pools, parts[0], parts[1], repo.ID, func(p core.RunnerPool) bool {
+		return strings.EqualFold(strings.TrimSpace(p.ScaleSetName), name)
+	})
 	if !in.Enabled {
+		if existing != nil {
+			existing = storedPool(pools, existing.ID)
+		}
 		s.disableRunnerProfile(w, r, existing, name, repo.FullName, in.ValidateOnly)
 		return
 	}
@@ -649,14 +695,15 @@ func (s *Service) configureRunnerProfile(w http.ResponseWriter, r *http.Request)
 		problem(w, 403, err)
 		return
 	}
-	if !s.checkRepositoryPool(w, r, p, pools) {
-		return
-	}
-	notice, ok := s.checkRunnerProfileHosts(w, r, p, in.ValidateOnly)
+	egressNotice, ok := s.checkRepositoryPool(w, r, &p, pools)
 	if !ok {
 		return
 	}
-	if err := s.Store.UpsertPool(r.Context(), p); err != nil {
+	notice, ok := s.checkRunnerProfileHosts(w, r, p, in.ValidateOnly, egressNotice)
+	if !ok {
+		return
+	}
+	if err := s.savePool(r.Context(), p); err != nil {
 		problem(w, 500, err)
 		return
 	}
@@ -680,7 +727,7 @@ func (s *Service) disableRunnerProfile(w http.ResponseWriter, r *http.Request, e
 	}
 	existing.GitHubInstallationID = 0
 	existing.ScaleSetDisabled = true
-	if err := s.Store.UpsertPool(r.Context(), *existing); err != nil {
+	if err := s.savePool(r.Context(), *existing); err != nil {
 		problem(w, 500, err)
 		return
 	}
@@ -692,8 +739,9 @@ func (s *Service) disableRunnerProfile(w http.ResponseWriter, r *http.Request, e
 // checkRunnerProfileHosts reports current placement eligibility. A successful save
 // rechecks eligibility after the browser's read-only preflight. A host that is
 // only outside its schedule or in maintenance is eligible; the notice says so
-// when no other host is, because jobs then wait for it to open.
-func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request, p core.RunnerPool, validateOnly bool) (notice string, ok bool) {
+// when no other host is, because jobs then wait for it to open. It includes the
+// earlier notice.
+func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request, p core.RunnerPool, validateOnly bool, earlier string) (notice string, ok bool) {
 	hosts, workers, err := s.Store.PlacementSnapshot(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("cannot inspect eligible RunnerHub hosts"))
@@ -740,6 +788,11 @@ func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request
 	if len(closedHosts) == len(eligibleHosts) {
 		notice = "No matching host takes new work right now, so jobs will wait: " + strings.Join(closedHosts, "; ")
 	}
+	if earlier != "" && notice != "" {
+		notice = earlier + ". " + notice
+	} else {
+		notice = earlier + notice
+	}
 	if validateOnly {
 		out := map[string]any{"valid": true, "eligibleHostCount": len(eligibleHosts), "eligibleHosts": eligibleHosts}
 		if notice != "" {
@@ -749,6 +802,28 @@ func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request
 		return "", false
 	}
 	return notice, true
+}
+
+// connected reports whether a create-only caller must be refused, because the
+// pool already serves the repository under its current name. A pool found by ID
+// under an older name isn't refused: connecting is how it follows a rename.
+func (in *connectRepositoryRequest) connected(stored core.RunnerPool, repository string) bool {
+	return in.CreateOnly && stored.GitHubInstallationID > 0 && !stored.ScaleSetDisabled && servesName(stored, repository)
+}
+
+// A create-only caller sends a new pool's defaults. They are dropped for a pool
+// that exists, whether it was disabled or follows a renamed repository, so that
+// its size, isolation, own name and learned sizing survive. It returns the name
+// the pool should have.
+func (in *connectRepositoryRequest) keepExistingSettings(stored core.RunnerPool, repository, name string) string {
+	if !in.CreateOnly || !stored.ScaleSetDisabled && servesName(stored, repository) {
+		return name
+	}
+	in.Resources, in.MaxConcurrency, in.Isolation, in.AutoTuneResources = core.Resources{}, 0, "", nil
+	if stored.Name == runnerPoolName(stored.Scope.Owner, stored.Scope.Repository) {
+		return name
+	}
+	return firstNonEmpty(stored.Name, name)
 }
 
 func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
@@ -789,57 +864,63 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, err)
 		return
 	}
-	for _, existing := range pools {
-		if existing.Scope.Kind == core.ScopeRepository && strings.EqualFold(existing.Scope.Owner, parts[0]) && strings.EqualFold(existing.Scope.Repository, parts[1]) && isStandardPool(existing) {
-			before := existing
-			scaleSetName := strings.TrimSpace(in.ScaleSetName)
-			if scaleSetName == "" {
-				scaleSetName = existing.ScaleSetName
-			}
-			if scaleSetName == "" {
-				scaleSetName = "runnerhub"
-			}
-			max := repositoryConcurrency(in.MaxConcurrency, existing.MaxConcurrency)
-			isolation := in.Isolation
-			if isolation == "" {
-				isolation = existing.Isolation
-			}
-			if isolation == "" {
-				isolation = core.IsolationContainerTrusted
-			}
-			existing.Name = runnerPoolName(parts[0], parts[1])
-			existing.GitHubInstallationID = in.InstallationID
-			existing.ScaleSetDisabled = false
-			renameRepositoryScaleSet(&existing, scaleSetName)
-			existing.MaxConcurrency = max
-			in.apply(&existing)
-			in.applyEgress(&existing)
-			existing.Isolation = isolation
-			existing.Resources = normalizeConnectResources(in.Resources, existing.Resources)
-			if in.AutoTuneResources != nil {
-				existing.AutoTuneResources = *in.AutoTuneResources
-			}
-			resetLearningForConfigChange(&before, &existing)
-			if err := core.ValidateRunnerPoolUpdate(before, existing); err != nil {
-				problem(w, 400, err)
-				return
-			}
-			if err := s.Policy.ValidatePool(existing); err != nil {
-				problem(w, 403, err)
-				return
-			}
-			if !s.checkRepositoryPool(w, r, existing, pools) {
-				return
-			}
-			if err := s.Store.UpsertPool(r.Context(), existing); err != nil {
-				problem(w, 500, err)
-				return
-			}
-			_, _ = s.setScaleSetStatus(existing.ID, "pending", "waiting for scale-set listener")
-			_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_repository", ResourceType: "pool", ResourceID: existing.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(existing)})
-			writeJSON(w, 202, existing)
+	if found := repositoryPool(pools, parts[0], parts[1], repo.ID, isStandardPool); found != nil {
+		existing := *found
+		stored := *storedPool(pools, existing.ID)
+		if in.connected(stored, repo.FullName) {
+			problem(w, 409, errors.New("this repository is already connected; reload and change its settings instead"))
 			return
 		}
+		name := in.keepExistingSettings(stored, repo.FullName, runnerPoolName(parts[0], parts[1]))
+		before := existing
+		scaleSetName := strings.TrimSpace(in.ScaleSetName)
+		if scaleSetName == "" {
+			scaleSetName = existing.ScaleSetName
+		}
+		if scaleSetName == "" {
+			scaleSetName = "runnerhub"
+		}
+		max := repositoryConcurrency(in.MaxConcurrency, existing.MaxConcurrency)
+		isolation := in.Isolation
+		if isolation == "" {
+			isolation = existing.Isolation
+		}
+		if isolation == "" {
+			isolation = core.IsolationContainerTrusted
+		}
+		existing.Name = name
+		existing.GitHubInstallationID = in.InstallationID
+		existing.ScaleSetDisabled = false
+		renameRepositoryScaleSet(&existing, scaleSetName)
+		existing.MaxConcurrency = max
+		in.apply(&existing)
+		in.applyEgress(&existing)
+		existing.Isolation = isolation
+		existing.Resources = normalizeConnectResources(in.Resources, existing.Resources)
+		if in.AutoTuneResources != nil {
+			existing.AutoTuneResources = *in.AutoTuneResources
+		}
+		resetLearningForConfigChange(&before, &existing)
+		if err := core.ValidateRunnerPoolUpdate(before, existing); err != nil {
+			problem(w, 400, err)
+			return
+		}
+		if err := s.Policy.ValidatePool(existing); err != nil {
+			problem(w, 403, err)
+			return
+		}
+		egressNotice, ok := s.checkRepositoryPool(w, r, &existing, pools)
+		if !ok {
+			return
+		}
+		if err := s.savePool(r.Context(), existing); err != nil {
+			problem(w, 500, err)
+			return
+		}
+		_, _ = s.setScaleSetStatus(existing.ID, "pending", "waiting for scale-set listener")
+		_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "configure_repository", ResourceType: "pool", ResourceID: existing.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(existing)})
+		writeJSON(w, 202, savedPool{existing, egressNotice})
+		return
 	}
 	scaleSetName := strings.TrimSpace(in.ScaleSetName)
 	if scaleSetName == "" {
@@ -864,16 +945,17 @@ func (s *Service) connectRepository(w http.ResponseWriter, r *http.Request) {
 		problem(w, 403, err)
 		return
 	}
-	if !s.checkRepositoryPool(w, r, p, pools) {
+	egressNotice, ok := s.checkRepositoryPool(w, r, &p, pools)
+	if !ok {
 		return
 	}
-	if err := s.Store.UpsertPool(r.Context(), p); err != nil {
+	if err := s.savePool(r.Context(), p); err != nil {
 		problem(w, 500, err)
 		return
 	}
 	_, _ = s.setScaleSetStatus(p.ID, "pending", "waiting for scale-set listener")
 	_ = s.Store.AppendAudit(r.Context(), core.AuditEvent{Actor: actor(r.Context()), Action: "connect_repository", ResourceType: "pool", ResourceID: p.ID, Result: "ok", SafeDetail: repo.FullName + " " + egressAuditDetail(p)})
-	writeJSON(w, 202, p)
+	writeJSON(w, 202, savedPool{p, egressNotice})
 }
 
 // A dashboard-created standard pool uses its name as its single label.

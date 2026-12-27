@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/agenthub"
@@ -25,10 +26,16 @@ func (s *Service) authenticateAgent(w http.ResponseWriter, r *http.Request, host
 		unauthorizedAgent(w)
 		return false
 	}
-	err := s.Hub.AuthenticateAgent(r.Context(), hostID, bearer(r))
+	return agentAuthenticated(w, hostID, s.Hub.AuthenticateAgent(r.Context(), hostID, bearer(r)))
+}
+
+func agentAuthenticated(w http.ResponseWriter, hostID string, err error) bool {
 	switch {
 	case err == nil:
 		return true
+	case errors.Is(err, agenthub.ErrAgentMustRejoin):
+		w.Header().Set("Retry-After", "1")
+		problem(w, http.StatusServiceUnavailable, errors.New("send a heartbeat first; retry"))
 	case errors.Is(err, agenthub.ErrAgentAuthUnavailable):
 		log.Printf("agent authentication unavailable for host %s: %v", hostID, err)
 		w.Header().Set("Retry-After", "5")
@@ -44,6 +51,7 @@ func (s *Service) enroll(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	in.StoredHostID, in.StoredToken, _ = strings.Cut(r.Header.Get(agent.StoredCredentialHeader), ":")
 	res, err := s.Hub.Enroll(r.Context(), bearer(r), in)
 	if errors.Is(err, agenthub.ErrEnrollmentGrantSpent) {
 		// Not retryable with this token, so no Retry-After.
@@ -71,20 +79,34 @@ func (s *Service) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
-	if !s.authenticateAgent(w, r, in.HostID) {
+	if s.Hub == nil {
+		unauthorizedAgent(w)
 		return
+	}
+	rejoined, err := s.Hub.AuthenticateHeartbeat(r.Context(), in.HostID, bearer(r))
+	if !agentAuthenticated(w, in.HostID, err) {
+		return
+	}
+	if rejoined != "" {
+		w.Header().Set("X-RunnerHub-Agent-Token", rejoined)
 	}
 	if err := s.Hub.Heartbeat(r.Context(), in); err != nil {
 		problem(w, http.StatusBadRequest, err)
 		return
 	}
-	if rotated, err := s.Hub.RotateToken(r.Context(), in.HostID, bearer(r)); err == nil && rotated != "" {
-		w.Header().Set("X-RunnerHub-Agent-Token", rotated)
+	if s.Hub.ConfirmRejoin(in.HostID, r.Header.Get(agent.RejoinProofHeader)) {
+		w.Header().Set(agent.RejoinProofHeader, "1")
+	}
+	if rejoined == "" {
+		if rotated, err := s.Hub.RotateToken(r.Context(), in.HostID, bearer(r)); err == nil && rotated != "" {
+			w.Header().Set("X-RunnerHub-Agent-Token", rotated)
+		}
 	}
 	w.Header().Set(agent.ResourceAuditHeader, "1")
 	w.Header().Set(agent.RegistryMirrorAuditHeader, "1")
 	w.Header().Set(agent.MachineFingerprintHeader, "1")
 	w.Header().Set(agent.HostCPUHeader, "1")
+	w.Header().Set(agent.MachineClockHeader, "1")
 	w.Header().Set(agent.JobDiagnosticsHeader, "1")
 	w.Header().Set(agent.CommandConcurrencyHeader, "1")
 	if s.wantsEgressCheck(r.Context(), in) {
@@ -142,6 +164,11 @@ func (s *Service) renewCommandLease(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusInternalServerError, errors.New("could not renew command lease"))
 		return
 	}
+	if renewed {
+		if err := s.noteAgentHeard(r.Context(), in.HostID, in.CommandID); err != nil {
+			log.Printf("agent commands: note contact with host %s: %v", in.HostID, err)
+		}
+	}
 	writeJSON(w, http.StatusOK, renewed)
 }
 
@@ -156,7 +183,7 @@ func (s *Service) results(w http.ResponseWriter, r *http.Request) {
 	// host from the exact persisted command before checking the bearer token.
 	hostID := ""
 	if command, err := s.Store.GetCommand(r.Context(), in.CommandID); err == nil &&
-		(command.Command.Type == agent.CommandUpdateAgent || command.Command.Type == agent.CommandHostPortProbe || command.Command.Type == agent.CommandHostDiagnostics || command.Command.Type == agent.CommandWakeHost) {
+		(command.Command.Type == agent.CommandUpdateAgent || command.Command.Type == agent.CommandHostPortProbe || command.Command.Type == agent.CommandHostDiagnostics || command.Command.Type == agent.CommandWakeHost || command.Command.Type == agent.CommandSleepHost) {
 		if command.Command.WorkerID != in.WorkerID {
 			unauthorizedAgent(w)
 			return

@@ -44,7 +44,7 @@ newest run is checked, so a failed run that lands between polls can hide an
 earlier success. At opt-in the control plane records the current newest run
 as its baseline, so historical runs never deploy. A run still in progress at
 opt-in deploys once it succeeds. A stopped app is skipped without consuming
-the run, and that run deploys once the app is running again.
+a successful run, and that run deploys once the app is running again.
 
 The control plane sends the standalone deployer a signed `redeploy-latest`
 request naming the expected `:latest` image. The deployer takes the per-app
@@ -57,6 +57,18 @@ restored, and a later poll retries it. A `404` comes with a hint to redeploy
 `runnerhub-deployer`. The image tag must be exactly `:latest`; tags are
 case-sensitive, so `:LATEST` does not match.
 
+The deployer's audit log (`/data/deployments.jsonl`) names the repository,
+commit, run ID and image behind each automatic redeploy. Those fields are
+empty for a manual one. The control plane's own audit records who changed
+the settings and which changes were refused. Requests from anyone who is not
+an admin, and malformed requests, are refused without an audit entry. The
+publishing status, the audit and the Deployments page give a fixed reason for
+GitHub, deployer and settings file failures, without addresses or server
+paths; the full error is only in the server log. **Last deployment** does the
+same, and its full error is in the `runnerhub-deployer` log. A raw reason that
+an older version saved is replaced when it is read. The result, and any hold on
+newer releases, stays.
+
 The redeploy calls TrueNAS `app.pull_images` with `redeploy: true`, which
 pulls every image the app's Compose file names, sidecars included. It needs
 only `APPS_READ`/`APPS_WRITE`. The Compose file is never rewritten, so the app
@@ -64,6 +76,27 @@ keeps tracking `:latest`. An app pinned to a digest or another tag is skipped
 with `skipped-image-mismatch`, because a `:latest` pull would not change it.
 Apps that the older digest-pinned implementation already pinned need their
 Compose image changed back to `ghcr.io/OWNER/REPO:latest`.
+
+## What the dashboard shows
+
+**Last publishing run** is the outcome of the last run RunnerHub handled:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| `watching` | No new run since opt-in. | Nothing. |
+| `deploying` | TrueNAS is pulling. | Wait. |
+| `deployed` | The app is running after the pull. | Nothing. |
+| `skipped-unverified` | The run failed, or came from another branch, event, workflow or repository. The reason is shown. | Fix the publish. The next good run deploys. |
+| `skipped-image-mismatch` | The app does not run the expected `:latest` image. | Correct the Compose image, then **Redeploy now**. |
+| `deferred` | The deployer refused before pulling. | Usually nothing; it is retried. If the reason says the deployer is too old for the request (`404`), redeploy `runnerhub-deployer` to update it. |
+| `failed`, `recovery-required` | The pull failed or its outcome is unknown. Newer releases are held. | Check TrueNAS, then **Redeploy now**. |
+| `recovered-manually` | **Redeploy now** cleared the hold. | Nothing. |
+
+**Automatic redeploy** appears only while something is outstanding: the
+publishing run has not finished, the app is not running, the app is no longer
+eligible, or GitHub could not be read (for example when the workflow is
+missing or the GitHub App lacks Actions-read access). RunnerHub checks again
+on every poll and removes the line when the condition ends.
 
 ## Failure behavior
 
@@ -88,6 +121,14 @@ After that succeeds, the control plane confirms that the app is RUNNING on
 its `:latest` image. It then clears the hold that existed when the manual
 redeploy started (`recovered-manually`). A hold that appeared or changed
 during the manual pull stays in place.
+
+## What has been tested
+
+`TestDeploymentsEndToEnd` runs the control-plane API and the standalone
+deployer over HTTP, against a fake TrueNAS WebSocket API and a fake GitHub.
+It covers discovery, enabling an app, one-click and automatic redeploys,
+refused runs, isolation between apps, restarts, recovery and disabling. It
+does not prove behavior on a real TrueNAS release or with real GitHub runs.
 
 ## Limitations
 

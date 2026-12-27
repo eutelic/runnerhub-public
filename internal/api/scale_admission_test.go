@@ -50,6 +50,10 @@ func TestScaleAdmissionRedeliveryIsIdempotentAcrossControllerRestart(t *testing.
 	if err := db.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	pool, err = db.GetPool(ctx, pool.ID) // Admission compares it with the saved one.
+	if err != nil {
+		t.Fatal(err)
+	}
 	newService := func() *Service {
 		return &Service{Store: db, Hub: hub, Scheduler: scheduler.Scheduler{Store: db}}
 	}
@@ -215,8 +219,13 @@ func TestSimultaneousScaleSetDemandsCannotDoubleReserveOnePhysicalSlot(t *testin
 	ctx := context.Background()
 	service, pools := singleSlotAdmissionService(t)
 	now := time.Now()
-	for _, pool := range pools {
+	for i, pool := range pools {
 		service.recordAdmissionIntent(pool.ID, 1, now)
+		saved, err := service.Store.GetPool(ctx, pool.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pools[i] = saved
 	}
 	type result struct {
 		worker core.Worker
