@@ -142,7 +142,7 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
   </fieldset>
   <button type="submit">Create GitHub App</button>
 </form>
-<p class="muted">GitHub will send you back here; RunnerHub then restarts and you can sign in.</p>
+<p class="muted">`+connectNotice+`</p>
 <script>
 (function(){
   var get=function(id){return document.getElementById(id)},token=get('setup-token'),org=get('org'),members=get('members');

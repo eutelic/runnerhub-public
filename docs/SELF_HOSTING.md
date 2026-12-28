@@ -31,38 +31,42 @@ It contains:
 | File | Purpose |
 | --- | --- |
 | `compose.yaml` | The control plane, Docker host agent and scale-set listener, pinned to this version |
-| `init-env.sh` | Generates `.env` with RunnerHub's internal secrets |
+| `start.sh` | Starts RunnerHub and prints the link that connects GitHub |
+| `init-env.sh` | Generates `.env` with RunnerHub's internal secrets; `start.sh` runs it for you |
 | `README.md` | This guide |
 | `LICENSE` | AGPL-3.0-only |
 
-## 2. Generate the environment file
+## 2. Start RunnerHub
 
 ```bash
-bash init-env.sh
+bash start.sh
 ```
 
-This creates `.env` (mode `0600`) with random internal credentials and placeholders for your GitHub App. Set `RUNNERHUB_PUBLIC_URL` now: you need it to create the App.
+This generates `.env` with random internal credentials (keep that file private), starts the stack and prints a one-time setup link. It asks for your `sudo` password if it must create `/var/lib/runnerhub`. You can run it again in this folder at any time: it keeps your `.env` and data.
+
+RunnerHub then answers at `http://localhost:8080`, only on this machine. Choose another address the first time you start it:
+
+| You open RunnerHub from | Run |
+| --- | --- |
+| This machine | `bash start.sh` |
+| Your own computer, connected to this machine over SSH | `bash start.sh`, then the `ssh -L` command it prints |
+| Anywhere, through an HTTPS reverse proxy ([details](#reaching-the-dashboard-from-other-machines)) | `bash start.sh --url https://runnerhub.example.com` |
+| Another machine on a network you fully trust, unencrypted | `bash start.sh --url http://192.168.1.10:8080 --allow-http` |
+
+Nothing else may be using the port. If something is, free the port and run `start.sh` again. For another port from the start, use for example `--url http://localhost:9000`. After the first start, change the address [in `.env`](#use-another-port) instead.
 
 ## 3. Create a GitHub App
 
-The quickest way is to let RunnerHub create the App. Start the stack first:
+Open the setup link, choose your personal account or an organization, and create the App on GitHub. The App belongs to you: RunnerHub keeps its key on your machine, and nobody else gets access to your repositories.
 
-```bash
-sudo mkdir -p /var/lib/runnerhub
-docker compose --env-file .env -f compose.yaml up -d --wait
-```
+GitHub then asks where to install the App. Choose **Only select repositories** and pick the private repositories that should use RunnerHub. Leave out any that another RunnerHub already serves, or the two will compete for the same jobs.
 
-RunnerHub listens on port 8080, so nothing else may be using it (or see [Use another port](#use-another-port)). If the start failed because the port was taken and you then free it, add `--force-recreate` to the command: without it, the containers can start with no port published.
+You come back to RunnerHub signed in, or one click away from it, and it connects the repositories you picked. Continue with [step 6](#6-run-a-job).
 
-Then print a one-time setup link and open it:
-
-```bash
-docker compose --env-file .env -f compose.yaml exec control runnerhub-setup-link
-```
-
-Choose your personal account or an organization and create the App on GitHub. For a personal App, RunnerHub then asks you to confirm the GitHub account that created it, which becomes RunnerHub's owner. For an organization App, sign in from the same browser within an hour to become owner. Then go to [step 5](#5-sign-in-and-connect-a-repository).
-
-The link works for an hour and until an App is saved. Run the command again for a new one, which replaces the old. Keep it private: whoever opens it first can take over this RunnerHub. With a plain `http://` URL, anyone watching the network can read it, so use HTTPS or a network you trust. If the command isn't available, open `<RUNNERHUB_PUBLIC_URL>/setup/github-app` and enter the `RUNNERHUB_ADMIN_KEY` value from `.env`.
+- For a personal App, RunnerHub first asks you to confirm the GitHub account that created it, which becomes RunnerHub's owner. For an organization App, sign in from the same browser within an hour to become owner.
+- RunnerHub connects repositories by itself only once, within an hour of creating the App, and only for the owner. It leaves the choice to you if you gave the App all repositories or picked more than 25: use **Connect all** on the **Repositories** page, or **Connect** next to a single one.
+- The link works for an hour and until an App is saved. Run `bash start.sh` again for a new one, which replaces the old. Keep it private: whoever opens it first can take over this RunnerHub. With a plain `http://` address, anyone watching the network can read it.
+- Without `start.sh`, start the stack as in [step 4](#4-fill-in-env-and-start) and print the link with `docker compose --env-file .env -f compose.yaml exec control runnerhub-setup-link`. If that command isn't available, open `<RUNNERHUB_PUBLIC_URL>/setup/github-app` and enter the `RUNNERHUB_ADMIN_KEY` value from `.env`.
 
 ### Create the App by hand
 
@@ -104,7 +108,7 @@ You don't need to install the App on any repository yet.
 
 Skip this step if you used a setup link.
 
-Edit `.env` and set:
+If there is no `.env` yet, run `bash init-env.sh` to generate it. Then edit it and set:
 
 ```dotenv
 RUNNERHUB_PUBLIC_URL=http://localhost:8080
@@ -126,6 +130,8 @@ docker compose --env-file .env -f compose.yaml ps
 All three services should report `healthy` within a minute.
 
 ## 5. Sign in and connect a repository
+
+If you used a setup link, the repositories you picked are already connected. Come back here to add more.
 
 1. Open `RUNNERHUB_PUBLIC_URL` and click **Sign in with GitHub**. If you created the App by hand, the first account to sign in becomes the RunnerHub owner.
 2. Click **Add / manage accounts** and install the App on the private repositories you want.
@@ -176,7 +182,21 @@ jobs:
       - run: echo "Hello from $(hostname)"
 ```
 
-Run it from the **Actions** tab. RunnerHub starts a fresh runner container, runs the job and removes the container afterwards. You can follow each step on the dashboard.
+Run it from the **Actions** tab. RunnerHub starts a fresh runner container, runs the job and removes the container afterwards. You can follow each step on the dashboard, which also tells you when a newly connected repository's first job has passed.
+
+### Will my workflow run?
+
+RunnerHub uses GitHub's own [runner image](https://github.com/actions/runner/pkgs/container/actions-runner), Ubuntu 24.04 with little else installed. GitHub's hosted runners come with hundreds of tools, so a workflow that relies on them may need a small change.
+
+| Your job uses | Default runner | [Docker mode](#jobs-that-need-docker) |
+| --- | --- | --- |
+| `actions/checkout`, `setup-node`, `setup-python`, `setup-go`, caches, artifacts, matrices, job outputs | Yes | Yes |
+| `sudo apt-get install …` | No | Yes |
+| `services:`, `container:`, `docker build`, actions that run in Docker | No | Yes |
+| `docker compose` | No | Add `docker/setup-compose-action` first |
+| `gcc`, `make`, `wget`, `zip`, `node`, `gh` and other tools that GitHub preinstalls | Use a `setup-…` action where one exists | Use a `setup-…` action, `sudo apt-get install`, or `container:` with an image that has them |
+
+Not having Docker shows up as `failed to connect to the docker API`, and a blocked `sudo` as `The "no new privileges" flag is set`. Docker mode fixes both, but only use it for code you trust: such a job can take over the machine. If all you need is extra tools, a [runner image of your own](#updating-the-runner-image) that includes them keeps the safer default.
 
 ## Reaching the dashboard from other machines
 
@@ -242,7 +262,7 @@ By default, runner containers have no Docker daemon (`container-trusted`). Jobs 
 1. Set `RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true` in `.env`, then run `docker compose ... up -d`.
 2. In the dashboard, set the pool's isolation to `container-dind`.
 
-Each job then gets its own privileged Docker daemon. Use this only for code you trust.
+Each job then gets its own privileged Docker daemon, and `sudo` works. Use this only for code you trust: such a job can take over the machine. A pool's jobs also need more room, because on some machines the runner and its Docker daemon each reserve the pool's CPU and memory.
 
 ### Keep a local copy of Docker Hub images
 
@@ -613,7 +633,7 @@ RunnerHub serves Prometheus metrics to API keys with the viewer role. See [Prome
 Releases are tagged `vX.Y.Z`. Each release has its own `compose.yaml`, and a setting in `.env` reaches a container only if `compose.yaml` passes it on. With an old `compose.yaml`, newer settings are ignored without any warning. So to upgrade:
 
 1. Download and unpack the new release bundle, as in [step 1](#1-download-the-release-bundle).
-2. Replace your `compose.yaml` with the new one, but keep a copy of the old one, for example as `compose.yaml.previous`, in case you go back. Keep your `.env`, and don't run `init-env.sh` again. If you edited `compose.yaml`, for example to mount a disk for snapshots, make the same edits in the new one.
+2. Replace your `compose.yaml` with the new one, but keep a copy of the old one, for example as `compose.yaml.previous`, in case you go back. Keep your `.env`, and don't run `init-env.sh` again. `start.sh` refuses to run without the old `.env`, because new secrets would lock out your agents. If you edited `compose.yaml`, for example to mount a disk for snapshots, make the same edits in the new one.
 3. Set `RUNNERHUB_IMAGE_TAG` in `.env` to the new version.
 4. In the folder with your `.env` and the new `compose.yaml`:
 

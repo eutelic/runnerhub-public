@@ -50,3 +50,12 @@ func TestManifestKeepsSetupURL(t *testing.T) {
 		t.Fatal("request_oauth_on_install disables the Setup URL")
 	}
 }
+
+// GitHub refuses a manifest whose webhook URL names localhost, the address of a
+// default installation, even when the webhook is inactive.
+func TestManifestHasNoWebhook(t *testing.T) {
+	m, _ := newTestManager(t, newFakeGitHub(t), nil)
+	if hook, set := m.Manifest("RunnerHub test", false)["hook_attributes"]; set {
+		t.Fatalf("manifest configures a webhook: %v", hook)
+	}
+}

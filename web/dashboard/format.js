@@ -85,6 +85,11 @@ function fmtAge(value){
   const days=Math.floor(hours/24);
   return days+'d '+(hours%24)+'h';
 }
+// GitHub sends a job's name a few seconds after the job has started.
+function workerJobLabel(worker){
+  const state=String(worker.state||'').toLowerCase();
+  return worker.jobName||({ready:'idle / waiting',busy:'name not received yet'}[state]||'startup');
+}
 function workerDisplayState(worker){
   if(worker.jobResult){
     const r=String(worker.jobResult).toLowerCase();
@@ -94,7 +99,11 @@ function workerDisplayState(worker){
   }
   return worker.state||'unknown';
 }
-// Colour-coded state for table cells. The visible text is the raw state, so
+// Every healthy job passes through these, so they get plain words and no warning
+// colour. The raw state stays in the tooltip.
+const ROUTINE_STATES=new Map([['requested','waiting to start'],['provisioning','starting'],['starting','starting'],
+  ['registering','connecting to GitHub'],['cleanup_pending','cleaning up'],['deleting','cleaning up']]);
+// Colour-coded state for table cells. The state is always written out, so
 // colour is never the only signal (WCAG 1.4.1).
 function statePill(state){
   const value=String(state||'unknown');
@@ -102,8 +111,16 @@ function statePill(state){
   const tone=['succeeded','success','ready','online','healthy','active'].includes(key)?'good':
     ['busy','running','in_progress'].includes(key)?'live':
     ['failed','failure','error','offline'].includes(key)?'bad':
-    ['starting','provisioning','registering','requested','deleting','cleanup_pending','draining','backoff','stale','pending','queued','waiting'].includes(key)?'warn':'neutral';
-  return '<span class="state-pill state-'+tone+'">'+esc(value)+'</span>';
+    ['draining','backoff','stale','pending','queued','waiting'].includes(key)?'warn':'neutral';
+  const label=ROUTINE_STATES.get(key);
+  return '<span class="state-pill state-'+tone+'"'+(label?' title="'+esc(value)+'"':'')+'>'+esc(label||value)+'</span>';
+}
+// A cleanup that failed or could not be confirmed needs attention.
+function workerStatePill(worker){
+  const problem={failed:'cleanup failing, retrying',unverified:'cleanup not confirmed'}[worker.cleanupOutcome];
+  if(problem&&String(worker.state||'').toLowerCase()==='cleanup_pending')
+    return '<span class="state-pill state-warn" title="cleanup_pending">'+problem+'</span>';
+  return statePill(worker.state);
 }
 
 function githubRunLink(worker,pool,progress){

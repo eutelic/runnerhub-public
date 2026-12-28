@@ -25,21 +25,24 @@ import (
 )
 
 type Service struct {
-	Store             store.Store
-	GitHub            githubrunner.Backend
-	Catalog           githubrunner.Catalog
-	GitHubAuth        *githubauth.Manager
-	GitHubAppSetup    http.Handler
-	Hub               *agenthub.Hub
-	Scheduler         scheduler.Scheduler
-	AdmissionFairness bool
-	HistoryRetention  time.Duration // Shown with the worker history. Zero or less means forever.
-	admissionIntents  map[string]admissionIntent
-	WakeTimeout       time.Duration // zero means core.DefaultWakeTimeout
-	AutoWakeCooldown  time.Duration // zero means core.DefaultAutoWakeCooldown
-	autoWake          autoWaker
-	adaptiveWarm      adaptiveWarm
-	idleSleep         idleSleeper
+	Store          store.Store
+	GitHub         githubrunner.Backend
+	Catalog        githubrunner.Catalog
+	GitHubAuth     *githubauth.Manager
+	GitHubAppSetup http.Handler
+	FirstConnect   FirstConnector // nil unless the dashboard created the GitHub App
+	// installationReturned lets the installation recovery skip its cooldown.
+	installationReturned atomic.Bool
+	Hub                  *agenthub.Hub
+	Scheduler            scheduler.Scheduler
+	AdmissionFairness    bool
+	HistoryRetention     time.Duration // Shown with the worker history. Zero or less means forever.
+	admissionIntents     map[string]admissionIntent
+	WakeTimeout          time.Duration // zero means core.DefaultWakeTimeout
+	AutoWakeCooldown     time.Duration // zero means core.DefaultAutoWakeCooldown
+	autoWake             autoWaker
+	adaptiveWarm         adaptiveWarm
+	idleSleep            idleSleeper
 	// MachineFingerprints identify the machine that the control plane runs on,
 	// which must stay awake. They are empty if it cannot tell.
 	MachineFingerprints []core.MachineFingerprint
@@ -237,6 +240,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/github/connected-repositories", s.connectedRepositories)
 	m.HandleFunc("GET /api/v1/github/repositories/{owner}/{repo}/queued-jobs", s.queuedGitHubJobs)
 	m.HandleFunc("POST /api/v1/github/connect", s.connectRepository)
+	m.HandleFunc("POST /api/v1/github/first-connect", s.firstConnect)
 	m.HandleFunc("POST /api/v1/github/organization-pools", s.configureOrganizationPool)
 	m.HandleFunc("POST /api/v1/github/organization-pools/migration", s.migrateOrganizationPool)
 	m.HandleFunc("GET /api/v1/github/organization-pools/usage", s.organizationPoolUsage)

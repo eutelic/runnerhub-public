@@ -84,6 +84,7 @@ func TestTrustedCustomAppEnforcesCpuMemoryAndTmpfsLimits(t *testing.T) {
 	for _, want := range []string{
 		`"cpus":"2.500"`,
 		`"mem_limit":"8589934592"`,
+		`"no-new-privileges:true"`,
 		`/home/runner/_work:rw,exec,nosuid,nodev,size=21474836480`,
 	} {
 		if !strings.Contains(joined, want) {

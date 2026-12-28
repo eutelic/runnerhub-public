@@ -59,8 +59,8 @@ func TestCreateHasNoPortsOrDockerSocketHidesJITAndPullsImage(t *testing.T) {
 	if !strings.Contains(joined, "--pull always") {
 		t.Fatalf("runner image is not refreshed by default: %s", joined)
 	}
-	if strings.Contains(joined, "--privileged") {
-		t.Fatalf("trusted container unexpectedly privileged: %s", joined)
+	if strings.Contains(joined, "--privileged") || !strings.Contains(joined, "--security-opt no-new-privileges") {
+		t.Fatalf("trusted container is not locked down: %s", joined)
 	}
 	if !strings.Contains(joined, "/home/runner/_work:rw,exec,nosuid,nodev,mode=0770,uid=1001,gid=1001") {
 		t.Fatalf("trusted runner workdir tmpfs is not explicitly owned by runner uid/gid: %s", joined)
@@ -188,6 +188,9 @@ func TestCreateDinDUsesPrivateSidecarSocketNotHostSocket(t *testing.T) {
 	}
 	if strings.Count(joined, "--cpus 2.500") < 2 || strings.Count(joined, "--memory 8589934592") < 2 {
 		t.Fatalf("runner and DinD sidecar did not both receive accounted CPU/RAM ceilings: %s", joined)
+	}
+	if strings.Contains(joined, "no-new-privileges") {
+		t.Fatalf("sudo is blocked in a worker that controls a privileged daemon: %s", joined)
 	}
 	if strings.Contains(joined, "--group-add 1001") || strings.Contains(joined, "--group=1001") {
 		t.Fatalf("runner primary gid was incorrectly used as Docker socket group: %s", joined)

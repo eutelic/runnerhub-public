@@ -15,10 +15,10 @@ bundle="$(bash "$repo_root/scripts/build-selfhost-bundle.sh" v1.2.3-rc.1 "$tmp/o
 [ -f "$bundle" ] || fail "bundle not created"
 tar -C "$tmp" -xzf "$bundle"
 dir="$tmp/runnerhub-selfhost-v1.2.3-rc.1"
-for f in compose.yaml init-env.sh README.md; do
+for f in compose.yaml init-env.sh start.sh README.md; do
   [ -f "$dir/$f" ] || fail "missing $f"
 done
-[ -x "$dir/init-env.sh" ] || fail "init-env.sh is not executable"
+[ -x "$dir/init-env.sh" ] && [ -x "$dir/start.sh" ] || fail "scripts are not executable"
 grep -q 'runnerhub-control:${RUNNERHUB_IMAGE_TAG:-v1.2.3-rc.1}' "$dir/compose.yaml" || fail "compose not pinned"
 # "Add machine" installs the agent of the pinned version, not the latest one.
 grep -qF 'RUNNERHUB_MACHINE_AGENT_IMAGE: ${RUNNERHUB_MACHINE_AGENT_IMAGE:-ghcr.io/eutelic/runnerhub-agent:${RUNNERHUB_IMAGE_TAG:-v1.2.3-rc.1}}' \
@@ -35,7 +35,8 @@ fi
 source="$tmp/source"
 mkdir -p "$source/scripts" "$source/docs" "$source/deploy/docker"
 cp "$repo_root/scripts/build-selfhost-bundle.sh" "$source/scripts/"
-cp "$repo_root/deploy/docker/compose.release.yaml" "$repo_root/deploy/docker/init-release-env.sh" "$source/deploy/docker/"
+cp "$repo_root/deploy/docker/compose.release.yaml" "$repo_root/deploy/docker/init-release-env.sh" \
+  "$repo_root/deploy/docker/start-release.sh" "$source/deploy/docker/"
 cp "$repo_root/LICENSE" "$source/"
 touch "$source/docs/MCP.md"
 cat >"$source/docs/SELF_HOSTING.md" <<'DOC'

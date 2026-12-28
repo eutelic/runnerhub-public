@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -30 1200 600" role="img" aria-labelledby="title desc">
+  <title id="title">RunnerHub runs GitHub Actions on your hardware</title>
+  <desc id="desc">A job with runs-on set to runnerhub gets a fresh worker on a server. The worker runs one job and disappears after the job passes.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".6">
+      <stop stop-color="#09141e"/><stop offset=".46" stop-color="#0a111c"/><stop offset="1" stop-color="#07101a"/>
+    </linearGradient>
+    <radialGradient id="pool">
+      <stop stop-color="#1d907d" stop-opacity=".42"/><stop offset="1" stop-color="#11927b" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="mesh" width="124" height="60" patternUnits="userSpaceOnUse">
+      <path d="m0 0 124 60M124 0 0 60" stroke="#42637a" stroke-width="1" fill="none"/>
+      <circle cx="62" cy="30" r="1.6" fill="#81a6b9"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset=".38"/><stop offset=".72" stop-color="#fff"/><stop offset="1" stop-color="#bcbcbc"/>
+    </linearGradient>
+    <mask id="floor"><rect y="-30" width="1200" height="600" fill="url(#fade)"/></mask>
+    <linearGradient id="brand" x2=".65" y2="1">
+      <stop stop-color="#65ffc7"/><stop offset="1" stop-color="#14db93"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#20e29b" stop-opacity="0"/><stop offset="1" stop-color="#26eeac"/>
+    </linearGradient>
+    <linearGradient id="steel" x2=".75" y2="1">
+      <stop stop-color="#3c536a"/><stop offset=".53" stop-color="#223849"/><stop offset="1" stop-color="#1c2e40"/>
+    </linearGradient>
+    <linearGradient id="front" x2=".15" y2="1">
+      <stop stop-color="#1c3247"/><stop offset="1" stop-color="#102031"/>
+    </linearGradient>
+    <linearGradient id="side" x2="1" y2=".2">
+      <stop stop-color="#111e30"/><stop offset="1" stop-color="#08131e"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="0" y1=".28" x2="0" y2="1">
+      <stop stop-color="#40ffc1" stop-opacity="0"/><stop offset="1" stop-color="#45ffb8" stop-opacity=".68"/>
+    </linearGradient>
+    <linearGradient id="lid" x2=".3" y2="1">
+      <stop stop-color="#defff4"/><stop offset=".5" stop-color="#62ffca"/><stop offset="1" stop-color="#29db97"/>
+    </linearGradient>
+    <linearGradient id="left" x2="1" y2=".8">
+      <stop stop-color="#20cf90"/><stop offset=".5" stop-color="#0d936f"/><stop offset="1" stop-color="#065849"/>
+    </linearGradient>
+    <linearGradient id="right" x2=".4" y2="1">
+      <stop stop-color="#abffe0"/><stop offset=".4" stop-color="#3fffb6"/><stop offset="1" stop-color="#15e1aa"/>
+    </linearGradient>
+    <pattern id="vents" width="7" height="4" patternUnits="userSpaceOnUse">
+      <path d="M1 -1V5" stroke="#030911" stroke-width="4"/>
+    </pattern>
+    <g id="chassis" stroke-linejoin="round">
+      <path d="M-197 0 0 95 197 0V41Q197 46 192 48L6 138Q0 141-6 138L-192 48Q-197 46-197 41Z" fill="url(#side)" stroke="#3b5163" stroke-width="2"/>
+      <path d="M-197 0 0 95V140Q-3 140-6 138L-192 48Q-197 46-197 41Z" fill="url(#front)"/>
+      <path d="M-192-4-6-94Q0-97 6-94L192-4Q202 1 192 6L6 96Q0 99-6 96L-192 6Q-202 1-192-4Z" fill="url(#steel)" stroke="#678196" stroke-width="2"/>
+      <path d="M-186 12-6 99Q0 102 6 99L186 12" fill="none" stroke="#b3cfe1" stroke-opacity=".58"/>
+      <g transform="matrix(1 .484 0 1 -181 19)">
+        <rect width="163" height="23" rx="5" fill="#081320" stroke="#385267"/>
+        <rect x="8" y="5" width="75" height="14" rx="2" fill="url(#vents)" stroke="#1c2b3b"/>
+        <path d="M95 7h10m-10 9h10" stroke="#59758c" stroke-width="3" stroke-linecap="round"/>
+        <circle cx="124" cy="12" r="3" fill="#f3b35a"/>
+        <circle cx="137" cy="12" r="3" fill="#59fec1"/>
+        <circle cx="150" cy="12" r="3" fill="#45ebac"/>
+      </g>
+      <g transform="matrix(1 -.484 0 1 17 107)">
+        <rect width="163" height="23" rx="4" fill="#060e19" stroke="#263849"/>
+        <path d="M12 6v11m7-11v11m7-11v11" stroke="#65f9bb" stroke-width="3" stroke-linecap="round"/>
+        <rect x="41" y="5" width="111" height="14" fill="url(#vents)" stroke="#161f2b"/>
+      </g>
+    </g>
+    <g id="paths" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M650 181 731 220 732 287 837 338M619 428 672 402 720 426 800 378"/>
+      <path d="M1138 156 1050 199 1050 273 930 332M1210 426 1100 372 1017 412 953 381"/>
+      <path d="M615 375 646 360 647 321 745 273M1120 320 1162 299 1162 266 1221 237"/>
+    </g>
+  </defs>
+  <style>
+    text { font-family: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif; fill:#f2f7fc }
+    .title { font-size:62px; font-weight:750; letter-spacing:-2.7px }
+    .mono { font: 23px ui-monospace, 'DejaVu Sans Mono', Consolas, monospace }
+    .signal { stroke-dasharray:18 330; animation:signal 5s linear infinite }
+    .worker,.beam,.check,.build,.passed,.clean,.queued,.running,.progress {
+      animation:10s ease-in-out infinite;
+    }
+    .worker { transform-origin:888px 308px; animation-name:worker }
+    .beam { animation-name:beam }
+    .check { animation-name:check; stroke-dasharray:120 }
+    .build,.clean,.queued,.running { opacity:0 }
+    .build { animation-name:build }
+    .progress { animation-name:progress; animation-timing-function:linear }
+    .passed { animation-name:passed }
+    .clean { animation-name:clean }
+    .queued { animation-name:queued }
+    .running { animation-name:running }
+    @keyframes signal { to { stroke-dashoffset:-348 } }
+    @keyframes worker {
+      0%,100% {transform:translateY(0)}
+      11% {transform:translateY(-6px);opacity:1}
+      20%,38% {transform:scale(.13);opacity:0}
+      47% {transform:translateY(-8px);opacity:1}
+      54%,78% {transform:translateY(3px)}
+      66%,92% {transform:translateY(-4px)}
+    }
+    @keyframes beam { 0%,14%,46%,100% {opacity:1} 21%,37% {opacity:0} }
+    @keyframes check { 0%,20%,92%,100% {stroke-dashoffset:0} 24%,82% {stroke-dashoffset:120} }
+    @keyframes build { 0%,24%,83%,100% {opacity:0} 38%,80% {opacity:1} }
+    @keyframes progress { 0%,21%,80%,100% {transform:scaleX(1)} 29%,40% {transform:scaleX(0)} }
+    @keyframes passed { 0%,13%,87%,100% {opacity:1} 16%,84% {opacity:0} }
+    @keyframes clean { 0%,16%,31%,100% {opacity:0} 19%,28% {opacity:1} }
+    @keyframes queued { 0%,31%,45%,100% {opacity:0} 34%,42% {opacity:1} }
+    @keyframes running { 0%,45%,84%,100% {opacity:0} 48%,81% {opacity:1} }
+    @media (prefers-reduced-motion:reduce) {
+      .signal,.worker,.beam,.check,.build,.passed,.clean,.queued,.running,.progress {animation:none}
+    }
+  </style>
+
+  <rect y="-30" width="1200" height="600" fill="url(#night)"/>
+  <rect y="-30" width="1200" height="600" fill="url(#mesh)" mask="url(#floor)" opacity=".3"/>
+  <ellipse cx="890" cy="273" rx="376" ry="304" fill="url(#pool)"/>
+  <use href="#paths" stroke="#27545c" stroke-width="2.5"/>
+  <use href="#paths" class="signal" stroke="#4ddcac" stroke-width="3"/>
+  <g fill="#0c1c27" stroke="#4fa891" stroke-width="2">
+    <circle cx="650" cy="181" r="5"/><circle cx="1138" cy="156" r="5"/><circle cx="615" cy="375" r="5"/>
+  </g>
+
+  <!-- The speed lines and R follow the dashboard mark. -->
+  <g transform="translate(65 96) scale(1.12)">
+    <g fill="url(#brand)">
+      <path d="M13 0H42Q56 0 56 13Q56 21 45 25L57 43H46L29 18H41Q47 18 47 13Q47 9 41 9H19Z"/>
+      <circle cx="3" cy="12" r="3"/><circle cx="7" cy="21" r="3"/><circle cx="3" cy="29" r="3"/>
+    </g>
+    <path d="M8 9H25L29 15H10Z" fill="url(#trail)"/>
+    <path d="M8 26H20L24 32H10Z" fill="url(#trail)"/>
+    <path d="M12 18H25L42 43H33L20 24H12Z" fill="url(#trail)"/>
+  </g>
+  <text x="147" y="135" font-size="43" font-weight="760" letter-spacing="-1.8">RunnerHub</text>
+  <text class="title" x="63" y="240">GitHub Actions</text>
+  <text class="title" x="63" y="311" style="fill:#58f2b3">on your hardware.</text>
+
+  <g transform="translate(66 378)">
+    <rect width="322" height="66" rx="12" fill="#0c1b26" stroke="#295060" stroke-width="2"/>
+    <path d="m23 26 8 7-8 7" fill="none" stroke="#86a0b0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text class="mono" x="51" y="41"><tspan fill="#acc3da">runs-on:</tspan> <tspan fill="#69fac1">runnerhub</tspan></text>
+  </g>
+  <g transform="translate(420 411)" font-size="19" font-weight="600">
+    <g class="passed"><circle r="6" fill="#42ecad"/><text x="17" y="7">Passed</text></g>
+    <g class="clean"><circle r="6" fill="#92a6b8"/><text x="17" y="7">Worker removed</text></g>
+    <g class="queued"><circle r="6" fill="#f3b35a"/><text x="17" y="7">Queued</text></g>
+    <g class="running"><circle r="6" fill="#7bc8ff"/><text x="17" y="7">Running</text></g>
+  </g>
+
+  <!-- The host stays online while the worker appears and is removed. -->
+  <g transform="translate(888 290)">
+    <path d="M-215 74 0-28 215 74 0 178Z" fill="#040b12" opacity=".6"/>
+    <use href="#chassis" y="51"/>
+    <use href="#chassis"/>
+    <path d="M-156 1 0-75 156 1 0 77Z" fill="#122d38" stroke="#5e8591" stroke-width="2"/>
+    <path d="M-124 1 0-59 124 1 0 61Z" fill="#0c1e2b" stroke="#30505a" stroke-width="2"/>
+    <path d="M-74 1 0-35 74 1 0 37Z" fill="#0a1923" stroke="#46c79e" stroke-width="3"/>
+    <path d="M-42 1 0-19 42 1 0 21Z" fill="#153b3a"/>
+    <g fill="#93b0be"><circle cx="-174" r="3"/><circle cx="174" r="3"/><circle cy="87" r="3"/><circle cy="-85" r="3"/></g>
+    <g class="beam">
+      <ellipse rx="180" ry="82" fill="url(#pool)"/>
+      <path d="M-74 1 0-35 74 1 0 37Z" fill="#38efad" stroke="#adffe2" stroke-width="2"/>
+      <path d="M-140-159H140L46 1 0 24-46 1Z" fill="url(#beam)"/>
+      <path d="M-46 1 0-21 46 1 0 23Z" fill="#a8ffde"/>
+    </g>
+  </g>
+  <ellipse class="beam" cx="888" cy="161" rx="204" ry="181" fill="url(#pool)"/>
+  <g class="worker">
+    <g transform="translate(888 106)" stroke-linejoin="round">
+      <path d="M-104 1 0-50 104 1V114L0 165-104 114Z" fill="#2eeaa7" stroke="#7bffd8" stroke-width="8"/>
+      <path d="M-104 1 0 51V165L-104 114Z" fill="url(#left)" stroke="#68ffd9" stroke-width="3"/>
+      <path d="M0 51 104 1V114L0 165Z" fill="url(#right)" stroke="#c3ffe9" stroke-width="4"/>
+      <path d="M-104 1 0-50 104 1 0 51Z" fill="url(#lid)" stroke="#dafff0" stroke-width="4"/>
+      <path d="M-86 1 0-41 86 1" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="3"/>
+      <path d="M-94 22V107L-11 148" fill="none" stroke="#5deabe" stroke-opacity=".65" stroke-width="2"/>
+      <path d="M9 146V59L93 18" fill="none" stroke="#b9ffe1" stroke-width="2"/>
+      <g transform="matrix(1 .486 0 1 -81 36)" stroke-linecap="round" fill="none">
+        <path d="m3 4 17 16L3 36M31 36H54" stroke="#c8ffe8" stroke-width="7"/>
+        <path d="M1 61H58" stroke="#0b4b43" stroke-width="6"/>
+        <path d="M1 61H58" class="progress" stroke="#90ffcd" stroke-width="6"/>
+      </g>
+      <path class="check" d="M25 89 44 100 82 42" fill="none" stroke="#073f35" stroke-linecap="round" stroke-width="13"/>
+      <g class="build" fill="none" stroke="#073f35" stroke-width="8" stroke-linecap="round">
+        <path d="M29 92V71M51 99V52M73 74V51"/>
+      </g>
+    </g>
+  </g>
+</svg>

@@ -5,6 +5,7 @@
 #
 # Produces OUTPUT_DIR/runnerhub-selfhost-<tag>.tar.gz containing:
 #   runnerhub-selfhost-<tag>/compose.yaml   release stack pinned to <tag>
+#   runnerhub-selfhost-<tag>/start.sh       starts the stack and prints the setup link
 #   runnerhub-selfhost-<tag>/init-env.sh    .env generator pinned to <tag>
 #   runnerhub-selfhost-<tag>/README.md      self-hosting guide, linking to the public docs at <tag>
 #   runnerhub-selfhost-<tag>/LICENSE        AGPL-3.0-only
@@ -39,7 +40,8 @@ grep -q 'image_tag="${RUNNERHUB_IMAGE_TAG:-latest}"' "$init_src" || {
   exit 1
 }
 sed "s/image_tag=\"\${RUNNERHUB_IMAGE_TAG:-latest}\"/image_tag=\"\${RUNNERHUB_IMAGE_TAG:-$tag}\"/" "$init_src" >"$work/$name/init-env.sh"
-chmod 0755 "$work/$name/init-env.sh"
+cp "$repo_root/deploy/docker/start-release.sh" "$work/$name/start.sh"
+chmod 0755 "$work/$name/init-env.sh" "$work/$name/start.sh"
 
 # The bundle holds no other docs, so point relative links at the public repository.
 python3 - "$repo_root" "$tag" >"$work/$name/README.md" <<'PY'

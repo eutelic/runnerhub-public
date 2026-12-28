@@ -33,7 +33,7 @@ func PublicFailure(err error) string {
 	case limited || status == http.StatusTooManyRequests:
 		return fmt.Sprintf("GitHub is rate limiting RunnerHub (HTTP %d).", status)
 	case status == http.StatusUnauthorized:
-		return "GitHub rejected RunnerHub's credentials (HTTP 401); check the GitHub App's ID and private key on the server."
+		return "GitHub rejected RunnerHub's credentials (HTTP 401). If the GitHub App was uninstalled, install it again; otherwise check the GitHub App's ID and private key on the server."
 	case operation != "" && operationRefusal(upstream) != "":
 		return operationRefusal(upstream)
 	case status == http.StatusForbidden:

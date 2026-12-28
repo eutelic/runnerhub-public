@@ -17,6 +17,10 @@ bind('bulk-select-visible','click',()=>{
 bind('bulk-clear','click',()=>{bulkSelected.clear();rerenderRepositories()});
 bind('bulk-connect','click',bulkConnectRepositories);
 bind('connect-all-button','click',()=>{void connectAllRepositories()});
+document.getElementById('connect-all')?.addEventListener('click',event=>{
+  const runnerLabel=event.target.closest('button[data-copy-runner-label]');
+  if(runnerLabel)copyRunnerLabel(runnerLabel);
+});
 bind('machine-scan-fingerprint','click',scanMachineHostKey);
 bind('machine-mode','change',chooseMachineMode); bind('add-machine','click',addMachine);
 bind('machine-name','input',()=>renderMachineDuplicateWarning());

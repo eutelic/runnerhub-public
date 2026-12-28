@@ -557,6 +557,27 @@ func ownershipPage(w http.ResponseWriter, nonce, title, body string) {
 		html.EscapeString(title), html.EscapeString(title), body)
 }
 
+// signInProblem ends a browser sign-in that failed. It says what happened and
+// how to go on; text must hold nothing secret.
+func signInProblem(w http.ResponseWriter, status int, title, text string, pending loginState) {
+	again := "/auth/github/login"
+	if pending.setupReturn {
+		again = "/auth/github/setup" // begins the same sign-in, back to the repositories
+	}
+	problemPage(w, status, title, text, `<a href="`+again+`">Sign in with GitHub again</a> or <a href="/">open the dashboard</a>.`)
+}
+
+// setupProblem does the same for a return from installing the App.
+func setupProblem(w http.ResponseWriter, status int, title, text string) {
+	problemPage(w, status, title, text, `<a href="`+repositoriesPage+`">Open your repositories</a>.`)
+}
+
+func problemPage(w http.ResponseWriter, status int, title, text, next string) {
+	pageHeaders(w, "")
+	w.WriteHeader(status)
+	ownershipPage(w, "", title, "<p>"+html.EscapeString(text)+"</p><p>"+next+"</p>")
+}
+
 // sameOrigin rejects cross-site form posts. Browsers send Origin (and
 // Sec-Fetch-Site) on them; a request carrying neither cannot come from a
 // cross-site form, and still needs the CSRF token or admin key.

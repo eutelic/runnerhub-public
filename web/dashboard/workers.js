@@ -48,7 +48,7 @@ function renderActiveRunners(workers,poolByID,hostByID,progressByWorker){
   renderPreservingTableScroll(els.activeRunners,tab(visible,[
     ['Repository',x=>x.repository||repoName(poolByID?.get(x.poolId))||'—'],
     ['Type',x=>runnerClass(poolByID?.get(x.poolId))],
-    ['Job',x=>x.jobName||(String(x.state||'').toLowerCase()==='ready'?'idle / waiting':'startup')],
+    ['Job',workerJobLabel],
     ['GitHub',x=>githubRunLink(x,poolByID?.get(x.poolId),progressByWorker?.get(x.id)),true],
     ['Status',x=>{
       const p=progressByWorker?.get(x.id);
@@ -62,7 +62,7 @@ function renderActiveRunners(workers,poolByID,hostByID,progressByWorker){
           '<button type="button" class="secondary compact" data-worker-reconcile="'+esc(x.id)+
           '" data-worker-needs-url="true">Verify completed GitHub job URL</button></div>';
       }
-      return statePill(x.state);
+      return workerStatePill(x);
     },true],
     ['Steps completed',x=>{const p=progressByWorker?.get(x.id);return p?.available&&p.totalSteps>0?p.completedSteps+' / '+p.totalSteps+' ('+p.percent+'% steps)':'—'}],
     ['Current step',x=>progressByWorker?.get(x.id)?.currentStep||'—'],
@@ -107,9 +107,9 @@ function renderWorkers(workers,poolByID){
   renderPreservingTableScroll(els.workers,tab(visible,[
     ['Repository',x=>x.repository||repoName(x)||'—'],
     ['Class',x=>runnerClass(poolByID?.get(x.poolId))],
-    ['Job',x=>x.jobName||'startup'],
+    ['Job',workerJobLabel],
     ['GitHub',x=>githubRunLink(x,poolByID?.get(x.poolId)),true],
-    ['Result',x=>statePill(workerDisplayState(x)),true],
+    ['Result',x=>x.jobResult?statePill(workerDisplayState(x)):workerStatePill(x),true],
     ['CPU now · total',x=>!terminal.has(String(x.state||'').toLowerCase())?currentUsage(x.usage,'cpu'):'—'],
     ['CPU peak · total',x=>x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—'],
     ['CPU peak · / container',x=>{

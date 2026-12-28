@@ -1,33 +1,76 @@
-<p align="center">
-  <img src="web/runnerhub-logo-black.png" alt="RunnerHub logo" width="96">
-</p>
-
-# RunnerHub
-
-RunnerHub is a control plane for running GitHub Actions on compute you already own: Linux servers, network storage (NAS) boxes, workstations, virtual machines (VMs) and specialized hardware. The control plane is the service that decides which machine runs each job.
-
-<p align="center">
-  <a href="https://eutelic.github.io/runnerhub-public/"><img src="docs/assets/job-lifecycle.svg" width="900" alt="Animation: a queued job is picked up by the RunnerHub listener over an outbound connection, the scheduler chooses a host, its agent starts an ephemeral worker that runs the one job, and the worker is deleted."></a>
-</p>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/runnerhub-social.png">
+    <img src="docs/assets/runnerhub.svg" width="1000" alt="RunnerHub runs GitHub Actions on your hardware">
+  </picture>
+</h1>
 
 <p align="center">
-  <a href="https://eutelic.github.io/runnerhub-public/#fleet"><b>Try the scheduler in your browser</b></a> ·
-  <a href="deploy/truenas/README.md"><b>Install on TrueNAS</b></a> ·
   <a href="docs/SELF_HOSTING.md"><b>Install with Docker</b></a> ·
-  <a href="#support"><b>Buy me a coffee</b></a>
+  <a href="deploy/truenas/README.md"><b>Install on TrueNAS</b></a> ·
+  <a href="https://eutelic.github.io/runnerhub-public/#fleet"><b>Try the scheduler</b></a> ·
+  <a href="docs/RELEASE_NOTES.md"><b>Release notes</b></a>
 </p>
 
-> **Status: alpha (v0.x).** For private repositories you trust. Public repositories are refused on purpose.
+**RunnerHub** runs GitHub Actions jobs on your own Linux servers, NAS boxes and workstations. Connect a private repository and set `runs-on: runnerhub`. RunnerHub chooses an available machine, starts a fresh worker for the job and removes it when the job finishes.
 
-The default target is **trusted private-repository CI** with ephemeral workers: each runs one job and is then deleted. RunnerHub keeps long-lived GitHub credentials in trusted control components. It gives a worker only a short-lived, single-runner "just-in-time" (JIT) configuration. It schedules pools across hosts, checks its records against both the machines and GitHub, and removes workers by exact identity.
+> **Alpha · Trusted private repositories only.** RunnerHub refuses public repositories. Read the [security model](docs/SECURITY.md) before connecting a host.
 
-**To run RunnerHub on your own machine from published images, follow [Self-hosting RunnerHub](docs/SELF_HOSTING.md).** Contributors working from source can start with the [alpha quickstart](docs/QUICKSTART.md) for the complete GitHub App → Docker host → automatic first-job path. For TrueNAS SCALE, use the dedicated [TrueNAS Custom App guide](deploy/truenas/README.md).
+<p align="center">
+  <img src="docs/assets/first-job.gif" width="900" alt="Recording: after git push, three test jobs appear in RunnerHub, run side by side, and a packaging job follows. All four pass and their workers are removed.">
+</p>
 
-For Android emulator CI using Linux hardware virtualization (KVM), see [dedicated native emulator host setup](docs/ANDROID_EMULATOR_RUNNERS.md). This requires a verified Linux amd64 process host; ordinary TrueNAS Docker workers do not expose KVM.
+<p align="center"><sub>A real run on one machine, played at 3× speed. Push to four passed jobs took 46 seconds, with the runner image already downloaded. <a href="docs/assets/first-job.mp4">Watch it at real speed</a>.</sub></p>
 
-See [docs/SECURITY.md](docs/SECURITY.md) for the security model and [how to report a vulnerability](docs/SECURITY.md#reporting-a-vulnerability), and [docs/METRICS.md](docs/METRICS.md) for Prometheus metrics.
+## Install
 
-## Implemented
+You need a 64-bit Linux machine (Intel, AMD or Arm) with Docker, its Compose plugin and `openssl`. Download the bundle from the [latest release](https://github.com/eutelic/runnerhub-public/releases/latest), unpack it, and run:
+
+```bash
+bash start.sh
+```
+
+Open the link it prints. RunnerHub creates a GitHub App that belongs to you, and you choose which private repositories may use it. There's no webhook to set up and no port to open to the internet.
+
+The [self-hosting guide](docs/SELF_HOSTING.md) covers remote access, updates and more machines. For a NAS, follow the [TrueNAS SCALE guide](deploy/truenas/README.md). To build from a checkout, use the [source quickstart](docs/QUICKSTART.md).
+
+## Is it a good fit?
+
+**Good fit:** you have private repositories, a machine or several with spare capacity, and want one place to see which job ran where.
+
+**Choose something else if:**
+
+- Your repository is public. Anyone could open a pull request that runs code on your machine, so RunnerHub refuses it. GitHub's standard hosted runners are free for public repositories.
+- You already run Kubernetes. GitHub's [Actions Runner Controller](https://github.com/actions/actions-runner-controller) is built for it.
+- You need a new virtual machine for every job, for example to isolate code you don't trust. Look at [GARM](https://github.com/cloudbase/garm), which starts runners on several clouds and VM systems.
+- You have one machine and one repository. GitHub's [plain self-hosted runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) may be all you need, though it doesn't start clean for each job by default.
+
+[Zoomies](https://github.com/eyupio/zoomies) is the closest alternative, and also runs without Kubernetes. The main differences: RunnerHub installs on TrueNAS SCALE, and it learns about jobs through GitHub's runner scale sets. Zoomies uses webhooks, with slower polling as a fallback.
+
+**Will your workflow run?** Checkout, language setup, caches, artifacts and matrices work as they are. `sudo`, service containers and `docker build` need Docker mode, and some tools that GitHub preinstalls are missing. [See the full table](docs/SELF_HOSTING.md#will-my-workflow-run).
+
+## Run your first job
+
+For an existing job, set `runs-on: runnerhub`. Here's a minimal workflow you can run by hand.
+
+```yaml
+name: First RunnerHub job
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  test:
+    runs-on: runnerhub
+    timeout-minutes: 5
+    steps:
+      - run: echo "Running on $RUNNER_NAME"
+```
+
+The listener connects out to GitHub. You don't need a public webhook endpoint. The control plane keeps the GitHub App key and sends a short-lived, single-runner configuration to the worker. [Follow a job step by step](https://eutelic.github.io/runnerhub-public/#lifecycle) or [watch the lifecycle animation](docs/assets/job-lifecycle.svg).
+
+<a name="implemented"></a>
+<details>
+<summary><b>Explore the full feature list</b></summary>
 
 - GitHub App + direct JIT runner backend, GitHub App creation from the dashboard using GitHub's App manifest flow (`/setup/github-app`), and repository/org discovery
 - GitHub browser sign-in with persisted sessions, App installation validation, repository selection, restricted org-scoped pools, and guided repository onboarding with a smoke job (a tiny test run) to verify it
@@ -49,9 +92,17 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the security model and [how to repo
 - source-free release Compose packaging plus multi-architecture GitHub Container Registry (GHCR) images for the control, agent, bootstrap, scale-set, standalone TrueNAS deployer and agent updater services
 - TrueNAS SCALE 24.10+ Custom App deployment with host/image preflights, deterministic YAML generation, persistent state, automatic internal-secret generation, deploy-before-repository onboarding, dynamic scale-set readiness health and post-install verification
 
+</details>
+
 ## Scheduling and runner profiles
 
-RunnerHub separates **soft host preference** from **hard placement constraints**:
+An ordinary build can move to a second machine when your preferred host fills up. A job that requires a GPU waits for a compatible machine, even if another host has a free slot.
+
+<p align="center">
+  <a href="https://eutelic.github.io/runnerhub-public/#fleet"><img src="docs/assets/fleet-routing.svg" width="900" alt="A build uses the fallback host while a GPU job waits for a slot on the machine tagged gpu."></a>
+</p>
+
+[Try these scheduling decisions in your browser](https://eutelic.github.io/runnerhub-public/#fleet) or [download the GIF](docs/assets/fleet-routing.gif).
 
 - Give a machine a higher scheduling priority when normal `runs-on: runnerhub` work should prefer it. Priority is considered only after compatibility and resource checks, so jobs automatically fall back to lower-priority hosts when the preferred machine is offline or full.
 - An admin can let a host run more jobs than its physical CPU would allow, up to a factor of 2. Memory and disk stay strict. It is off by default; read [CPU overcommit](docs/CPU_OVERCOMMIT.md) before enabling it.
@@ -103,6 +154,8 @@ RunnerHub includes a small stdio MCP server for fleet status, diagnostics, worke
 
 ## Development
 
+Read the [contribution guide](docs/CONTRIBUTING.md) to build from the public source, report a bug or suggest a change.
+
 To try changes in a separate, disposable RunnerHub install with its own GitHub App, use the [dev instance](docs/DEV_INSTANCE.md).
 
 CI and production container builds use **Go 1.26.12** for the core module and **Go 1.27.5** for the nested `scaleset/` module. The `scaleset/` module is tested separately against GitHub's standalone scale-set client.
@@ -147,18 +200,9 @@ No production runner ports are published by default and the host Docker socket i
 
 ## Support
 
-RunnerHub is free software, written on evenings and a lot of caffeine. If it saves you runner minutes, pick something from the menu. Each one is a one-time payment through GitHub Sponsors.
+If RunnerHub helps you, [star the project](https://github.com/eutelic/runnerhub-public) or [report a problem](https://github.com/eutelic/runnerhub-public/issues). See [Contributing](docs/CONTRIBUTING.md) for what to include. Please [report security issues privately](docs/SECURITY.md#reporting-a-vulnerability).
 
-| | Coffee | |
-| --- | --- | --- |
-| 🏠 | **Home brewed.** Made in my own kitchen. Still counts. | [$2](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=2) |
-| ⛽ | **Gas station drip.** Questionable, hot, and gets the job done. | [$3](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=3) |
-| 🍟 | **McDonald's drive-thru.** Large, and yes, I got the hash brown. | [$5](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=5) |
-| 🥛 | **Coffee shop latte.** Oat milk, a little leaf drawn in the foam. | [$7](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=7) |
-| ⚗️ | **Fancy pour-over.** Single origin, with tasting notes I pretend to notice. | [$12](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=12) |
-| 🫘 | **A whole bag of beans.** Fuels roughly one new provider. | [$25](https://github.com/sponsors/eutelic/sponsorships?frequency=one-time&amount=25) |
-
-The animated diagrams in this README are SVG files in [docs/assets](docs/assets). For places that show no SVG animation there are GIF copies of [one job's path](docs/assets/job-lifecycle.gif) and [the TrueNAS install](docs/assets/truenas-install.gif), rendered with `node scripts/render-animation-gif.cjs`.
+The [media kit](docs/MEDIA.md) includes downloadable GIFs, a static preview and the editable diagrams.
 
 ## License
 

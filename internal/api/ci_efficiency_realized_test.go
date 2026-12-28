@@ -214,7 +214,9 @@ func TestRealizedSavingsStayFastForManyRuns(t *testing.T) {
 		t.Error("a large real saving was not found")
 	}
 	t.Logf("50,000 branches on each side took %s", time.Since(started))
-	if took := time.Since(started); took > 10*time.Second {
+	// The split counts above bound the work. This only catches a runaway: the race
+	// detector on a busy machine alone can take 15 seconds.
+	if took := time.Since(started); took > time.Minute {
 		t.Errorf("took %s", took)
 	}
 }

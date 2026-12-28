@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in RunnerHub doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If your workflow fails on `sudo`, `services:` or a missing tool, check [Will my workflow run?](https://github.com/eutelic/runnerhub-public/blob/main/docs/SELF_HOSTING.md#will-my-workflow-run) first.
+        **This is public. Remove tokens, keys, setup links, private repository names, user names and addresses from anything you paste.**
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: For a failing job, include the part of the workflow that fails.
+    validations: {required: true}
+  - type: input
+    id: version
+    attributes:
+      label: RunnerHub version
+      placeholder: v0.1.1
+    validations: {required: true}
+  - type: dropdown
+    id: install
+    attributes:
+      label: Where does it run?
+      options: [Linux with Docker, TrueNAS SCALE, Built from source, Something else]
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: "Remove anything private first. `docker compose --env-file .env -f compose.yaml logs --tail 100`"
+      render: text

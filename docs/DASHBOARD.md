@@ -82,6 +82,17 @@ Public repositories, repositories already served by a repository pool or an
 enabled non-privileged organization pool, and hidden accounts are left out and
 counted. The panel stays hidden until the pool list has loaded.
 
+Right after setup, the repositories picked on GitHub connect without that click
+(`connectPickedRepositories`). Saving the App writes a one-time permission,
+`first-connect`, next to its credentials (`internal/githubappsetup/firstconnect.go`).
+`POST /api/v1/github/first-connect` uses it up and returns the repositories to
+connect; the dashboard then connects each through the ordinary endpoint. Only the
+owner's GitHub session may call it. It returns nothing after an hour, once any
+pool exists, when the App covers all repositories, or for more than 25.
+
+The panel then follows each new repository: listener starting, ready for jobs,
+first job passed (`findFirstJobs`).
+
 "Add test workflow" is a link to GitHub's new-file page on the repository's
 default branch, prefilled with the same `smokeWorkflow` text as "Copy smoke
 workflow". It is offered only where an enabled pool answers `runs-on: runnerhub`.
@@ -161,7 +172,8 @@ forms and the results of actions stay, and all data is read again.
 - `sessionStorage` holds the person of this tab's current visit, under
   `runnerhub-visit`. This also covers a proxy that signs people out and in on its own
   pages. Entries of the browser history from an earlier visit don't fill the filters;
-  a link that was just opened does.
+  a link that was just opened does. `runnerhub-connected` lists the repositories connected
+  during that visit, and goes with it.
 - The names of hidden repository accounts are in `localStorage`, and are removed when
   someone else signs in in the same tab. They stay after a sign-out, and for someone
   who uses a new tab.

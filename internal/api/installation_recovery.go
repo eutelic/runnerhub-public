@@ -28,6 +28,7 @@ const (
 type installationRecoverer struct {
 	s         *Service
 	attempted map[string]time.Time // pool ID -> last lookup
+	returned  time.Time            // when someone last came back from installing the App
 }
 
 // RunInstallationRecovery runs until ctx is cancelled.
@@ -56,13 +57,17 @@ func (r *installationRecoverer) once(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	if r.s.installationReturned.Swap(false) {
+		r.returned = now
+	}
 	statuses := r.s.scaleSetStatusSnapshot()
 	var next *core.RunnerPool
 	for i, p := range pools {
-		if !needsInstallationRecovery(p, statuses[p.ID].State) || now.Sub(r.attempted[p.ID]) < installationRecoveryCooldown {
+		last := r.attempted[p.ID]
+		if !needsInstallationRecovery(p, statuses[p.ID].State) || now.Sub(last) < installationRecoveryCooldown && !last.Before(r.returned) {
 			continue
 		}
-		if next == nil || r.attempted[p.ID].Before(r.attempted[next.ID]) {
+		if next == nil || last.Before(r.attempted[next.ID]) {
 			next = &pools[i]
 		}
 	}

@@ -627,7 +627,7 @@ func detectWorkerFleetAlerts(workers []core.Worker, now time.Time) []fleetAlertC
 		}
 		out = append(out, fleetAlertCandidate{
 			ID: "cleanup:" + poolID, Title: "Repeated worker cleanup backlog",
-			Detail: "At least three workers have remained in cleanup_pending without a fresh update for more than five minutes. Check provider delete retries and host connectivity.",
+			Detail: "At least three workers have been cleaning up for more than five minutes without a fresh update. Check provider delete retries and host connectivity.",
 			Href:   "/diagnostics.html", Severity: "warning", Cause: "worker_cleanup_backlog", Type: "pool", EntityID: poolID,
 		})
 	}

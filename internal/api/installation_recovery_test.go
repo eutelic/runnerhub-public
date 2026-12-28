@@ -211,3 +211,35 @@ func TestInstallationRecoveryKeepsSafetyDecisions(t *testing.T) {
 		t.Fatalf("concurrent disable was overwritten: %v", got)
 	}
 }
+
+func TestReturnFromInstallingSkipsTheCooldownOnce(t *testing.T) {
+	e := newRecoveryEnv(t, recoveryPool("a", 42)) // resolves to the same ID: still failing
+	e.svc.setScaleSetStatus("a", "error", "")
+	r, now := e.recoverer(), time.Now()
+	e.tick(r, now)
+	e.tick(r, now.Add(installationRecoveryTick))
+	if e.catalog.calls != 1 {
+		t.Fatalf("cooldown ignored: %d calls", e.catalog.calls)
+	}
+	e.svc.installationReturned.Store(true)
+	for i := range 3 {
+		e.tick(r, now.Add(time.Duration(i+2)*installationRecoveryTick))
+	}
+	if e.catalog.calls != 2 {
+		t.Fatalf("want one more lookup, got %d calls", e.catalog.calls)
+	}
+}
+
+func TestRepeatedReturnsStillReachEveryPool(t *testing.T) {
+	e := newRecoveryEnv(t, recoveryPool("a", 42), recoveryPool("b", 42), recoveryPool("c", 42))
+	r, now := e.recoverer(), time.Now()
+	for i, id := range []string{"a", "b", "c", "a", "b", "c"} {
+		e.svc.setScaleSetStatus(id, "error", "")
+		e.svc.installationReturned.Store(true)
+		at := now.Add(time.Duration(i) * installationRecoveryTick)
+		e.tick(r, at)
+		if i >= 3 && !r.attempted[id].Equal(at) {
+			t.Fatalf("tick %d did not look up %s: %v", i, id, r.attempted)
+		}
+	}
+}

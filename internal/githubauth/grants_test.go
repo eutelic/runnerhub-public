@@ -163,6 +163,8 @@ func ageCheck(m *Manager, sid string) {
 }
 
 func TestGrantSignInMatrix(t *testing.T) {
+	refusal := httptest.NewRecorder()
+	signInProblem(refusal, http.StatusForbidden, "You can't sign in with this account", "runnerhub is owned by github user boss", loginState{})
 	stranger := AccessGrant{ID: "x", Kind: "user", Name: "octocat", GitHubID: 99, Role: "admin", CreatedBy: "boss"}
 	for name, tc := range map[string]struct {
 		grants []AccessGrant
@@ -203,7 +205,8 @@ func TestGrantSignInMatrix(t *testing.T) {
 				if cookie != nil || rec.Code != http.StatusForbidden || len(m.sessions) != 0 {
 					t.Fatalf("admitted: %d %q", rec.Code, rec.Body)
 				}
-				if got := strings.TrimSpace(rec.Body.String()); got != "runnerhub is owned by github user boss" {
+				// Every refusal reads the same, so it says nothing about grants.
+				if got := rec.Body.String(); got != refusal.Body.String() || !strings.Contains(got, "runnerhub is owned by github user boss") {
 					t.Fatalf("refusal changed: %q", got)
 				}
 				return

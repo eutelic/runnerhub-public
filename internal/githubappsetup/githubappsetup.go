@@ -340,9 +340,10 @@ func (m *Manager) Manifest(name string, members bool) map[string]any {
 		"setup_url":     m.cfg.PublicURL + "/auth/github/setup",
 		// Return to RunnerHub after the App is installed or its repository
 		// selection changes, so newly granted repositories appear.
-		"setup_on_update":     true,
-		"public":              false,
-		"hook_attributes":     map[string]any{"url": m.cfg.PublicURL + "/webhooks/github", "active": false},
+		"setup_on_update": true,
+		"public":          false,
+		// No hook_attributes: RunnerHub takes no webhooks, and GitHub refuses
+		// the whole manifest if a webhook URL names localhost, even inactive.
 		"default_permissions": permissions,
 		"default_events":      []string{},
 	}
@@ -575,6 +576,7 @@ func (m *Manager) finishSetup(w http.ResponseWriter, creds Credentials, pending 
 	install := m.webURL + "/apps/" + url.PathEscape(strings.TrimSpace(creds.Slug)) + "/installations/new"
 	m.page(w, http.StatusOK, "GitHub App created", `
 <p>RunnerHub created the App <strong>`+htmlEscape(creds.Slug)+`</strong> and is restarting to use it. Taking you to GitHub to choose repositories.</p>
+<p>`+connectNotice+`</p>
 <p><a id="continue" href="`+htmlEscape(install)+`">Choose repositories on GitHub</a></p>
 <p>After you install the App, GitHub sends you back to RunnerHub. There, `+next+`.</p>
 <p class="muted">If RunnerHub does not load when you return, it may still be restarting. Wait a few seconds and reload the page.</p>
@@ -697,6 +699,7 @@ func (m *Manager) persist(creds Credentials, setup pendingSetup, claim *ownercla
 		return http.StatusInternalServerError, false, err
 	}
 	_ = os.Remove(marker)
+	m.allowFirstConnect()
 	m.done = true
 	return 0, claimed, nil
 }

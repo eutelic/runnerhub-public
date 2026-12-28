@@ -303,7 +303,9 @@ func (s *SQLite) GetHost(ctx context.Context, id string) (core.Host, error) {
 // as a drain are never overwritten with a stale snapshot. Archived hosts are
 // rejected with ErrHostArchived.
 func (s *SQLite) UpdateHost(ctx context.Context, id string, mutate func(*core.Host) error) (core.Host, error) {
-	const attempts = 5
+	// Every lost attempt means that another writer saved a change. Giving up can
+	// waste a one-time enrollment token, so leave room for many writers at once.
+	const attempts = 25
 	for range attempts {
 		var raw []byte
 		err := s.db.QueryRowContext(ctx, "SELECT data FROM hosts WHERE id=?", id).Scan(&raw)

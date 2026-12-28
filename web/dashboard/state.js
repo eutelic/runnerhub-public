@@ -49,6 +49,9 @@ let bulkConnecting=false;
 // Outcome of "Connect all" per lowercased repository, and its busy label.
 const connectAllResults=new Map();
 let connectAllProgress='';
+let connectedRestored=false; // restoreConnected ran on this page
+// Whether this page has asked to connect the repositories picked during setup.
+let firstConnectAsked=false;
 let hiddenRepoAccounts=loadHiddenRepoAccounts();
 const hostDrafts=new Map();
 const hostCPUOvercommitDrafts=new Map();

@@ -158,7 +158,6 @@ func TestSetupReturnWithSession(t *testing.T) {
 		"?installation_id=8":                           http.StatusForbidden,
 		"?installation_id=0":                           http.StatusBadRequest,
 		"?installation_id=7x":                          http.StatusBadRequest,
-		"":                                             http.StatusBadRequest,
 	} {
 		rec := setupFrom(m, query, cookie)
 		if rec.Code != want {

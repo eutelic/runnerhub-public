@@ -473,7 +473,10 @@ func (p *Provider) createTrustedWorker(ctx context.Context, s provider.WorkerSpe
 		p.discardWorkerState(rollback, secretDir)
 		return workerCleanupPrefix + s.WorkerID, err
 	}
-	args := append(p.runnerArgs(s, name, jitPath), network...)
+	// Blocks sudo. DinD workers leave it out: their jobs already control a
+	// privileged daemon, so it would only break steps such as sudo apt-get.
+	args := append(p.runnerArgs(s, name, jitPath), "--security-opt", "no-new-privileges")
+	args = append(args, network...)
 	size := s.Resources.DiskBytes
 	if size <= 0 {
 		size = p.cfg.DefaultWorkdirBytes
@@ -732,7 +735,6 @@ func (p *Provider) runnerArgs(s provider.WorkerSpec, name, jitPath string) []str
 		"--label", "io.runnerhub.pool=" + s.PoolID,
 		"--label", "io.runnerhub.role=runner",
 		"--label", "io.runnerhub.runner-name=" + s.RunnerName,
-		"--security-opt", "no-new-privileges",
 		"--mount", "type=bind,src=" + jitPath + ",dst=/run/runnerhub/jitconfig,readonly",
 	}
 	if parent := p.workerCgroupParent(safeID(s.WorkerID)); parent != "" {

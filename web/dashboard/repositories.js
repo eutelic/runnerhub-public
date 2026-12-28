@@ -761,6 +761,23 @@ async function saveRunnerProfile(button){
 }
 
 
+// A browser cuts its open requests when the machine's networks change, as they
+// do when a container starts or stops beside it. createOnly requests are safe to
+// repeat; "already connected" then means that the first one arrived.
+async function sendOnboardingOperation(operation){
+  const epoch=pageEpoch;
+  const send=()=>j(operation.endpoint,{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify(operation.payload)});
+  try{return await send()}catch(error){
+    if(error?.name!=='TypeError'||!operation.payload?.createOnly)throw error;
+  }
+  await new Promise(resolve=>setTimeout(resolve,1000));
+  if(epoch!==pageEpoch)return new Promise(()=>{}); // like j(): not for the next person
+  try{return await send()}catch(error){
+    if(!/already connected/.test(error?.message))throw error;
+  }
+}
+
 // Applies planned onboarding operations in order. Both bulk paths use it. A
 // repository's later operations are skipped after one fails, and nothing more
 // is sent once the signed-in identity changes.
@@ -774,8 +791,7 @@ async function runOnboardingOperations(operations,onStart){
     if(failed.has(key)){results.push({operation,skipped:true});continue}
     onStart(operation,index);
     try{
-      await j(operation.endpoint,{method:'POST',headers:{'content-type':'application/json'},
-        body:JSON.stringify(operation.payload)});
+      await sendOnboardingOperation(operation);
       results.push({operation,ok:true});
     }catch(error){
       results.push({operation,ok:false,error:String(error?.message||error)});
@@ -894,7 +910,7 @@ function connectAllPlan(repos,pools){
     const key=String(repo.fullName||'').toLowerCase();
     const operation=planner.planOnboarding([key],repos,pools,[],{}).operations[0];
     const covered=orgPoolCovering(repo,pools);
-    if(connectAllResults.get(key)?.ok)left.connected++;
+    if(connectAllResults.get(key)?.ok)continue; // listed right below
     else if(!repo.private){
       if(smokeWorkflowReady({...repo,private:true},pools))left.connected++;else left.public++;
     }else if(covered)left.organization++;
@@ -948,6 +964,7 @@ function renderConnectAll(){
   const count=operations.length;
   const retry=count>0&&operations.every(o=>connectAllResults.get(o.repository.toLowerCase())?.ok===false);
   const single=count===1?operations[0].repository:'';
+  const accepted=[...connectAllResults.values()].filter(x=>x.ok);
   const nothingConnected=repos.length>0&&!left.connected&&!left.organization&&!left.paused;
   show(panel,count>0||connectAllResults.size>0||nothingConnected);
   show(button,count>0||Boolean(connectAllProgress));
@@ -957,20 +974,82 @@ function renderConnectAll(){
     :'Connect '+(single||'all '+count+' repositories'));
   document.getElementById('connect-all-title').textContent=count
     ?'Step 1 of 2: connect '+(single?'your repository':'your repositories')
-    :[...connectAllResults.values()].some(x=>x.ok)?'Step 2 of 2: add the test workflow':'No repositories can be connected yet';
+    :accepted.length?(accepted.every(x=>x.job)?'All set':'Step 2 of 2: add the test workflow'):'No repositories can be connected yet';
   document.getElementById('connect-all-left-out').textContent=connectAllLeftOutText(left);
   replacePreservingFocus(results,
     [...connectAllResults.values()].map(result=>{
       const repo=repos.find(r=>String(r.fullName).toLowerCase()===result.repository.toLowerCase());
       return '<li class="'+(result.ok?'ok':'failed')+'"><span><strong>'+esc(result.repository)+'</strong>: '+
-        (result.ok?'connection accepted. Wait for the listener to be ready.':'failed. '+esc(result.error))+'</span>'+
-        (result.ok&&repo?addSmokeWorkflowLink(repo,'result'):'')+'</li>';
+        (result.ok?connectedRepositoryText(result,pools):'failed. '+esc(result.error))+'</span>'+
+        (result.ok&&!result.job&&repo?addSmokeWorkflowLink(repo,'result'):'')+'</li>';
     }).join(''));
+}
+
+// The standard pool that a "Connect all" result created.
+function connectedRepositoryPool(result,pools){
+  const key=result.repository.toLowerCase();
+  return (pools||[]).find(p=>isStandardPool(p)&&!p.scaleSetDisabled&&p.scope?.kind==='repository'&&
+    repoName(p).toLowerCase()===key);
+}
+
+function connectedRepositoryText(result,pools){
+  if(result.job)return 'its first job passed. <a href="'+esc('https://github.com/'+result.repository.split('/').map(encodeURIComponent).join('/')+'/actions/runs/'+result.job)+'" target="_blank" rel="noopener noreferrer">View the run<span class="sr-only"> (opens GitHub in a new tab)</span></a>';
+  const pool=connectedRepositoryPool(result,pools);
+  const state=(snapshot.scalesets||[]).find(x=>x.poolId===pool?.id)?.state;
+  if(state==='ready')return 'ready for jobs.';
+  if(state==='error'||state==='backing_off')return 'connected, but its GitHub listener has a problem. <a href="/diagnostics.html">Open Diagnostics</a>';
+  return 'connected. Its GitHub listener is starting…';
+}
+
+// Looks for the first job that passed in each newly connected repository. The
+// refresh loop calls it; it asks nothing once every one of them has passed.
+async function findFirstJobs(opts){
+  const waiting=[...connectAllResults.values()].filter(x=>x.ok&&!x.job);
+  if(!waiting.length||!Array.isArray(snapshot.pools))return;
+  const epoch=snapshotGeneration;
+  let page;
+  try{page=await j('/api/v1/workers/history?limit=100',opts)}catch{return} // The next refresh tries again.
+  if(epoch!==snapshotGeneration)return;
+  let found=false;
+  for(const result of waiting){
+    // The pool is new, so an earlier connection's jobs cannot count.
+    const pool=connectedRepositoryPool(result,snapshot.pools);
+    const worker=pool&&(page?.items||[]).find(w=>w.poolId===pool.id&&/^[1-9][0-9]*$/.test(String(w.workflowRunId||''))&&
+      ['success','succeeded'].includes(String(w.jobResult||'').trim().toLowerCase()));
+    if(!worker)continue;
+    result.job=String(worker.workflowRunId);
+    found=true;
+  }
+  if(!found)return;
+  saveConnected();
+  renderConnectAll();
+  message('RunnerHub works: a job passed on your own machine.','success');
+}
+
+// Adding the test workflow often leaves or reloads this page. The newly
+// connected repositories stay listed for the rest of the visit.
+const CONNECTED_KEY='runnerhub-connected';
+function saveConnected(){
+  const repositories=[...connectAllResults.values()].filter(x=>x.ok).map(({repository,job})=>({repository,job}));
+  try{sessionStorage.setItem(CONNECTED_KEY,JSON.stringify({visit:visit.id,repositories}))}catch{}
+}
+function restoreConnected(){
+  if(connectedRestored||!auth.authenticated||!Array.isArray(snapshot.pools))return;
+  connectedRestored=true;
+  let saved;
+  try{saved=JSON.parse(sessionStorage.getItem(CONNECTED_KEY)||'null')}catch{}
+  if(saved?.visit!==visit.id||!Array.isArray(saved.repositories))return;
+  for(const {repository,job} of saved.repositories){
+    const result={repository:String(repository),ok:true,...(/^[1-9][0-9]*$/.test(job||'')&&{job})};
+    // It may have been disconnected since.
+    if(connectedRepositoryPool(result,snapshot.pools))connectAllResults.set(result.repository.toLowerCase(),result);
+  }
 }
 
 function resetConnectAll(){
   connectAllResults.clear();
   connectAllProgress='';
+  firstConnectAsked=false;
   renderConnectAll();
 }
 
@@ -984,6 +1063,37 @@ async function connectAllRepositories(){
   if(!window.confirm('Connect '+subject+' to this RunnerHub?\n\n'+
     'If another RunnerHub already serves any of them, the two will compete for the same jobs.\n\n'+
     operations.map(o=>o.repository).join('\n')))return;
+  await connectOperations(operations);
+}
+
+// Right after setup, the repositories picked on GitHub connect without another
+// click; the setup page said so. The server decides which ones, and answers
+// only once. If anything goes wrong, "Connect all" is still there.
+async function connectPickedRepositories(){
+  if(firstConnectAsked||!auth.firstConnect||bulkConnecting||
+    !Array.isArray(snapshot.repos)||!Array.isArray(snapshot.pools))return;
+  if(!connectAllPlan(snapshot.repos,snapshot.pools).operations.length)return;
+  firstConnectAsked=true;
+  const epoch=snapshotGeneration;
+  let picked;
+  try{
+    picked=await j('/api/v1/github/first-connect',{method:'POST',headers:{'content-type':'application/json'},body:'{}'});
+  }catch(e){
+    message('Could not connect your repositories automatically: '+e.message,'error');
+    return;
+  }
+  if(epoch!==snapshotGeneration||bulkConnecting)return;
+  auth.firstConnect=false;
+  const names=new Set((picked?.repositories||[]).map(name=>String(name).toLowerCase()));
+  // Plan again: the lists may have changed while the server answered.
+  const operations=connectAllPlan(snapshot.repos||[],snapshot.pools||[]).operations
+    .filter(o=>names.has(o.repository.toLowerCase()));
+  if(operations.length)await connectOperations(operations);
+}
+
+async function connectOperations(operations){
+  const count=operations.length;
+  const subject=count===1?operations[0].repository:count+' repositories';
   const button=document.getElementById('connect-all-button');
   const hadFocus=document.activeElement===button;
   const epoch=snapshotGeneration;
@@ -1000,9 +1110,10 @@ async function connectAllRepositories(){
     for(const {operation,ok,error} of results){
       connectAllResults.set(operation.repository.toLowerCase(),{repository:operation.repository,ok:Boolean(ok),error});
     }
+    saveConnected();
     const failed=results.filter(x=>!x.ok).length;
     message(failed?failed+' of '+count+' connections failed. See the per-repository results, then retry.'
-      :'Connection accepted for '+subject+'. Next, add the test workflow.',failed?'error':'success');
+      :'Connected '+subject+'. Next, add the test workflow.',failed?'error':'success');
   }finally{
     bulkConnecting=false;
     connectAllProgress='';

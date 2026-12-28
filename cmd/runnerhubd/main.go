@@ -147,6 +147,9 @@ func main() {
 	if appSetup != nil {
 		svc.GitHubAppSetup = appSetup
 	}
+	if dashboardApp && githubBrowser != nil {
+		svc.FirstConnect = githubappsetup.FirstConnect{Dir: appDir}
+	}
 	if publishing, ok := gh.(githubrunner.PublicationRunsBackend); ok && svc.DeployerBootstrap != nil {
 		go func() {
 			ticker := time.NewTicker(90 * time.Second)

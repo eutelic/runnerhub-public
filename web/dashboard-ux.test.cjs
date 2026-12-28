@@ -2180,13 +2180,32 @@ test('shared #activity links and nav section hashes select the same dashboard pa
   assert.equal(vm.runInContext("dashboardPageFromHash('',navLinks)",ctx),'overview');
 });
 
+test('a worker whose cleanup keeps failing stands out from routine cleanup',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext("renderActiveRunners([{id:'a',state:'cleanup_pending',cleanupOutcome:'failed'},{id:'b',state:'cleanup_pending'},{id:'c',state:'cleanup_pending',cleanupOutcome:'unverified'}],new Map(),new Map(),new Map())",ctx);
+  const html=element('active-runners').innerHTML;
+  assert.match(html,/state-warn" title="cleanup_pending">cleanup failing, retrying</);
+  assert.match(html,/state-neutral" title="cleanup_pending">cleaning up</);
+  assert.match(html,/state-warn" title="cleanup_pending">cleanup not confirmed</);
+});
+
+test('a running job whose name is not known yet does not look like it is starting',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext("renderActiveRunners([{id:'a',state:'busy'},{id:'b',state:'registering'}],new Map(),new Map(),new Map())",ctx);
+  const html=element('active-runners').innerHTML;
+  assert.match(html,/name not received yet/);
+  assert.equal(html.match(/>startup</g).length,1);
+});
+
 test('worker state pills keep the state text visible, escape it, and pick a tone',()=>{
   const {ctx}=createDashboard();
   const pill=state=>vm.runInContext('statePill('+JSON.stringify(state)+')',ctx);
   assert.match(pill('busy'),/state-live">busy</);
   assert.match(pill('failed'),/state-bad">failed</);
   assert.match(pill('succeeded'),/state-good">succeeded</);
-  assert.match(pill('cleanup_pending'),/state-warn">cleanup_pending</);
+  assert.match(pill('cleanup_pending'),/state-neutral" title="cleanup_pending">cleaning up</);
+  assert.match(pill('registering'),/state-neutral" title="registering">connecting to GitHub</);
+  assert.match(pill('stale'),/state-warn">stale</);
   assert.match(pill('<b>odd</b>'),/state-neutral">&lt;b&gt;odd&lt;\/b&gt;</);
   assert.match(pill(''),/>unknown</);
 });
@@ -3003,6 +3022,48 @@ test('a second click while connecting sends nothing and the bulk button is locke
   assert.deepEqual(dash.posted.map(x=>x.repository),['acme/a','acme/b']);
 });
 
+test('a connection the browser cut is sent once more, and may already have arrived',async()=>{
+  const outcome=async(...answers)=>{
+    const dash=connectDashboard([privateRepo('acme/a')],[],()=>{
+      const answer=answers.shift();
+      if(answer)throw answer;
+    });
+    dash.run('setTimeout=resolve=>resolve()');
+    await dash.click();
+    return [dash.posted.length,dash.element('connect-all-results').innerHTML];
+  };
+  const cut=()=>new TypeError('Failed to fetch');
+  const refused=text=>Object.assign(new Error(text),{status:409,response:{error:text}});
+  for(const second of [null,refused('this repository is already connected; reload')]){
+    const [sent,html]=await outcome(cut(),second);
+    assert.equal(sent,2);
+    assert.match(html,/class="ok"/);
+  }
+  for(const answers of [[cut(),cut()],[cut(),refused('something else')]]){
+    const [sent,html]=await outcome(...answers);
+    assert.equal(sent,2);
+    assert.match(html,/class="failed"/);
+  }
+  assert.equal((await outcome(refused('no')))[0],1);
+});
+
+test('a cut connection is not repeated for the next person',async()=>{
+  const dash=connectDashboard([privateRepo('acme/a')],[],()=>{throw new TypeError('Failed to fetch')});
+  let waited;
+  const waiting=new Promise(resolve=>{waited=resolve});
+  dash.ctx.waited=waited;
+  dash.run('setTimeout=resolve=>waited(resolve)');
+  let finished=false;
+  void dash.click().then(()=>{finished=true});
+  const resume=await waiting;
+  dash.run("forgetPage();csrf='other'");
+  resume();
+  await new Promise(resolve=>setTimeout(resolve,20));
+  assert.equal(dash.posted.length,1);
+  assert.equal(finished,false);
+  assert.equal(dash.element('connect-all-results').innerHTML,'');
+});
+
 test('partial failure is reported per repository and retry resends only the failure',async()=>{
   let failing=true;
   const dash=connectDashboard([privateRepo('acme/a'),privateRepo('acme/b')],[],body=>{
@@ -3010,7 +3071,7 @@ test('partial failure is reported per repository and retry resends only the fail
   });
   await dash.click();
   const results=()=>dash.element('connect-all-results').innerHTML;
-  assert.match(results(),/class="ok".*acme\/a.*connection accepted.*Add test workflow/);
+  assert.match(results(),/class="ok".*acme\/a.*connected\. Its GitHub listener is starting/);
   assert.match(results(),/class="failed".*acme\/b.*failed\. denied &lt;b&gt;/);
   assert.equal(dash.button.textContent,'Retry acme/b');
   assert.equal(dash.button.disabled,false);
@@ -3029,6 +3090,144 @@ test('changing identity clears connect all results and hides the panel',async()=
   assert.equal(dash.element('connect-all-results').innerHTML,'');
   assert.equal(dash.element('smoke-workflow-links').innerHTML,'');
   assert.equal(dash.hidden('connect-all'),true);
+});
+
+// --- Connecting the repositories picked during setup -------------------------
+function firstConnectDashboard(answer,repos=[privateRepo('acme/a'),privateRepo('acme/b')],pools=[]){
+  const dash=connectDashboard(repos,pools);
+  const asked=[];
+  dash.endpoints['/api/v1/github/first-connect']=async(_path,options)=>{
+    asked.push(options);
+    if(answer instanceof Error)throw answer;
+    return typeof answer==='function'?answer():answer;
+  };
+  dash.run('auth.firstConnect=true;auth.owner=true');
+  return {...dash,asked,start:()=>dash.run('connectPickedRepositories()')};
+}
+
+test('repositories picked during setup connect once, without a prompt or extras',async()=>{
+  const dash=firstConnectDashboard({repositories:['Acme/A']});
+  await dash.start();
+  await dash.start();
+  assert.equal(dash.asked.length,1);
+  assert.equal(dash.asked[0].method,'POST');
+  assert.equal(dash.prompts.length,0);
+  assert.deepEqual(dash.posted.map(x=>x.repository),['acme/a']);
+  assert.equal(dash.posted[0].createOnly,true);
+  assert.equal(dash.button.textContent,'Connect acme/b');
+});
+
+test('nothing connects by itself without the permission, or when the server says no',async()=>{
+  const plain=firstConnectDashboard({repositories:['acme/a']});
+  plain.run('auth.firstConnect=false');
+  await plain.start();
+  assert.equal(plain.asked.length,0);
+  for(const answer of [{repositories:[],reason:'all'},{},null,new Error('down')]){
+    const dash=firstConnectDashboard(answer);
+    await dash.start();
+    assert.equal(dash.asked.length,1);
+    assert.equal(dash.posted.length,0);
+    assert.equal(dash.button.textContent,'Connect all 2 repositories');
+    assert.equal(dash.button.disabled,false);
+  }
+  const done=firstConnectDashboard({repositories:['acme/a']},[privateRepo('acme/a')],[standardPool('acme','a')]);
+  await done.start();
+  assert.equal(done.asked.length,0);
+});
+
+test('signing out while the server answers connects nothing',async()=>{
+  const dash=firstConnectDashboard(()=>{dash.run('clearDashboardSnapshot()');return {repositories:['acme/a','acme/b']}});
+  await dash.start();
+  assert.equal(dash.posted.length,0);
+});
+
+test('a connected repository shows its listener, then its first passed job',async()=>{
+  const dash=connectDashboard([privateRepo('acme/a')]);
+  await dash.click();
+  const results=()=>dash.element('connect-all-results').innerHTML;
+  const listener=state=>dash.run(`snapshot.scalesets=[{poolId:'pool-a',state:'${state}'}];renderConnectAll()`);
+  listener('pending');
+  assert.match(results(),/listener is starting/);
+  listener('error');
+  assert.match(results(),/has a problem.*diagnostics\.html/);
+  listener('ready');
+  assert.match(results(),/ready for jobs.*Add test workflow/);
+  assert.equal(dash.element('connect-all-title').textContent,'Step 2 of 2: add the test workflow');
+
+  let items=[{poolId:'pool-other',workflowRunId:5,jobResult:'succeeded'},{poolId:'pool-a',workflowRunId:6,jobResult:'failed'},
+    {poolId:'pool-a',workflowRunId:'7"><b>',jobResult:'succeeded'}];
+  dash.endpoints['/api/v1/workers/history?limit=100']=()=>({items});
+  await dash.run('findFirstJobs({})');
+  assert.match(results(),/ready for jobs/);
+  items=[...items,{poolId:'pool-a',workflowRunId:8,jobResult:'succeeded'}];
+  await dash.run('findFirstJobs({})');
+  assert.match(results(),/first job passed.*href="https:\/\/github\.com\/acme\/a\/actions\/runs\/8"/);
+  assert.doesNotMatch(results(),/Add test workflow/);
+  assert.equal(dash.element('connect-all-title').textContent,'All set');
+  const reads=()=>dash.calls.filter(path=>path.startsWith('/api/v1/workers/history')).length;
+  const before=reads();
+  await dash.run('findFirstJobs({})');
+  assert.equal(reads(),before);
+});
+
+test('a refresh right after setup connects the picked repositories by itself',async()=>{
+  const dash=connectDashboard([privateRepo('acme/a'),privateRepo('acme/b')]);
+  let asked=0;
+  Object.assign(dash.endpoints,{
+    '/auth/github/status':{enabled:true,authenticated:true,user:'tester',owner:true,firstConnect:true},
+    '/api/v1/github/first-connect':()=>{asked++;return {repositories:['acme/b']}}});
+  await dash.run('refresh(true)');
+  for(let i=0;i<5;i++)await nextTask();
+  await dash.run('refresh(true)');
+  await nextTask();
+  assert.equal(asked,1);
+  assert.deepEqual(dash.posted.map(x=>x.repository),['acme/b']);
+});
+
+test('the connect panel copies the workflow label',async()=>{
+  const {ctx,element}=createDashboard();
+  let copied;
+  ctx.navigator={clipboard:{writeText:async text=>{copied=text}}};
+  const button={dataset:{copyRunnerLabel:'runnerhub'},textContent:'Copy runs-on YAML',setAttribute(){},classList:{add(){},remove(){}}};
+  await element('connect-all').handlers.click({target:{closest:selector=>selector.includes('data-copy-runner-label')?button:null}});
+  await nextTask();
+  assert.equal(copied,'runs-on: "runnerhub"');
+});
+
+test('newly connected repositories stay listed after a reload, for the same visit only',async()=>{
+  const dash=connectDashboard([privateRepo('acme/a')]);
+  await dash.click();
+  const key=dash.run('CONNECTED_KEY');
+  const saved=()=>JSON.parse(dash.session.get(key));
+  assert.deepEqual(saved().repositories,[{repository:'acme/a'}]);
+  // What a new page does with what the old one saved.
+  const reload=(change,pools)=>{
+    dash.ctx.savedText=JSON.stringify(change(saved()));
+    dash.ctx.savedPools=pools;
+    dash.run(`sessionStorage.setItem(CONNECTED_KEY,savedText);connectAllResults.clear();connectedRestored=false;
+      snapshot.pools=savedPools;restoreConnected();renderConnectAll()`);
+    return dash.element('connect-all-results').innerHTML;
+  };
+  const pools=[standardPool('acme','a')];
+  assert.match(reload(x=>x,pools),/acme\/a.*Add test workflow/);
+  assert.equal(dash.element('connect-all-left-out').textContent,'');
+  assert.match(reload(x=>({...x,repositories:[{repository:'acme/a',job:'8'}]}),pools),/actions\/runs\/8"/);
+  assert.doesNotMatch(reload(x=>({...x,repositories:[{repository:'acme/a',job:'8"><b>'}]}),pools),/<b>|first job passed/);
+  assert.equal(reload(x=>({...x,visit:'someone-else'}),pools),'');
+  assert.equal(reload(x=>x,[]),'');
+  reload(x=>x,pools);
+  dash.run('endVisit()');
+  assert.equal(dash.session.has(key),false);
+});
+
+test('before setup the dashboard asks to finish it, not to sign in',()=>{
+  const {ctx,element}=createDashboard();
+  vm.runInContext("auth={enabled:false,setupUrl:'/setup/github-app'};renderSignedOutDashboard()",ctx);
+  assert.match(element('fleet-overview').innerHTML,/finish the setup.*Connect GitHub/);
+  assert.equal(element('data-freshness').textContent,'Not set up yet');
+  vm.runInContext('auth={enabled:true};renderSignedOutDashboard()',ctx);
+  assert.match(element('fleet-overview').innerHTML,/Sign in to view your runner fleet.*Sign in with GitHub/);
+  assert.equal(element('data-freshness').textContent,'Sign in required');
 });
 
 test('add test workflow link encodes slashed branches and carries the exact smoke workflow',async()=>{
@@ -3582,9 +3781,9 @@ test('a visitor without access sees only the sign-in page',async()=>{
     element('apitoken').value='';
     await vm.runInContext('refresh()',ctx);
     assert.deepEqual(calls,['/auth/github/status']);
-    assert.match(element('fleet-overview').innerHTML,signedOutFleet);
+    assert.match(element('fleet-overview').innerHTML,status.setupUrl?/Connect it to GitHub to finish the setup/:signedOutFleet);
     assert.equal(element('account').textContent,'');
-    assert.equal(element('data-freshness').textContent,'Sign in required');
+    assert.equal(element('data-freshness').textContent,status.setupUrl?'Not set up yet':'Sign in required');
   }
 });
 
@@ -3951,7 +4150,7 @@ test('another role of the same person keeps forms and results, and drops only wh
   assert.match(element('machine-operations').innerHTML,/secret-machine/);
   element('machine-name').value='half-typed';
   element('smoke-job-url').value='https://example.test';
-  vm.runInContext("setMachineBootstrap('succeeded',{name:'my-machine'});message('Saved.','success');hostDrafts.set('h',{priority:5});bulkSelected.add('a/b');connectAllResults.set('a/b',{ok:true})",ctx);
+  vm.runInContext("setMachineBootstrap('succeeded',{name:'my-machine'});message('Saved.','success');hostDrafts.set('h',{priority:5});bulkSelected.add('a/b');connectAllResults.set('a/b',{repository:'a/b',ok:true})",ctx);
   endpoints['/auth/github/status']=proxyUser('alice','viewer');
   endpoints['/api/v1/audit?limit=12']=refused;
   // What cannot be read now may be something the role lost.

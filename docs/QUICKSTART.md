@@ -139,7 +139,7 @@ Support is limited, and nothing has been tried on a real Enterprise Server. It w
 
 ### Create the App with a setup link
 
-Once the stack is running without a GitHub App, print a one-time setup link in the folder with `compose.yaml`:
+The release bundle's `start.sh` prints this link when it starts RunnerHub; see [Self-hosting](SELF_HOSTING.md#2-start-runnerhub). Otherwise, once the stack is running without a GitHub App, print a one-time setup link in the folder with `compose.yaml`:
 
 ```bash
 docker compose exec control runnerhub-setup-link
@@ -148,6 +148,8 @@ docker compose exec control runnerhub-setup-link
 From a repository checkout, add the options you started the stack with, for example `docker compose --env-file deploy/docker/.env -f deploy/docker/compose.release.yaml exec control runnerhub-setup-link`.
 
 Open the link, choose **My personal account** or **An organization**, and create the App on GitHub. For a personal App, RunnerHub then shows the account GitHub created it on. Confirm within 10 minutes if it is yours; that account becomes the administrator. If it isn't, cancel, delete the App on GitHub if it is on your account, and start again.
+
+After you create the App, GitHub asks which repositories it may use. Choose **Only select repositories**: RunnerHub connects the private ones you pick when you sign in. It does this once, for the owner, within an hour of creating the App. If you give it all repositories, or pick more than 25, connect them from the dashboard instead.
 
 - The link can start a setup for an hour and stops working once an App is saved. A setup started in time can still finish after the link expires. If GitHub fails to create the App, open the same link again.
 - Printing a new link replaces the old one, including any unfinished setup the old one started. Setups started with the admin key are not affected.

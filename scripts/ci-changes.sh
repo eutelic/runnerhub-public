@@ -63,7 +63,7 @@ for path in "${changed[@]}"; do
     internal/*|cmd/*|tests/*)
       core=true; minimum=true; core_race=true; agent=true; docker_stack=true
       ;;
-    deploy/docker/compose.release.yaml|deploy/docker/init-release-env.sh|scripts/build-selfhost-bundle.sh|scripts/test-build-selfhost-bundle.sh|scripts/dev-instance.sh)
+    deploy/docker/compose.release.yaml|deploy/docker/init-release-env.sh|deploy/docker/start-release.sh|scripts/build-selfhost-bundle.sh|scripts/test-build-selfhost-bundle.sh|scripts/test-start-release.sh|scripts/dev-instance.sh)
       # Self-host release bundle inputs are validated by the core job.
       core=true; docker_stack=true
       ;;

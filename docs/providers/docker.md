@@ -41,6 +41,8 @@ The host's `/var/run/docker.sock` is still **not** mounted into the workflow run
 
 The sidecar is labeled with the exact RunnerHub worker/pool identity and its parent runner container ID. RunnerHub can therefore recover the sidecar for inspection/cleanup even if local worker-state files are missing. Because the DinD sidecar joins the runner's network namespace, cleanup stops/removes the sidecar **before** the runner container that owns that namespace.
 
+The runner container leaves out `no-new-privileges`, so that steps such as `sudo apt-get install` work. A job that controls the privileged daemon gains nothing from it. If the machine's own Docker settings turn on `no-new-privileges` for every container (in `daemon.json`), `sudo` stays blocked.
+
 The DinD sidecar itself uses Docker `--privileged`. Docker treats privileged containers as highly elevated, so this is a materially weaker host-isolation boundary than `container-trusted`; it is not equivalent to a VM or microVM sandbox.
 
 The infrastructure image is configurable:

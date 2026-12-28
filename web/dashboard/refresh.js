@@ -1,8 +1,11 @@
 // Dashboard refresh feature. Bundled into a private scope; see docs/DASHBOARD.md.
 // Signed-out placeholders always offer the next step, not only a statement:
 // the GitHub sign-in button otherwise lives only on the Repositories page.
+function needsGitHubSetup(){
+  return !auth.enabled&&typeof auth.setupUrl==='string'&&auth.setupUrl.startsWith('/setup/');
+}
 function signInPrompt(text,prominent=false){
-  const setup=!auth.enabled&&typeof auth.setupUrl==='string'&&auth.setupUrl.startsWith('/setup/');
+  const setup=needsGitHubSetup();
   const action=auth.expired
     ? '<a class="button'+(prominent?'':' secondary compact')+'" href="/">Reload</a>'
     : auth.enabled
@@ -73,7 +76,7 @@ function renderSignedOutDashboard(){
   renderSourceLink(null);
   els.hosts.innerHTML=els.pools.innerHTML=els.activeRunners.innerHTML=els.workers.innerHTML=els.audit.innerHTML=els.ciEfficiency.innerHTML=signInPrompt('Sign in to view.');
   if(els.queueLatency)els.queueLatency.innerHTML=signInPrompt('Sign in to view.');
-  els.fleetOverview.innerHTML='<div class="empty sign-in-empty">'+signInPrompt(auth.expired||'Sign in to view your runner fleet.',true)+'</div>';
+  els.fleetOverview.innerHTML='<div class="empty sign-in-empty">'+signInPrompt(auth.expired||(needsGitHubSetup()?'RunnerHub is running. Connect it to GitHub to finish the setup.':'Sign in to view your runner fleet.'),true)+'</div>';
   const alerts=document.getElementById('fleet-alerts');
   if(alerts)alerts.innerHTML='';
   resetFleetAlertState();
@@ -89,7 +92,7 @@ function renderSignedOutDashboard(){
   els.repos.innerHTML='';
   renderAccessGrants(null);
   renderMachineBootstrap();
-  els.dataFreshness.textContent='Sign in required';
+  els.dataFreshness.textContent=needsGitHubSetup()?'Not set up yet':'Sign in required';
 }
 
 // A list that never loaded is unknown, not empty.
@@ -307,7 +310,10 @@ async function refresh(force=false){
         if(deployerAppsRenderedWithoutRepos&&deployerAppsLast&&snapshot.repos)
           renderManagedDeployerApps(deployerAppsLast);
         renderGitHubQueue();
+        restoreConnected();
         renderConnectAll();
+        void connectPickedRepositories();
+        void findFirstJobs(requestOpts);
         // An open form stays, unless a list it was made from was refused.
         if(auth.authenticated&&(!loaded('repos','pools')||!els.repos.querySelector('.repo-config[open]'))){
           // Without the pool list every repository would offer Connect.

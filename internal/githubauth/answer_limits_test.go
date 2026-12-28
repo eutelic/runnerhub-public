@@ -19,7 +19,7 @@ func TestCallbackRefusesALongCodeFirst(t *testing.T) {
 		m.Callback(rec, req)
 		return rec
 	}
-	if rec := callback(strings.Repeat("a", maxLoginCodeBytes+1)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "login code") || len(rec.Result().Cookies()) != 0 {
+	if rec := callback(strings.Repeat("a", maxLoginCodeBytes+1)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "does not recognize") || len(rec.Result().Cookies()) != 0 {
 		t.Fatalf("long code: %d %s", rec.Code, rec.Body)
 	}
 	// The sign-in itself is untouched, so the real code still works.

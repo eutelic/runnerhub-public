@@ -168,7 +168,7 @@ function renderFleetOverview(hosts,pools,workers,statuses,runtimeHealth,progress
     const concurrencyBlocker=poolConcurrencyBlocker(pool,allWorkers,runtime);
     if(concurrencyBlocker)notices.push('<strong>'+esc(name)+'</strong>: '+esc(concurrencyBlocker)+' <a href="#active-runners-section">Review runners</a>.');
     if(publisherBlocker)notices.push('<strong>'+esc(name)+'</strong>: '+esc(publisherBlocker)+' <a href="#compute-section">Review hosts</a>.');
-    if(listenersKnown&&listener?.state!=='ready')notices.push('<strong>'+esc(name)+'</strong>: listener '+esc(listener?.state||'unknown')+(listener?.detail?' — '+esc(listener.detail):'')+'. <a href="/diagnostics.html">Inspect readiness</a>.');
+    if(listenersKnown&&listener?.state!=='ready')notices.push('<strong>'+esc(name)+'</strong>: listener '+esc(listener?.state||'unknown')+(listener?.detail?' — '+esc(String(listener.detail).replace(/\.+$/,'')):'')+'. <a href="/diagnostics.html">Inspect readiness</a>.');
     else if(!runtimeKnown)continue;
     else if(runtime?.state==='degraded'||runtime?.healthy===false)
       notices.push('<strong>'+esc(name)+'</strong>: runtime degraded. <a href="/diagnostics.html">Inspect failure</a>.');

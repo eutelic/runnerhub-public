@@ -179,6 +179,9 @@ type Installation struct {
 	accountID         int64
 	membersPermission string
 	suspended         bool
+	// selected is true when the account picked repositories one by one, and
+	// false for "All repositories" or an answer that does not say.
+	selected bool
 }
 
 type ConnectedRepository struct {
@@ -356,30 +359,40 @@ func (m *Manager) startLogin(w http.ResponseWriter, r *http.Request, pending log
 // maxLoginCodeBytes is far above the 20 characters of GitHub's codes.
 const maxLoginCodeBytes = 1 << 10
 
-func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
+// Callback ends a browser sign-in. It reports whether the owner signed in on
+// the way back from installing the App.
+func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) bool {
 	code := r.URL.Query().Get("code")
 	if len(code) > maxLoginCodeBytes {
-		http.Error(w, "invalid github login code", http.StatusBadRequest)
-		return
+		signInProblem(w, http.StatusBadRequest, "Sign-in did not finish", "GitHub sent an answer that RunnerHub does not recognize.", loginState{})
+		return false
 	}
 	code = strings.TrimSpace(code)
 	state := strings.TrimSpace(r.URL.Query().Get("state"))
 	pending, valid := m.consumeState(state)
 	bound := m.bindingMatches(r, pending)
 	m.clearScopedCookie(w, oauthBindingCookie)
-	if state == "" || code == "" || !valid || !bound {
-		http.Error(w, "invalid or expired github login state", http.StatusBadRequest)
-		return
+	if state == "" || !valid || !bound {
+		signInProblem(w, http.StatusBadRequest, "Sign-in expired", "This sign-in was already used, took too long, or began in another browser.", loginState{})
+		return false
+	}
+	if code == "" {
+		title, text := "Sign-in did not finish", "GitHub did not complete the sign-in."
+		if r.URL.Query().Get("error") == "access_denied" {
+			title, text = "Sign-in cancelled", "You cancelled the sign-in on GitHub. Nothing was changed."
+		}
+		signInProblem(w, http.StatusBadRequest, title, text, pending)
+		return false
 	}
 	tokens, err := m.exchangeCode(r, code)
 	if err != nil {
-		http.Error(w, "github login failed", http.StatusBadGateway)
-		return
+		signInProblem(w, http.StatusBadGateway, "Sign-in did not finish", "RunnerHub could not complete the sign-in with GitHub.", pending)
+		return false
 	}
 	user, err := m.githubIdentity(r.Context(), tokens.AccessToken)
 	if err != nil {
-		http.Error(w, "github identity lookup failed", http.StatusBadGateway)
-		return
+		signInProblem(w, http.StatusBadGateway, "Sign-in did not finish", "RunnerHub could not ask GitHub who you are.", pending)
+		return false
 	}
 	login := user.Login
 	claimToken := m.claimCookie(r)
@@ -392,21 +405,21 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) {
 			if m.finishLogin(w, r, session{Login: login, UserID: user.ID, GrantID: access.ID, accessCheckedAt: checked}, tokens, pending) {
 				m.recordAccess(AccessEvent{Login: login, Action: "access_sign_in", GrantID: access.ID, Detail: access.describe()})
 			}
-			return
+			return false
 		}
 	}
 	if err != nil {
-		http.Error(w, ownershipRefusal(err), http.StatusForbidden)
-		return
+		signInProblem(w, http.StatusForbidden, "You can't sign in with this account", ownershipRefusal(err), pending)
+		return false
 	}
 	if grant {
 		// Becoming owner is irreversible and the GitHub account may not be
 		// the one the operator expects: show it and require a CSRF-protected
 		// confirmation before anything is recorded or any session issued.
 		m.askOwnerConfirmation(w, user, tokens, pending)
-		return
+		return false
 	}
-	m.finishLogin(w, r, session{Login: login, UserID: user.ID}, tokens, pending)
+	return m.finishLogin(w, r, session{Login: login, UserID: user.ID}, tokens, pending) && pending.setupReturn
 }
 
 // finishLogin creates the browser session for an authorized login. s says who
@@ -505,16 +518,29 @@ func (m *Manager) Install(w http.ResponseWriter, r *http.Request) {
 // the ordinary sign-in, ignoring every query parameter; the sign-in then lists
 // what the account can really access. Sign-in never returns here, so a browser
 // that loses its session cannot loop between RunnerHub and GitHub.
-func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
+//
+// It reports whether the signed-in user came back from an installation that
+// their account can access.
+func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) bool {
 	s, ok := m.sessionFor(r, false)
 	if !ok {
 		m.startLogin(w, r, loginState{setupReturn: true})
-		return
+		return false
 	}
-	id, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("installation_id")), 10, 64)
+	query := r.URL.Query()
+	if !query.Has("installation_id") && !query.Has("setup_action") {
+		// Not GitHub's return but the link of a sign-in that ended early.
+		m.startLogin(w, r, loginState{setupReturn: true})
+		return false
+	}
+	if query.Get("setup_action") == "request" {
+		setupProblem(w, http.StatusOK, "Waiting for approval", "GitHub asked an owner of the organization to approve the RunnerHub App. Its repositories appear here once they do.")
+		return false
+	}
+	id, err := strconv.ParseInt(strings.TrimSpace(query.Get("installation_id")), 10, 64)
 	if err != nil || id <= 0 {
-		http.Error(w, "invalid github installation id", http.StatusBadRequest)
-		return
+		setupProblem(w, http.StatusBadRequest, "Installation not recognized", "GitHub did not say which installation this is.")
+		return false
 	}
 	m.invalidateDiscovery(s)
 	installations, err := m.cachedInstallations(r.Context(), s)
@@ -523,11 +549,11 @@ func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
 		// GitHub no longer accepts this session's token, for example because
 		// it belongs to a previous App: sign in again.
 		m.startLogin(w, r, loginState{setupReturn: true})
-		return
+		return false
 	}
 	if err != nil {
-		http.Error(w, "could not verify github installation", http.StatusBadGateway)
-		return
+		setupProblem(w, http.StatusBadGateway, "Could not check the installation", "GitHub did not answer. The App may still be installed; reload the repositories page in a moment.")
+		return false
 	}
 	found := false
 	for _, installation := range installations {
@@ -537,10 +563,11 @@ func (m *Manager) Setup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !found {
-		http.Error(w, "github installation is not accessible to the signed-in user", http.StatusForbidden)
-		return
+		setupProblem(w, http.StatusForbidden, "No access to this installation", "The GitHub account you are signed in with cannot access this installation. Sign in to RunnerHub with the account that installed the App.")
+		return false
 	}
 	http.Redirect(w, r, repositoriesPage, http.StatusFound)
+	return true
 }
 
 // Logout ends the browser's session. It needs only the cookie and CSRF token:
@@ -782,6 +809,41 @@ func (m *Manager) ValidateRepository(r *http.Request, installationID int64, full
 		}
 	}
 	return ConnectedRepository{}, errors.New("repository is not accessible through the selected github app installation")
+}
+
+// IsOwnerRequest reports whether r changes something on behalf of the owner's
+// own GitHub session, with its CSRF token.
+func (m *Manager) IsOwnerRequest(r *http.Request) bool {
+	_, _, err := m.ownerSession(r, true)
+	return err == nil
+}
+
+// PickedRepositories returns the private repositories that were picked one by
+// one when the App was installed. all reports that some installation covers all
+// repositories instead; nobody picked those, so none of them are returned.
+func (m *Manager) PickedRepositories(r *http.Request) (picked []ConnectedRepository, all bool, err error) {
+	installations, err := m.AccessibleInstallations(r)
+	if err != nil {
+		return nil, false, err
+	}
+	selected := map[int64]bool{}
+	for _, installation := range installations {
+		if installation.suspended {
+			continue
+		}
+		selected[installation.ID] = installation.selected
+		all = all || !installation.selected
+	}
+	repos, err := m.ConnectedRepositories(r)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, repo := range repos {
+		if repo.Private && selected[repo.InstallationID] {
+			picked = append(picked, repo)
+		}
+	}
+	return picked, all, nil
 }
 
 func (m *Manager) callbackURL() string {
@@ -1114,6 +1176,7 @@ func (m *Manager) installations(ctx context.Context, token string) ([]Installati
 				ID          int64             `json:"id"`
 				Permissions map[string]string `json:"permissions"`
 				SuspendedAt string            `json:"suspended_at"`
+				Selection   string            `json:"repository_selection"`
 				Account     struct {
 					ID    int64  `json:"id"`
 					Login string `json:"login"`
@@ -1135,6 +1198,7 @@ func (m *Manager) installations(ctx context.Context, token string) ([]Installati
 					accountID:         item.Account.ID,
 					membersPermission: item.Permissions["members"],
 					suspended:         item.SuspendedAt != "",
+					selected:          item.Selection == "selected",
 				})
 			}
 		}

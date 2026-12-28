@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" role="img" aria-labelledby="t d">
+<title id="t">How RunnerHub places jobs across a fleet</title>
+<desc id="d">The preferred host is full, so an ordinary job falls back to a lower-priority host that has room. A GPU-tagged job cannot use that host, even though it still has a free slot. It waits until the GPU machine finishes its current job, then runs there.</desc>
+<style>
+text{font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#e8edf3;text-anchor:middle}
+.muted{fill:#b8c2cc}.mint{fill:#5eead4}.lilac{fill:#b9a7f5}.amber{fill:#e3b341}.ink{fill:#06261c}.plum{fill:#1d1436}
+.a{animation:12s ease-in-out infinite}
+.ord{transform:translate(418px,382px);animation-name:ord}
+.gpu{transform:translate(544px,446px);animation-name:gpu}
+.ordbar{transform:scaleX(.55);animation-name:ordbar;animation-timing-function:linear}
+.occ{animation-name:occ;animation-timing-function:linear}
+.occbar{transform:scaleX(.8);animation-name:occbar;animation-timing-function:linear}
+.c1,.c3,.c4{opacity:0}.c1{animation-name:c1}.c2{animation-name:c2}.c3{animation-name:c3}.c4{animation-name:c4}
+.full{animation-name:full;transform-origin:170px 140px}
+.wait{animation-name:wait}
+.still{display:none}
+.nogpu{opacity:0;animation-name:nogpu}
+.freed{opacity:0;animation-name:freed}
+.led{animation:led 1.5s ease-in-out infinite}.led2{animation:led 2s ease-in-out infinite}
+.fan{animation:spin 4s linear infinite}
+.flow{stroke-dasharray:10 8;animation:flow 1s linear infinite}
+@keyframes ord{
+0%,9%{transform:translate(418px,446px);opacity:1}
+18%{transform:translate(184px,446px)}
+19.5%{transform:translate(172px,446px)}21%{transform:translate(192px,446px)}22.5%{transform:translate(178px,446px)}24%,27%{transform:translate(184px,446px)}
+33%{transform:translate(376px,446px)}
+38%,88%{transform:translate(418px,382px);opacity:1}
+91%{transform:translate(418px,382px);opacity:0}
+91.1%{transform:translate(418px,446px);opacity:0}
+97%,100%{transform:translate(418px,446px);opacity:1}}
+@keyframes gpu{
+0%,64%{transform:translate(544px,446px);opacity:1}
+70%{transform:translate(736px,446px)}
+75.9%{transform:translate(790px,382px);opacity:1}
+76%{transform:translate(790px,382px);opacity:0}
+91%{transform:translate(544px,446px);opacity:0}
+97%,100%{transform:translate(544px,446px);opacity:1}}
+@keyframes ordbar{0%,38%{transform:scaleX(0)}88%,91%{transform:scaleX(1)}91.1%,100%{transform:scaleX(0)}}
+@keyframes occ{0%,58%{opacity:1}62%,75.9%{opacity:0}76%,100%{opacity:1}}
+@keyframes occbar{0%{transform:scaleX(.55)}56%,62%{transform:scaleX(1)}62.1%,76%{transform:scaleX(0)}100%{transform:scaleX(.55)}}
+@keyframes c1{0%,25%{opacity:1}28%,95%{opacity:0}98%,100%{opacity:1}}
+@keyframes c2{0%,26%{opacity:0}29%,45%{opacity:1}48%,100%{opacity:0}}
+@keyframes c3{0%,46%{opacity:0}49%,59%{opacity:1}62%,100%{opacity:0}}
+@keyframes c4{0%,61%{opacity:0}64%,93%{opacity:1}96%,100%{opacity:0}}
+@keyframes full{0%,16%,30%,100%{transform:scale(1)}20%,26%{transform:scale(1.22)}}
+@keyframes wait{0%,59%{opacity:1}61%,93%{opacity:0}97%,100%{opacity:1}}
+@keyframes nogpu{0%,46%{opacity:0}49%,59%{opacity:1}62%,100%{opacity:0}}
+@keyframes freed{0%,58%{opacity:0}62%,67%{opacity:1}69%,100%{opacity:0}}
+@keyframes led{50%{opacity:.25}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes flow{to{stroke-dashoffset:-18}}
+@media (prefers-reduced-motion:reduce){.a,.led,.led2,.fan,.flow{animation:none}.c2{display:none}.still{display:inline}}
+</style>
+
+<rect width="960" height="480" rx="20" fill="#0b0f14"/>
+<rect x="1" y="1" width="958" height="478" rx="19" fill="none" stroke="#2a323d" stroke-width="2"/>
+
+<!-- The reduced-motion state has its own caption. -->
+<text x="480" y="52" font-size="32" font-weight="750" letter-spacing="-.5">How RunnerHub <tspan class="mint">chooses a host</tspan></text>
+<g font-size="20">
+<text class="muted a c1" x="480" y="86">The preferred host is full.</text>
+<text class="muted a c2" x="480" y="86">The build goes to the next available host.</text>
+<text class="muted a c3" x="480" y="86">The <tspan class="lilac" font-weight="700">GPU job</tspan> waits for a machine tagged <tspan class="lilac" font-weight="700">gpu</tspan>.</text>
+<text class="muted a c4" x="480" y="86">A slot opens on the GPU host. The waiting job starts.</text>
+<text class="muted still" x="480" y="86">The build runs on the fallback host. The <tspan class="lilac" font-weight="700">GPU job</tspan> waits.</text>
+</g>
+
+<!-- floor shadows -->
+<g fill="#000" opacity=".45"><ellipse cx="174" cy="270" rx="112" ry="10"/><ellipse cx="482" cy="270" rx="108" ry="10"/><ellipse cx="796" cy="270" rx="96" ry="10"/></g>
+
+<!-- preferred host: a four-bay NAS -->
+<g stroke-linejoin="round" stroke-width="2">
+<path d="M86 150L108 130H266L244 150Z" fill="#2b3643" stroke="#56677a"/>
+<path d="M244 150L266 130V244L244 264Z" fill="#161d26" stroke="#56677a"/>
+<rect x="86" y="150" width="158" height="114" rx="6" fill="#1d2631" stroke="#6b7f94"/>
+<g fill="#0e131a" stroke="#3b4654">
+<rect x="96" y="160" width="31" height="78" rx="4"/><rect x="132" y="160" width="31" height="78" rx="4"/><rect x="168" y="160" width="31" height="78" rx="4"/><rect x="204" y="160" width="31" height="78" rx="4"/>
+</g>
+<path d="M103 172h17M139 172h17M175 172h17M211 172h17" stroke="#8f9ba8" stroke-width="4" stroke-linecap="round"/>
+<path d="M104 188v38M112 188v38M120 188v38M140 188v38M148 188v38M156 188v38M176 188v38M184 188v38M192 188v38M212 188v38M220 188v38M228 188v38" stroke="#26303c" stroke-width="3" stroke-linecap="round"/>
+<g fill="#5eead4"><circle class="led" cx="111" cy="251" r="3.5"/><circle class="led2" cx="147" cy="251" r="3.5"/><circle class="led" cx="183" cy="251" r="3.5"/><circle class="led2" cx="219" cy="251" r="3.5"/></g>
+<path d="M251 160v78M258 153v78" stroke="#2f3b49" stroke-width="3" stroke-linecap="round"/>
+</g>
+<g class="a full"><rect x="139" y="127" width="62" height="27" rx="13.5" fill="#2b2209" stroke="#e3b341" stroke-width="2"/><text class="amber" x="170" y="146" font-size="15" font-weight="800" letter-spacing="1">FULL</text></g>
+
+<!-- fallback host: a mini PC -->
+<g stroke-linejoin="round" stroke-width="2">
+<path d="M394 204L430 176H578L542 204Z" fill="#2b3643" stroke="#56677a"/>
+<path d="M542 204L578 176V232L542 264Z" fill="#161d26" stroke="#56677a"/>
+<rect x="394" y="204" width="148" height="60" rx="9" fill="#1d2631" stroke="#6b7f94"/>
+<ellipse cx="486" cy="190" rx="35" ry="8" fill="none" stroke="#5eead4" opacity=".7"/>
+<circle cx="416" cy="234" r="9" fill="#0e131a" stroke="#5eead4"/><circle class="led2" cx="416" cy="234" r="3" fill="#5eead4"/>
+<rect x="442" y="228" width="24" height="12" rx="3" fill="#0e131a" stroke="#56677a"/><rect x="474" y="228" width="24" height="12" rx="3" fill="#0e131a" stroke="#56677a"/><circle cx="519" cy="234" r="5" fill="#0e131a" stroke="#56677a"/>
+<path d="M550 212l20-17M550 224l20-17M550 236l20-17" stroke="#3b4654" stroke-width="3" stroke-linecap="round"/>
+</g>
+
+<!-- GPU host: a tower with a side window and graphics card -->
+<g stroke-linejoin="round" stroke-width="2">
+<path d="M708 128L728 112H878L858 128Z" fill="#352d52" stroke="#7c66c9"/>
+<path d="M858 128L878 112V250L858 266Z" fill="#171328" stroke="#7c66c9"/>
+<rect x="708" y="128" width="150" height="138" rx="7" fill="#201b33" stroke="#9a86de"/>
+<rect x="719" y="139" width="128" height="116" rx="5" fill="#0e0c18" stroke="#4b3f72"/>
+<path d="M730 150h48v22h-48zM788 150v22M796 150v22M804 150v22" fill="#171328" stroke="#4b3f72"/>
+<rect x="727" y="184" width="112" height="56" rx="9" fill="#35295c" stroke="#b9a7f5"/>
+<path d="M734 245h70" stroke="#b9a7f5" stroke-width="4"/>
+<g transform="translate(755 212)"><circle r="22" fill="#151026" stroke="#b9a7f5"/><path class="fan" d="M0 0C-4-8 0-18 9-17C11-9 7-3 0 0C9-1 16 7 11 16C3 14 0 7 0 0C-5 8-16 9-20 1C-14-5-7-4 0 0Z" fill="#b9a7f5"/><circle r="4" fill="#e8e1ff"/></g>
+<g transform="translate(811 212)"><circle r="22" fill="#151026" stroke="#b9a7f5"/><path class="fan" d="M0 0C-4-8 0-18 9-17C11-9 7-3 0 0C9-1 16 7 11 16C3 14 0 7 0 0C-5 8-16 9-20 1C-14-5-7-4 0 0Z" fill="#b9a7f5"/><circle r="4" fill="#e8e1ff"/></g>
+<circle class="led" cx="868" cy="135" r="3.5" fill="#b9a7f5"/>
+</g>
+
+<!-- names -->
+<g font-size="22" font-weight="700">
+<text x="170" y="308">Preferred host</text><text x="480" y="308">Fallback host</text><text x="790" y="308">GPU host</text>
+</g>
+<g font-size="17">
+<text class="muted" x="170" y="334">higher priority</text><text class="muted" x="480" y="334">lower priority</text><text class="lilac" x="790" y="334">tagged <tspan font-weight="800">gpu</tspan></text>
+</g>
+<text class="amber a nogpu" x="480" y="160" font-size="19" font-weight="700">No gpu tag</text>
+
+<!-- worker slots -->
+<g fill="#0e131a" stroke="#3b4654" stroke-width="1.5" stroke-dasharray="5 5">
+<rect x="360" y="362" width="116" height="40" rx="11"/><rect x="484" y="362" width="116" height="40" rx="11"/><rect x="732" y="362" width="116" height="40" rx="11"/>
+</g>
+<text class="lilac a freed" x="790" y="388" font-size="18" font-weight="700">slot free</text>
+<!-- preferred host: both slots taken -->
+<g font-size="17" font-weight="700">
+<g transform="translate(108 382)"><rect x="-58" y="-20" width="116" height="40" rx="11" fill="#10261d" stroke="#34d399" stroke-width="2"/><text class="mint" y="4">busy</text><path class="flow" d="M-42 12H42" stroke="#34d399" stroke-width="3"/></g>
+<g transform="translate(232 382)"><rect x="-58" y="-20" width="116" height="40" rx="11" fill="#10261d" stroke="#34d399" stroke-width="2"/><text class="mint" y="4">busy</text><path class="flow" d="M-42 12H42" stroke="#34d399" stroke-width="3"/></g>
+<!-- GPU host: the job it is running now -->
+<g transform="translate(790 382)"><g class="a occ"><rect x="-58" y="-20" width="116" height="40" rx="11" fill="#b9a7f5"/><text class="plum" y="4">Running</text><g transform="translate(-42 11)"><rect width="84" height="4" rx="2" fill="#6e5aa8" opacity=".45"/><rect class="a occbar" width="84" height="4" rx="2" fill="#2d1f55"/></g></g></g>
+</g>
+
+<!-- queue -->
+<path d="M36 420H924" stroke="#1f2833" stroke-width="1.5"/>
+<text class="muted" x="71" y="452" font-size="15" font-weight="700" letter-spacing="2.5">QUEUE</text>
+<g class="a wait"><text class="lilac" x="663" y="452" font-size="17">waiting</text></g>
+
+<!-- the two jobs -->
+<g font-size="17" font-weight="800">
+<g class="a ord"><rect x="-58" y="-20" width="116" height="40" rx="11" fill="#5eead4"/><text class="ink" y="4">Build</text><g transform="translate(-42 11)"><rect class="a ordbar" width="84" height="4" rx="2" fill="#06261c"/></g></g>
+<g class="a gpu"><rect x="-58" y="-20" width="116" height="40" rx="11" fill="#b9a7f5"/><text class="plum" y="4">GPU job</text></g>
+</g>
+</svg>

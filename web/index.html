@@ -231,6 +231,14 @@
           <button id="logout" class="secondary hidden">Sign out</button>
         </div>
       </div>
+      <div id="connect-all" class="connect-all hidden">
+        <h3 id="connect-all-title">Connect your repositories</h3>
+        <div class="muted small">Each repository gets its own standard runner. After connecting, use "Add test workflow" to check it with a real job.</div>
+        <div class="actions">In your workflows, use <code>runs-on: runnerhub</code><button type="button" class="secondary compact" data-copy-runner-label="runnerhub">Copy runs-on YAML</button></div>
+        <button id="connect-all-button" type="button">Connect all repositories</button>
+        <div id="connect-all-left-out" class="muted small"></div>
+        <ul id="connect-all-results" class="connect-all-results" tabindex="-1" aria-label="Connection results" aria-live="polite"></ul>
+      </div>
       <details class="quickstart" id="repository-quickstart">
         <summary>First runner checklist and smoke workflow</summary>
         <div class="advanced-body">
@@ -334,13 +342,6 @@
         </label>
         <label class="check-row repo-public-toggle"><input id="repo-show-public" type="checkbox" checked> Show public unsupported repositories</label>
       </div>
-      <div id="connect-all" class="connect-all hidden">
-        <h3 id="connect-all-title">Connect your repositories</h3>
-        <div class="muted small">Each repository gets its own standard runner (<code>runs-on: runnerhub</code>). After connecting, use "Add test workflow" to check it with a real job.</div>
-        <button id="connect-all-button" type="button">Connect all repositories</button>
-        <div id="connect-all-left-out" class="muted small"></div>
-        <ul id="connect-all-results" class="connect-all-results" tabindex="-1" aria-label="Connection results" aria-live="polite"></ul>
-      </div>
       <details id="bulk-onboarding" class="advanced-details">
         <summary>Bulk connect selected private repositories</summary>
         <div class="advanced-body">
@@ -439,7 +440,7 @@
           <option value="deleted">Cleaned up</option>
           <option value="busy">Running</option>
           <option value="ready">Ready</option>
-          <option value="cleanup_pending">Cleanup pending</option>
+          <option value="cleanup_pending">Cleaning up</option>
         </select></label>
         <label>Run / job / error <input id="history-search" type="search" autocomplete="off" placeholder="run ID, job, failure"></label>
         <label>Pool <input id="history-pool" list="history-pool-options" autocomplete="off" placeholder="Select or enter pool ID"><datalist id="history-pool-options"></datalist></label>

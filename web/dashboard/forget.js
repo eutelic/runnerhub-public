@@ -110,7 +110,7 @@ function saveVisit(changes){
 function endVisit(){
   saveVisit({id:newVisitID(),ended:true});
   machineBootstrap=machineOperation=null;
-  try{sessionStorage.removeItem(MACHINE_BOOTSTRAP_KEY)}catch{}
+  try{sessionStorage.removeItem(MACHINE_BOOTSTRAP_KEY);sessionStorage.removeItem(CONNECTED_KEY)}catch{}
 }
 // person is who the server named, or '' for nobody.
 function updateVisit(person){

@@ -94,8 +94,8 @@ async function loadHistory(){
         ['Updated',x=>fmtTime(workerTimestamp(x))],
         ['Repository',x=>x.repository||repoName(byPool.get(x.poolId))||'—'],
         ['Class',x=>runnerClass(byPool.get(x.poolId))],
-        ['Job',x=>x.jobName||'startup'],
-        ['State',x=>statePill(workerDisplayState(x)),true],
+        ['Job',workerJobLabel],
+        ['State',x=>x.jobResult?statePill(workerDisplayState(x)):workerStatePill(x),true],
         ['Duration',x=>x.startedAt&&x.completedAt?
           (x.startedAtEstimated?'about ':'')+fmtAgeBetween(x.startedAt,x.completedAt):'—'],
         ['CPU peak',x=>x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—'],

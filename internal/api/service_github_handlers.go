@@ -54,7 +54,10 @@ func (s *Service) githubAuthStatus(w http.ResponseWriter, r *http.Request) {
 		// not the owner cannot add machines.
 		OwnerOnlyEnrollment bool           `json:"ownerOnlyEnrollment,omitempty"`
 		Access              *visitorAccess `json:"access,omitempty"`
-	}{status, (status.Authenticated || access != nil) && s.OwnerOnlyEnrollment, access})
+		// FirstConnect asks the owner's dashboard to connect the repositories
+		// picked while the GitHub App was set up.
+		FirstConnect bool `json:"firstConnect,omitempty"`
+	}{status, (status.Authenticated || access != nil) && s.OwnerOnlyEnrollment, access, s.firstConnectPending(status.Owner)})
 }
 func (s *Service) githubLogin(w http.ResponseWriter, r *http.Request) {
 	if s.GitHubAuth == nil {
@@ -68,7 +71,9 @@ func (s *Service) githubCallback(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, errors.New("github browser authentication is not configured"))
 		return
 	}
-	s.GitHubAuth.Callback(w, r)
+	if s.GitHubAuth.Callback(w, r) {
+		s.installationReturned.Store(true)
+	}
 }
 func (s *Service) githubConfirmOwner(w http.ResponseWriter, r *http.Request) {
 	if s.GitHubAuth == nil {
@@ -96,7 +101,10 @@ func (s *Service) githubSetup(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, errors.New("github browser authentication is not configured"))
 		return
 	}
-	s.GitHubAuth.Setup(w, r)
+	if s.GitHubAuth.Setup(w, r) {
+		// Pools whose App was uninstalled may work again: look right away.
+		s.installationReturned.Store(true)
+	}
 }
 func (s *Service) githubLogout(w http.ResponseWriter, r *http.Request) {
 	if s.GitHubAuth == nil {
