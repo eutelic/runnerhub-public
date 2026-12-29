@@ -84,4 +84,8 @@ func TestSetupSaysRepositoriesConnectBeforeAskingForThem(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "compete for the same jobs") {
 		t.Fatalf("form does not warn: %s", rec.Body)
 	}
+	advice, button, _ := strings.Cut(rec.Body.String(), "Only select repositories")
+	if strings.Contains(advice, "Create GitHub App</button>") || !strings.Contains(button, "Create GitHub App</button>") {
+		t.Fatal("the advice about repositories must come before the button that leaves the page")
+	}
 }

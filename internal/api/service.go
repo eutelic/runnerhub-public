@@ -160,6 +160,7 @@ func (s *Service) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/agent/heartbeat", s.heartbeat)
 	m.HandleFunc("GET /api/v1/agent/commands", s.commands)
 	m.HandleFunc("POST /api/v1/agent/commands/renew", s.renewCommandLease)
+	m.HandleFunc("POST /api/v1/agent/commands/release", s.releaseCommandLease)
 	m.HandleFunc("GET /api/v1/agent/update-status", s.agentUpdateStatus)
 	m.HandleFunc("POST /api/v1/agent/update-result", s.agentUpdateResult)
 	m.HandleFunc("POST /api/v1/agent/update-recovery-start", s.agentUpdateBeginRecovery)

@@ -1,5 +1,52 @@
 # Release notes
 
+## v0.1.2
+
+**Alpha for trusted private repositories.** Waiting jobs start sooner and more reliably, and RunnerHub says why a job is still waiting.
+
+### Jobs that waited for no visible reason
+
+- **Assigned jobs are no longer missed.** If GitHub's message about a job arrived incomplete or not at all, the job could stay queued although everything looked ready. RunnerHub now checks again on its own.
+- **Free capacity is used at once.** When a host came back, a runner died or a slot became free, a waiting job could sit for up to 50 seconds. It now starts within seconds.
+- **A broken host no longer takes every job.** If a host keeps failing to create or start runners, for example because its disk is full, jobs go to your other hosts. RunnerHub tries the host again after a minute. With only one host, jobs wait that minute.
+- **Pools connect faster after a restart or an upgrade**: normally all within seconds, instead of one every 10 seconds. A pool that keeps failing no longer holds up the others.
+- **Restarting an agent no longer delays jobs by up to a minute.** This needs the new version on the control plane and on the agent. After a crash, and on Proxmox and TrueNAS app workers, the wait remains.
+- **Lost workers and silent agents** no longer make a machine look fuller or emptier than it is.
+
+### Finding out what is wrong
+
+- **Why is my job waiting?** Diagnostics and Active runners say it in plain words and name the next step, also when GitHub has accepted a run but not created its jobs yet.
+- **Activity starts with Worker history**, with results and failure reasons first.
+- **Workers that fail before they start** show the reason, such as an expired token or an image that did not download in time.
+- **The runner table works on phones**, and Pools and Compute use plainer names: "Placement domain" is now "Machine group" and "Admission weight" is "Runners per turn". Settings and API names are unchanged.
+
+### Setup
+
+- **`start.sh` recovers** from a full disk or a failed download, and names the next step for common problems, including Podman in place of Docker. Interrupting it no longer leaves a file with secrets behind.
+- **The runner image downloads when the agent starts**, not with the first job. A job that arrives before the download ends still waits for it, and so does the first Docker-mode job, for its Docker image.
+- **Clearer SSH address errors** when you add a machine.
+- **Rewritten first steps** in the self-hosting, Docker and TrueNAS guides, with a way to check the image signatures.
+- **Reserve the owner account.** Set `RUNNERHUB_GITHUB_OWNER` so that only that GitHub account can become the administrator. Recommended if you configure the GitHub App by hand.
+
+### Security
+
+- Requests whose body does not arrive within a minute are closed.
+- The secret parts of signed download links are hidden in more error messages and logs.
+
+### Upgrading from v0.1.1
+
+Follow the [upgrade instructions](SELF_HOSTING.md#upgrading) and keep your `.env`. On TrueNAS, follow [its upgrade steps](../deploy/truenas/README.md#upgrading-runnerhub-itself-to-a-published-release). Upgrade the agents on your other machines too: several fixes for waiting jobs are in the agent.
+
+The new `compose.yaml` passes on one new setting, `RUNNERHUB_GITHUB_OWNER`. It is optional and doesn't change an owner who has already signed in. On TrueNAS, generate the YAML again only if you want to use it.
+
+You can also upgrade straight from v0.1.0. If you use Docker mode, read [what changed there in v0.1.1](#upgrading-from-v010) first.
+
+### Known limits
+
+- After an agent crashes, and on Proxmox and TrueNAS app workers, a job can still wait up to a minute for the next attempt.
+- When GitHub accepts a run but takes minutes to create its jobs, RunnerHub can only tell you so.
+- The [limits of v0.1.0](#known-limits-2) still apply. Docker agents now download the runner image when they start, so the first worker after an image upgrade is less likely to time out.
+
 ## v0.1.1
 
 **Alpha for trusted private repositories.** Setup now takes one command, and workflows that use `sudo` run in Docker mode.
@@ -31,7 +78,7 @@ Upgrade the agents on your other machines too: `sudo` works only with the new ag
 
 ### Known limits
 
-The [limits of v0.1.0](#known-limits-1) still apply.
+The [limits of v0.1.0](#known-limits-2) still apply.
 
 ## v0.1.0
 

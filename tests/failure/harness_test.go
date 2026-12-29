@@ -10,6 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -359,10 +360,13 @@ type machine struct {
 	mu         sync.Mutex
 	containers map[string]*container
 	created    int
+	received   int // create commands, also those that made no container
 	cancel     context.CancelFunc
 	done       chan struct{}
 	// failStarts makes that many containers exit before the runner registers.
 	failStarts int
+	// failCreates makes every create fail, as with a full disk.
+	failCreates bool
 	// stallStarts keeps new containers running without registering a runner.
 	stallStarts bool
 	// holdCreates delays the create result until it is closed, although the
@@ -389,8 +393,13 @@ func (m *machine) Create(ctx context.Context, s provider.WorkerSpec) (provider.W
 	}
 	m.mu.Lock()
 	hold, slow := m.holdCreates, m.slowCreates
+	m.received++
 	m.mu.Unlock()
-	time.Sleep(slow)
+	select {
+	case <-time.After(slow):
+	case <-ctx.Done():
+		return provider.WorkerHandle{}, ctx.Err()
+	}
 	if hold != nil {
 		defer func() {
 			select {
@@ -406,6 +415,9 @@ func (m *machine) Create(ctx context.Context, s provider.WorkerSpec) (provider.W
 		return provider.WorkerHandle{ProviderID: id}, nil
 	}
 	m.created++
+	if m.failCreates {
+		return provider.WorkerHandle{}, errors.New("no space left on device")
+	}
 	c := &container{killed: make(chan struct{})}
 	m.containers[id] = c
 	if m.failStarts > 0 {

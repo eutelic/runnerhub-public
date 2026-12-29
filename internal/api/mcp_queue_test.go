@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/fleet"
 	"github.com/eutelic/runnerhub/internal/githubqueue"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/store"
@@ -171,5 +172,75 @@ func TestMCPWorkerDetailUsesExactIDAndOmitsRawDiagnostics(t *testing.T) {
 	h.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/api/v1/mcp/workers/worker", nil))
 	if resp.Code != http.StatusNotFound {
 		t.Fatalf("partial worker ID matched: %d", resp.Code)
+	}
+}
+
+func TestQueuePickupCapacity(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name              string
+		state             core.HostState
+		cpu               int64
+		busy, maintenance bool
+		want              string
+	}{
+		{"no heartbeat", core.HostOffline, 1000, false, false, "offline"},
+		{"drain", core.HostDraining, 1000, false, false, "draining"},
+		{"too small", core.HostOnline, 500, false, false, "too-large"},
+		{"full", core.HostOnline, 1000, true, false, "full"},
+		{"maintenance", core.HostOnline, 1000, false, true, ""},
+		{"room", core.HostOnline, 1000, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.OpenSQLite(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx := t.Context()
+			pool := core.RunnerPool{ID: "p", Scope: core.GitHubScope{Kind: core.ScopeRepository, Owner: "acme", Repository: "app"}, ScaleSetName: "runnerhub", GitHubInstallationID: 7, Resources: core.Resources{CPUMillis: 1000}, Isolation: core.IsolationContainerTrusted}
+			if err := db.UpsertPool(ctx, pool); err != nil {
+				t.Fatal(err)
+			}
+			host := core.Host{ID: "host", Provider: "docker", State: tc.state, LastSeenAt: now, Capacity: core.Resources{CPUMillis: tc.cpu}}
+			if tc.state == core.HostOffline {
+				host.LastSeenAt = now.Add(-time.Hour)
+			}
+			if err := db.UpsertHost(ctx, host); err != nil {
+				t.Fatal(err)
+			}
+			if tc.busy {
+				if err := db.UpsertWorker(ctx, core.Worker{ID: "w", PoolID: "other", HostID: host.ID, State: core.WorkerBusy, Resources: pool.Resources}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := db.SetMaintenance(ctx, store.MaintenanceState{Paused: tc.maintenance}); err != nil {
+				t.Fatal(err)
+			}
+			svc := &Service{Store: db, GitHub: &queueTestBackend{calls: map[string]int{}}}
+			svc.setScaleSetStatus(pool.ID, "ready", "")
+			server := httptest.NewServer(svc.Handler())
+			defer server.Close()
+			for _, path := range []string{"/api/v1/mcp/live-queue", "/api/v1/pools/health"} {
+				resp, err := server.Client().Get(server.URL + path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				var rows []fleet.Health
+				if strings.Contains(path, "mcp") {
+					var report mcpQueueResponse
+					if err := json.NewDecoder(resp.Body).Decode(&report); err != nil {
+						t.Fatal(err)
+					}
+					rows = append(rows, *report.Repositories[0].Evidence[0].CandidatePools[0].Capacity)
+				} else if err := json.NewDecoder(resp.Body).Decode(&rows); err != nil {
+					t.Fatal(err)
+				}
+				if len(rows) != 1 || rows[0].HostBlocker != tc.want || rows[0].MaintenancePaused != tc.maintenance {
+					t.Errorf("%s: %+v", path, rows)
+				}
+			}
+		})
 	}
 }

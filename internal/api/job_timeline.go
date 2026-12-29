@@ -183,7 +183,7 @@ func buildJobTimelineStages(wk core.Worker, records store.WorkerTimelineRecords)
 		timelineStage("completed", "Worker completion recorded", "worker-record", wk.CompletedAt, ""),
 	)
 	if recordedAt(wk.FailedAt) != nil {
-		stages = append(stages, timelineStage("failed", "Worker failed", "worker-record", wk.FailedAt, ""))
+		stages = append(stages, timelineStage("failed", "Worker failed", "worker-record", wk.FailedAt, startupFailureReason(wk)))
 	}
 	stages = append(stages, commandStages(records.Commands, "delete", "cleanup", "Provider cleanup")...)
 	return stages

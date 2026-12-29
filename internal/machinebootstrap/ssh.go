@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 type Request struct {
@@ -79,7 +81,7 @@ func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string,
 		return core.Host{}, errors.New("updater image must be the official pinned digest")
 	}
 	if req.Address == "" || !safeHost.MatchString(req.Address) {
-		return core.Host{}, errors.New("valid machine address is required")
+		return core.Host{}, errAddressForm
 	}
 	if req.User == "" || !safeUser.MatchString(req.User) {
 		return core.Host{}, errors.New("valid SSH user is required")
@@ -388,20 +390,35 @@ func scanHostKeys(ctx context.Context, address, knownHosts string) ([]string, er
 	return observed, nil
 }
 
+// ErrInvalidAddress is wrapped by the errors that tell the user what to type.
+var ErrInvalidAddress = errors.New("invalid SSH address")
+
+var errAddressForm = publicerr.New("Enter only a host name or IP address, with an optional port, such as nas.local or 192.0.2.10:22. The user name goes in its own field.", ErrInvalidAddress)
+
+// validHostname also keeps an address from being read as an option by the SSH
+// tools. A zone such as %eth0 may follow an IPv6 address.
+var validHostname = regexp.MustCompile(`^[A-Za-z0-9_:][A-Za-z0-9._:%-]*$`)
+
 func splitAddress(value string) (string, string, error) {
-	value = strings.TrimSpace(value)
-	if strings.HasPrefix(value, "[") || strings.Count(value, ":") == 1 {
-		if host, port, err := net.SplitHostPort(value); err == nil {
-			if host == "" || port == "" {
-				return "", "", errors.New("invalid SSH address")
-			}
-			return host, port, nil
+	host, port := strings.TrimSpace(value), "22"
+	if inner, ok := strings.CutPrefix(host, "["); ok && strings.HasSuffix(inner, "]") {
+		host = strings.TrimSuffix(inner, "]")
+	} else if ok || strings.Count(host, ":") == 1 {
+		var err error
+		if host, port, err = net.SplitHostPort(host); err != nil {
+			return "", "", errAddressForm
 		}
 	}
-	if value == "" || strings.ContainsAny(value, " /\\\t\r\n") {
-		return "", "", errors.New("invalid SSH address")
+	if strings.ContainsFunc(host, func(r rune) bool { return r > unicode.MaxASCII && unicode.IsLetter(r) }) {
+		return "", "", publicerr.New("RunnerHub cannot use a host name with letters such as ü. Enter the machine's IP address instead.", ErrInvalidAddress)
 	}
-	return value, "22", nil
+	if !validHostname.MatchString(host) || port == "" || strings.Trim(port, "0123456789") != "" {
+		return "", "", errAddressForm
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", "", publicerr.New("The port must be a number from 1 to 65535, such as nas.local:22.", ErrInvalidAddress)
+	}
+	return host, port, nil
 }
 
 func prepareDockerScript(req Request) string {

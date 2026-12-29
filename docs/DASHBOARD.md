@@ -73,6 +73,15 @@ the keyboard. Free-text columns (`WRAPPED_COLUMNS` in `format.js`) wrap. "Use an
 API token" opens and focuses the token field, and a link to another page moves
 focus to that page's heading.
 
+On phones, Active runners stacks the fields for each runner. The warm runner
+column omits estimated savings that round to zero. Sign-in problems use the
+dashboard’s dark colors even when the browser prefers light pages.
+
+“Runners per turn” is the admission weight when fair scheduling is on. A
+“Machine group” (placement domain) shares one resource budget across agents.
+In CI efficiency, jobs with comparable inputs have a validation identity.
+Avoidable runner time counts only work the analyzer can prove was unnecessary.
+
 ## First-run repository setup
 
 "Connect all" (`repositories.js`) connects a standard repository pool for each
@@ -252,4 +261,5 @@ NODE_PATH=/tmp/runnerhub-browser/node_modules RUNNERHUB_BROWSER_TEST=1 \
 This serves the actual Go bundle and intercepts API responses with deterministic
 fixtures. It checks desktop and 390px navigation, host edits across refresh,
 backend reservation display, worker activity/history, manual queue inspection,
-private globals, and request/timer counts. It does not contact production.
+private globals, and request/timer counts. It does not contact production. CI runs
+it on pull requests that change `web/`.

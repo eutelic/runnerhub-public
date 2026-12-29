@@ -76,58 +76,9 @@ function renderActiveRunners(workers,poolByID,hostByID,progressByWorker){
     ['Runner started',x=>fmtTime(x.createdAt)],
     ['Job started',x=>fmtTime(x.startedAt)],
     ['Age',x=>fmtAge(x.createdAt)]
-  ]));
+  ],{stackOnPhone:true}));
 }
 
-
-function renderWorkers(workers,poolByID){
-  const all=Array.isArray(workers)?workers:[];
-  const terminal=new Set(['deleted','completed','failed']);
-  const active=all.filter(w=>!terminal.has(String(w.state||'').toLowerCase()));
-  const jobs=all.filter(w=>terminal.has(String(w.state||'').toLowerCase())&&(w.jobName||w.jobResult||w.workflowRunId));
-  const failureCutoff=Date.now()-15*60*1000;
-  const freshStartupFailures=all.filter(w=>{
-    if(!w.failureReason||w.jobName||w.jobResult||w.workflowRunId)return false;
-    const t=new Date(workerTimestamp(w)).getTime();
-    return Number.isFinite(t)&&t>=failureCutoff;
-  }).slice(0,2);
-
-  const wanted=new Set();
-  active.slice(0,10).forEach(w=>wanted.add(w.id));
-  jobs.slice(0,8).forEach(w=>wanted.add(w.id));
-  freshStartupFailures.forEach(w=>wanted.add(w.id));
-  const visible=all.filter(w=>wanted.has(w.id)).slice(0,10);
-
-  els.workerSummary.textContent=active.length+' active · '+Math.min(jobs.length,8)+' recent job'+(Math.min(jobs.length,8)===1?'':'s');
-  if(!visible.length){
-    els.workers.innerHTML='<div class="empty">No active or recent runner activity.</div>';
-    return;
-  }
-
-  renderPreservingTableScroll(els.workers,tab(visible,[
-    ['Repository',x=>x.repository||repoName(x)||'—'],
-    ['Class',x=>runnerClass(poolByID?.get(x.poolId))],
-    ['Job',workerJobLabel],
-    ['GitHub',x=>githubRunLink(x,poolByID?.get(x.poolId)),true],
-    ['Result',x=>x.jobResult?statePill(workerDisplayState(x)):workerStatePill(x),true],
-    ['CPU now · total',x=>!terminal.has(String(x.state||'').toLowerCase())?currentUsage(x.usage,'cpu'):'—'],
-    ['CPU peak · total',x=>x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—'],
-    ['CPU peak · / container',x=>{
-      const pool=poolByID?.get(x.poolId);
-      const envelope=Number(x.usage?.peakEnvelopeCpuMillis||x.usage?.peakEnvelopeCPUMillis||0);
-      return envelope?usageCPU(envelope):(x.reservedResources?.cpuMillis===x.resources?.cpuMillis&&x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—');
-    }],
-    ['RAM peak · total',x=>x.usage?.samples?usageRAM(x.usage.peakMemoryBytes):'—'],
-    ['RAM peak · / container',x=>{
-      const pool=poolByID?.get(x.poolId);
-      const envelope=Number(x.usage?.peakEnvelopeMemoryBytes||0);
-      return envelope?usageRAM(envelope):(x.reservedResources?.memoryBytes===x.resources?.memoryBytes&&x.usage?.samples?usageRAM(x.usage.peakMemoryBytes):'—');
-    }],
-    ['Limit / host reserve',x=>allocatedCPUText(x,poolByID?.get(x.poolId))+' / '+allocatedRAMText(x,poolByID?.get(x.poolId))],
-    ['Updated',x=>fmtTime(workerTimestamp(x))],
-    ['Failure',x=>x.failureReason||'']
-  ])+'<div class="muted small workers-note">On aggregate-capable Docker hosts, publisher/DinD CPU and RAM are one total logical-worker budget shared by the runner, DinD daemon, and nested containers. Hosts that cannot prove aggregate cgroup enforcement keep the conservative two-envelope reservation and are excluded from DinD autosizing. Historical and deleted records remain available in Diagnostics.</div>');
-}
 
 async function reconcileFinishedGitHubWorker(button){
   const workerID=button.dataset.workerReconcile;

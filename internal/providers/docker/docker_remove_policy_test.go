@@ -11,7 +11,8 @@ import (
 // Every Docker container removal in the provider and cgroup capability probe must include -v.
 // DinD images declare /var/lib/docker as an anonymous volume; omitting -v
 // during startup rollback leaves build data behind even when the worker
-// never successfully starts.
+// never successfully starts. They also need -f, except in
+// removeUnstartedContainer, which must not remove a container that runs.
 func TestDockerRemoveCallsAlwaysReclaimAnonymousVolumes(t *testing.T) {
 	fset := token.NewFileSet()
 	for _, source := range []string{"docker.go", "cgroup.go", "cgroup_budget.go"} {
@@ -20,7 +21,11 @@ func TestDockerRemoveCallsAlwaysReclaimAnonymousVolumes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		function := ""
 		ast.Inspect(file, func(n ast.Node) bool {
+			if decl, ok := n.(*ast.FuncDecl); ok {
+				function = decl.Name.Name
+			}
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
@@ -63,8 +68,8 @@ func TestDockerRemoveCallsAlwaysReclaimAnonymousVolumes(t *testing.T) {
 					hasVolumes = true
 				}
 			}
-			if !hasForce || !hasVolumes {
-				t.Errorf("%s: Docker rm must use -f -v (force=%t, removeAnonymousVolumes=%t)", fset.Position(call.Pos()), hasForce, hasVolumes)
+			if wantForce := function != "removeUnstartedContainer"; hasForce != wantForce || !hasVolumes {
+				t.Errorf("%s: Docker rm must use -v (%t) and -f (%t, want %t)", fset.Position(call.Pos()), hasVolumes, hasForce, wantForce)
 			}
 			return true
 		})

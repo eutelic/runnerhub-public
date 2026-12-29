@@ -458,3 +458,25 @@ func TestAcceptedGitHubPermissionsHeaderIsSafeAndBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestQueuedJobsIncludeWaitingOnRequest(t *testing.T) {
+	var statuses []string
+	m, r := queuedJobsTestManager(t, true, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		statuses = append(statuses, req.URL.Query().Get("status"))
+		return queueResponse(req, 200, `{"total_count":0,"workflow_runs":[]}`), nil
+	}))
+	r.URL.RawQuery = "includeWaiting=true"
+	if _, err := m.QueuedJobs(r, "eutelic/private"); err != nil || strings.Join(statuses, ",") != "queued,in_progress,waiting,pending" {
+		t.Fatalf("statuses %v: %v", statuses, err)
+	}
+}
+
+func TestQueueInstallationSuspensionVisible(t *testing.T) {
+	m, gh, _ := grantManager(t)
+	gh.set("/user/installations", `{"installations":[{"id":7,"suspended_at":"2026-12-01T00:00:00Z","account":{"login":"acme"}}]}`)
+	items, err := m.AccessibleInstallations(ownerRequest(m, http.MethodGet, ""))
+	encoded, _ := json.Marshal(items)
+	if err != nil || !strings.Contains(string(encoded), `"suspended":true`) {
+		t.Fatalf("installations %s: %v", encoded, err)
+	}
+}

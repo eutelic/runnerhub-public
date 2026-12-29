@@ -41,6 +41,8 @@ agent enrollment and `--run --local` for GitHub dispatch and worker pickup.
 
 ## First run
 
+Building this checkout with `up` requires Docker Buildx. Check it with `docker buildx version` or install `docker-buildx-plugin` from Docker's package repository. Running published images with `up --images` skips the build.
+
 ```bash
 bash scripts/dev-instance.sh init
 ```

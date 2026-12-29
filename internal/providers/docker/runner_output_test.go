@@ -55,3 +55,47 @@ func TestLongJobOutputIsNoRefusal(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectExplainsRegistrationFailureWithoutSavingOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, output, exit, want string
+	}{
+		{"expired", "The registration token has expired.", "1", "registration token expired"},
+		{"clean exit", "An error occurred: The registration token is expired.", "0", "registration token expired"},
+		{"jit expired", "JIT token expired", "0", "registration token expired"},
+		{"invalid configuration", "An error occurred: Invalid JIT configuration.", "1", "runner configuration"},
+		{"not configured", "An error occurred: Not configured. Run config.sh to configure the runner.", "0", "runner configuration"},
+		{"socket", "RunnerHub DinD readiness failed in runner process", "1", "Docker-in-Docker"},
+		{"other token", "A package token expired.", "0", ""},
+		{"job text", "Running job: build\nThe registration token has expired.", "0", ""},
+		{"registered", "Listening for Jobs\nThe registration token has expired.", "0", ""},
+		{"incomplete", strings.Repeat("x", provider.MaxRunnerOutput) + "The registration token has expired.", "0", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{fn: func(_ string, a ...string) (string, error) {
+				switch joined := strings.Join(a, " "); {
+				case strings.HasPrefix(joined, "inspect runner123 --format"):
+					return `{"Running":false,"ExitCode":` + tc.exit + `,"Status":"exited"}`, nil
+				case strings.HasPrefix(joined, "logs "):
+					return "private-output\n" + tc.output, nil
+				}
+				return "", nil
+			}}
+			p, err := newWithRunner(Config{StateDir: t.TempDir()}, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st, err := p.Inspect(t.Context(), provider.WorkerHandle{ProviderID: "runner123"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				if st.State != core.WorkerCompleted {
+					t.Errorf("unexpected state %+v", st)
+				}
+			} else if st.State != core.WorkerFailed || !strings.Contains(st.SafeDetail, tc.want) || !strings.Contains(st.SafeDetail, "Check") || strings.Contains(st.SafeDetail, "private-output") || st.Diagnostics != "" {
+				t.Errorf("state=%+v, want a fixed reason containing %q and next step", st, tc.want)
+			}
+		})
+	}
+}

@@ -25,8 +25,11 @@ type Decision struct {
 }
 
 type CapacitySummary struct {
-	CompatibleHosts  int `json:"compatibleHosts"`
-	PlacementDomains int `json:"placementDomains"`
+	// ResourceBlocker distinguishes an oversized request from temporary
+	// reservations. It describes placement only and never changes admission.
+	ResourceBlocker  string `json:"-"`
+	CompatibleHosts  int    `json:"compatibleHosts"`
+	PlacementDomains int    `json:"placementDomains"`
 	PoolWorkerCounts
 	Requested core.Resources `json:"requested"`
 	Capacity  core.Resources `json:"capacity"`
@@ -42,11 +45,11 @@ type CapacitySummary struct {
 type Scheduler struct{ Store store.Store }
 
 func (s Scheduler) SelectHost(ctx context.Context, pool core.RunnerPool) (Decision, error) {
-	snapshot, err := s.snapshot(ctx)
+	hosts, workers, err := s.Store.PlacementSnapshot(ctx)
 	if err != nil {
 		return Decision{}, err
 	}
-	choices, err := snapshot.rank(pool)
+	choices, err := newPlacementSnapshot(hosts, workers).rank(pool)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -56,29 +59,13 @@ func (s Scheduler) SelectHost(ctx context.Context, pool core.RunnerPool) (Decisi
 // SelectFreshHost is SelectHost with the same heartbeat-freshness gate that
 // SelectAdmissionHost applies, for admission paths with fairness disabled.
 func (s Scheduler) SelectFreshHost(ctx context.Context, pool core.RunnerPool, now time.Time) (Decision, error) {
-	snapshot, err := s.snapshot(ctx)
-	if err != nil {
-		return Decision{}, err
-	}
-	choices, err := snapshot.withFreshHosts(now).rank(pool)
-	if err != nil {
-		return Decision{}, err
-	}
-	return choices[0], nil
+	return s.SelectAdmissionHost(ctx, pool, nil, false, now)
 }
 
 type placementSnapshot struct {
 	hosts   []core.Host
 	domains map[string]HostAccounting
 	active  map[string]int
-}
-
-func (s Scheduler) snapshot(ctx context.Context) (placementSnapshot, error) {
-	hosts, workers, err := s.Store.PlacementSnapshot(ctx)
-	if err != nil {
-		return placementSnapshot{}, err
-	}
-	return newPlacementSnapshot(hosts, workers), nil
 }
 
 func newPlacementSnapshot(hosts []core.Host, workers []core.Worker) placementSnapshot {
@@ -209,6 +196,7 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 	}
 
 	var capacityReasons []string
+	var fitsEmpty, fitsAfterWork bool
 	type eligibleDomain struct {
 		HostAccounting
 		slots       int
@@ -235,6 +223,11 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 		}
 		capacity := d.capacityFor(req)
 		slots := resourceFitCount(capacity, d.Reserved, req)
+		if slots == 0 && !fitsAfterWork {
+			// Finishing active work leaves lost-worker reservations in place.
+			fitsAfterWork = resourceFitCount(capacity, d.quarantined, req) > 0
+			fitsEmpty = fitsEmpty || resourceFitCount(capacity, core.Resources{}, req) > 0
+		}
 		if !d.initialized || slots > d.slots {
 			d.slots = slots
 			d.reason = resourceExhaustionReason(capacity, d.Reserved, req)
@@ -303,6 +296,14 @@ func SummarizeCapacity(pool core.RunnerPool, hosts []core.Host, workers []core.W
 	case summary.AdditionalWorkers == 0:
 		summary.Bottleneck = "host_resources"
 		summary.Reason = strings.Join(capacityReasons, "; ")
+		switch {
+		case fitsAfterWork:
+			summary.ResourceBlocker = "full"
+		case fitsEmpty:
+			summary.ResourceBlocker = "lost-worker"
+		case len(capacityReasons) > 0:
+			summary.ResourceBlocker = "too-large"
+		}
 	case pool.MaxConcurrency > 0 && pool.MaxConcurrency-summary.ActiveWorkers <= summary.AdditionalWorkers:
 		summary.Bottleneck = "pool_concurrency"
 		summary.Reason = fmt.Sprintf("pool max concurrency %d is the next scaling limit", pool.MaxConcurrency)
@@ -443,10 +444,19 @@ func schedulableHost(h core.Host) bool {
 	return enabledHost(h) && h.Unavailable == nil
 }
 
-// heldRunnerReason applies only where the host supplies the runner.
-func heldRunnerReason(h core.Host, pool core.RunnerPool) string {
-	if core.RunnerImage(pool.Isolation, pool.Image) != "" {
+// RunnerStartRetryReason says why a host briefly gets no new workers of a pool
+// whose runners there kept failing to start.
+func RunnerStartRetryReason(h core.Host, pool core.RunnerPool) string {
+	retry, ok := h.RunnerStartRetries[core.NewRunnerStartKey(pool.ID, pool.Isolation, pool.Image)]
+	if !ok {
 		return ""
+	}
+	return "Runners keep failing to start. RunnerHub tries again after " + retry.UTC().Format("15:04:05 UTC") + ". If this continues, see the Failure column under Activity."
+}
+
+func heldRunnerReason(h core.Host, pool core.RunnerPool) string {
+	if reason := RunnerStartRetryReason(h, pool); reason != "" || core.RunnerImage(pool.Isolation, pool.Image) != "" {
+		return reason
 	}
 	return h.HeldRunners[pool.Isolation]
 }

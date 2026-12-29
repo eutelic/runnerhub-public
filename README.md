@@ -24,15 +24,13 @@
 
 ## Install
 
-You need a 64-bit Linux machine (Intel, AMD or Arm) with Docker, its Compose plugin and `openssl`. Download the bundle from the [latest release](https://github.com/eutelic/runnerhub-public/releases/latest), unpack it, and run:
+On a 64-bit Linux machine (Intel, AMD or Arm), use Docker Engine 24+ running as a system service, the Compose plugin with `up --wait` and `openssl`. The agent uses the host's Docker socket, which gives it the same power as root on that machine. Rootless Docker and Podman aren't supported.
 
-```bash
-bash start.sh
-```
+1. Download `runnerhub-selfhost-vX.Y.Z.tar.gz` and `runnerhub-selfhost-SHA256SUMS` from the [latest release](https://github.com/eutelic/runnerhub-public/releases/latest). [Verify and unpack the bundle](docs/SELF_HOSTING.md#1-download-the-release-bundle).
+2. In the unpacked folder, run `bash start.sh` for local access. For a remote machine, [choose how you'll reach the dashboard](docs/SELF_HOSTING.md#2-start-runnerhub) before the first start.
+3. Open the private setup link it prints. Create your own GitHub App and choose the private repositories it can access. No webhook or public port is needed.
 
-Open the link it prints. RunnerHub creates a GitHub App that belongs to you, and you choose which private repositories may use it. There's no webhook to set up and no port to open to the internet.
-
-The [self-hosting guide](docs/SELF_HOSTING.md) covers remote access, updates and more machines. For a NAS, follow the [TrueNAS SCALE guide](deploy/truenas/README.md). To build from a checkout, use the [source quickstart](docs/QUICKSTART.md).
+For TrueNAS SCALE, follow the [Custom App guide](deploy/truenas/README.md). To build from a checkout, use the [source quickstart](docs/QUICKSTART.md).
 
 ## Is it a good fit?
 
@@ -47,11 +45,15 @@ The [self-hosting guide](docs/SELF_HOSTING.md) covers remote access, updates and
 
 [Zoomies](https://github.com/eyupio/zoomies) is the closest alternative, and also runs without Kubernetes. The main differences: RunnerHub installs on TrueNAS SCALE, and it learns about jobs through GitHub's runner scale sets. Zoomies uses webhooks, with slower polling as a fallback.
 
+[Runpool](https://github.com/rhobuild/runpool) also uses scale sets and starts a fresh runner for each job. It covers a single Docker host, is set up with a configuration file and has no dashboard. Each of its jobs runs privileged with its own Docker daemon, which RunnerHub does only in Docker mode.
+
 **Will your workflow run?** Checkout, language setup, caches, artifacts and matrices work as they are. `sudo`, service containers and `docker build` need Docker mode, and some tools that GitHub preinstalls are missing. [See the full table](docs/SELF_HOSTING.md#will-my-workflow-run).
 
 ## Run your first job
 
-For an existing job, set `runs-on: runnerhub`. Here's a minimal workflow you can run by hand.
+In **Repositories**, wait for **Listener ready** (if it doesn't appear, [connect the repository](docs/SELF_HOSTING.md#5-sign-in-and-connect-a-repository)) and click **Add test workflow**. Review the file on GitHub, commit it to the default branch, then run it from **Actions**. Check **Activity → Worker history** in RunnerHub for the result. If the job stays queued, [check why it's waiting](docs/DIAGNOSTICS.md#inspect-a-specific-queued-github-actions-job).
+
+For an existing job, set `runs-on: runnerhub`. Or save this minimal example as `.github/workflows/runnerhub-test.yml` on the default branch.
 
 ```yaml
 name: First RunnerHub job
@@ -66,7 +68,7 @@ jobs:
       - run: echo "Running on $RUNNER_NAME"
 ```
 
-The listener connects out to GitHub. You don't need a public webhook endpoint. The control plane keeps the GitHub App key and sends a short-lived, single-runner configuration to the worker. [Follow a job step by step](https://eutelic.github.io/runnerhub-public/#lifecycle) or [watch the lifecycle animation](docs/assets/job-lifecycle.svg).
+The listener connects out to GitHub. The control plane keeps the GitHub App key and sends a short-lived, single-runner configuration to the worker. [Follow a job step by step](https://eutelic.github.io/runnerhub-public/#lifecycle) or [watch the lifecycle animation](docs/assets/job-lifecycle.svg).
 
 <a name="implemented"></a>
 <details>
@@ -114,39 +116,11 @@ An ordinary build can move to a second machine when your preferred host fills up
 
 This keeps ordinary workflows portable while still supporting explicit lanes for specialized hardware or Docker-heavy release jobs.
 
-## Fastest local Docker install
+## More installation options
 
-Follow [Self-hosting RunnerHub](docs/SELF_HOSTING.md). It uses published images, so nothing is built, and the dashboard creates the GitHub App for you.
-
-### Build from a checkout instead
-
-This path builds the images, which needs the Docker buildx plugin (check with `docker buildx version`), and a GitHub App you create by hand. The control plane listens on `127.0.0.1:8080`, so port 8080 must be free. The default single-host setup keeps the control API on loopback and uses an outbound scale-set listener for automatic job demand:
-
-```bash
-bash scripts/init-docker-env.sh
-# Fill in the GitHub App ID, Client ID, slug, installation ID, PEM path, and repository URL in deploy/docker/.env.
-bash scripts/start-docker.sh
-```
-
-The initializer generates independent enrollment, agent, admin and constrained scale-set credentials and writes the local `.env` with mode `0600`. The start script builds the control plane and Docker agent, waits for enrollment, creates a repository-scoped pool, starts the scale-set listener, and does not report success until GitHub authentication/message-session setup completes. Use the configured scale-set name (default `runnerhub`) directly in `runs-on`.
-
-No inbound GitHub webhook or public RunnerHub listener is required for this default path. The default Actions runner is an immutable digest-pinned image; RunnerHub refreshes that exact identity rather than following a moving tag. Runner image upgrades are explicit release changes gated by a real JIT acceptance run. The `.env`, private keys, and RunnerHub database are excluded by `.gitignore`. See the [alpha quickstart](docs/QUICKSTART.md) for GitHub App permissions and the first workflow.
-
-## Image-based Docker / TrueNAS install
-
-RunnerHub publishes six runtime images to GHCR: `runnerhub-control`, `runnerhub-agent`, `runnerhub-bootstrap`, `runnerhub-scaleset`, `runnerhub-deployer`, and `runnerhub-agent-updater`. Only images with changed inputs are rebuilt; unchanged verified digests are carried forward under the new commit tag. `latest` advances only after the complete image set is validated.
-
-The normal image-based deployment is repository-independent. On `github.com`, you can leave the GitHub App environment variables unset and start the stack with `RUNNERHUB_PUBLIC_URL`, `RUNNERHUB_GITHUB_APP_DIR` (preset to `/github-app` in `deploy/docker/compose.release.yaml`), and an admin API key (`RUNNERHUB_API_KEYS` directly, or derived by `control-entrypoint.sh` from `RUNNERHUB_ADMIN_KEY` + `RUNNERHUB_SCALESET_KEY`), then create the GitHub App from the dashboard via **Connect GitHub** (`/setup/github-app` manifest flow). Alternatively, configure the GitHub App client ID, client secret, App slug, private key and RunnerHub public URL via environment variables. This stack works with `github.com` only; see [what works with GitHub Enterprise Server](docs/QUICKSTART.md#github-enterprise-server). Open the dashboard, sign in with GitHub, install/manage the App, select repositories, and click **Connect**. The dynamic scale-set manager starts or stops repository listeners as connected pools change; no Compose edit or restart is needed.
-
-For TrueNAS SCALE 24.10+, follow [deploy/truenas/README.md](deploy/truenas/README.md). The recommended path is:
-
-<p align="center">
-  <img src="docs/assets/truenas-install.svg" width="900" alt="Ten steps: create a GitHub App, run preflight-host.sh, check-images.sh and prepare-compose.sh, install via YAML in TrueNAS Apps, run verify.sh, sign in with GitHub in the dashboard, pick repositories, connect, then run a real runs-on: runnerhub smoke job.">
-</p>
-
-The TrueNAS stack stores control, agent and secret state in explicit datasets and generates RunnerHub's internal enrollment/API credentials on first boot. A fresh installation is considered healthy with zero connected repositories. The post-install verifier checks GitHub browser-auth configuration, API authorization, Docker-host registration, persistence, scale-set-manager health, stale workers, and orphan DinD sidecars.
-
-The Docker agent intentionally mounts the host Docker socket and must be treated as trusted/root-equivalent infrastructure. Workflow containers never receive that host socket. The default `container-trusted` pool therefore does not support Docker container actions/service containers. Repositories that need those GitHub features can explicitly opt into `container-dind`, which gives each worker a private Docker daemon but uses a privileged sidecar and remains trusted-workload-only. See [docs/providers/docker.md](docs/providers/docker.md) and [docs/SECURITY.md](docs/SECURITY.md).
+- [Self-hosting](docs/SELF_HOSTING.md) covers adding machines, backups and upgrades.
+- [Docker jobs](docs/SELF_HOSTING.md#jobs-that-need-docker) use a privileged Docker daemon per worker. Only enable them for workflows you trust. Workers never receive the host Docker socket.
+- [GitHub Enterprise Server](docs/QUICKSTART.md#github-enterprise-server) requires a different setup. The release bundle and TrueNAS stack use github.com.
 
 ## RunnerHub MCP
 
@@ -157,6 +131,9 @@ RunnerHub includes a small stdio MCP server for fleet status, diagnostics, worke
 Read the [contribution guide](docs/CONTRIBUTING.md) to build from the public source, report a bug or suggest a change.
 
 To try changes in a separate, disposable RunnerHub install with its own GitHub App, use the [dev instance](docs/DEV_INSTANCE.md).
+
+<details>
+<summary>Run tests and start individual services from source</summary>
 
 CI and production container builds use **Go 1.26.12** for the core module and **Go 1.27.5** for the nested `scaleset/` module. The `scaleset/` module is tested separately against GitHub's standalone scale-set client.
 
@@ -182,7 +159,7 @@ The listener defaults to `127.0.0.1:8080`. For a non-loopback listener, configur
 
 ## Enroll a Docker host agent from source
 
-First launch:
+Use the same enrollment token as the control plane. Replace the example URL with its reachable address. For the local setup above, use `http://127.0.0.1:8080`.
 
 ```bash
 export RUNNERHUB_CONTROL_PLANE_URL='https://runnerhub.example.com'
@@ -198,9 +175,11 @@ Heartbeats continue while the agent creates or deletes workers. If a heartbeat r
 
 No production runner ports are published by default and the host Docker socket is not mounted into workflow job containers.
 
+</details>
+
 ## Support
 
-If RunnerHub helps you, [star the project](https://github.com/eutelic/runnerhub-public) or [report a problem](https://github.com/eutelic/runnerhub-public/issues). See [Contributing](docs/CONTRIBUTING.md) for what to include. Please [report security issues privately](docs/SECURITY.md#reporting-a-vulnerability).
+If RunnerHub helps you, [star the project](https://github.com/eutelic/runnerhub-public), [ask a question](https://github.com/eutelic/runnerhub-public/discussions) or [report a problem](https://github.com/eutelic/runnerhub-public/issues). See [Contributing](docs/CONTRIBUTING.md) for what to include. Please [report security issues privately](docs/SECURITY.md#reporting-a-vulnerability).
 
 The [media kit](docs/MEDIA.md) includes downloadable GIFs, a static preview and the editable diagrams.
 

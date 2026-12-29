@@ -76,6 +76,10 @@ smoke and migration/rollback acceptance before production reliance.
 
 ## Lifecycle behavior
 
+In managed mode, each GitHub App installation starts one listener per configuration check (normally every 10 seconds). As soon as that listener is ready, the next pool starts, so after a restart all pools normally connect within seconds. A pool whose listener failed waits for a configuration check instead. Pools that connect and then fail get one quick first try each. After that, one failed pool tries again per check. Each start begins with the pool after the last one tried. A pool that keeps failing therefore cannot take all the turns. While a pool waits, its status says "waiting for its turn to connect to GitHub". If the pools ahead of it fail, the wait is up to about 10 seconds for each of them: about 90 seconds behind 10 pools that keep failing, or 8 minutes behind 49. A listener still waits for its retry deadline, GitHub rate limits and release of the previous session. The rotation was tested with simulated failures, not live GitHub.
+
+If GitHub rate limits a job count check, the listener logs the rate limit and retries automatically. No restart is needed.
+
 The adapter restores active RunnerHub workers after listener restart and clamps its configured maximum to the RunnerHub pool's `maxConcurrency` value. Completed jobs remove the corresponding in-memory scale-set worker entry, while RunnerHub independently reconciles provider cleanup.
 
 Before every desired-runner-count decision, the adapter re-reads active workers from RunnerHub. This drops locally cached runners that have already failed or been cleaned up and recovers active workers that were not present in the listener's local map. A provider failure before GitHub assigns a job therefore cannot permanently consume the listener's local capacity count.

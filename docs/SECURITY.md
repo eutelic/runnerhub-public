@@ -170,6 +170,10 @@ Before the first sign-in after an upgrade, the owner is still matched by login. 
 
 If you go back to a RunnerHub version from before `github-owner-id` existed, it matches the owner by login again and ignores that file. It also can't read grants that carry `createdById`, so only the owner can sign in, and no grant can be added, until you remove that field from `github-access-grants.json` or delete the file. Remove grants you don't want before removing the field: without it, the old version matches every grant by the owner's login. Delete `github-owner-id` as well when you roll back: if it is still there at the next upgrade, grants without `createdById` stay inactive.
 
+## Unfinished requests
+
+A client has one minute to send a request to the control plane or the TrueNAS deployer. After that RunnerHub ends the request. Over HTTP/1.1 it also closes the connection, so a client that never finishes cannot keep it open. This includes requests without a credential. If RunnerHub was still reading a JSON request, it answers with status `408` and asks to try again. An authenticated upload to the cache API may take longer.
+
 ## Docker privilege boundary
 
 The trusted Docker host agent mounts `/var/run/docker.sock` because it creates and removes ephemeral workers. The agent is therefore root-equivalent trusted infrastructure. The host socket is never mounted directly into workflow runner containers.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -73,6 +74,34 @@ func TestServerFleetAlertsRequireSustainedEvidenceAndPersistResolution(t *testin
 	}
 	if alert.State != "resolved" || !alert.ResolvedAt.Equal(now.Add(13*time.Minute)) {
 		t.Fatalf("resolved alert=%+v", alert)
+	}
+}
+
+// After a restart, listeners start one at a time and the others report that
+// they wait for their turn. That is neither an outage nor a recovery.
+func TestListenersWaitingForTheirTurnAreNotAnOutage(t *testing.T) {
+	now := time.Now().UTC()
+	pools := []core.RunnerPool{{ID: "a", GitHubInstallationID: 1}, {ID: "b", GitHubInstallationID: 1}}
+	for _, tc := range []struct {
+		name    string
+		a, b    string
+		age     time.Duration
+		outage  bool
+		unknown bool
+	}{
+		{"first one starts, second waits", "starting", "pending", 0, false, true},
+		{"first one fails, second waits", "backing_off", "pending", 0, false, true},
+		{"both failed", "backing_off", "backing_off", 0, true, false},
+		{"listener process never reported", "pending", "pending", 3 * time.Minute, true, true},
+		{"one is ready", "ready", "pending", 0, false, false},
+	} {
+		at := now.Add(-tc.age)
+		statuses := []scaleSetStatusResponse{{PoolID: "a", State: tc.a, UpdatedAt: at}, {PoolID: "b", State: tc.b, UpdatedAt: at}}
+		outage := slices.ContainsFunc(detectListenerFleetAlerts(pools, statuses, now), func(c fleetAlertCandidate) bool { return c.ID == listenerIncidentID })
+		unknown := listenerAlertSignalUnknown(store.FleetAlert{Cause: "no_ready_listeners"}, pools, statuses, false, now)
+		if outage != tc.outage || unknown != tc.unknown {
+			t.Errorf("%s: outage=%v unknown=%v, want %v and %v", tc.name, outage, unknown, tc.outage, tc.unknown)
+		}
 	}
 }
 

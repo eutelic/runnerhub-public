@@ -29,11 +29,11 @@ const admissionAge = 10 * time.Minute
 // limits and placement ranking as SelectHost. Callers serialize this check
 // with worker creation. The calculation makes no persistent reservations.
 func (s Scheduler) SelectAdmissionHost(ctx context.Context, pool core.RunnerPool, demand map[string]AdmissionDemand, requireDemand bool, now time.Time) (Decision, error) {
-	snapshot, err := s.snapshot(ctx)
+	hosts, workers, err := s.Store.PlacementSnapshot(ctx)
 	if err != nil {
 		return Decision{}, err
 	}
-	snapshot = snapshot.withFreshHosts(now)
+	snapshot := freshPlacementSnapshot(hosts, workers, now)
 	choices, err := snapshot.rank(pool)
 	if err != nil {
 		return Decision{}, err
@@ -56,17 +56,22 @@ func (s Scheduler) SelectAdmissionHost(ctx context.Context, pool core.RunnerPool
 	return snapshot.selectFairHost(pool, choices, pools, demand, waitingSince, now)
 }
 
-func (snapshot placementSnapshot) withFreshHosts(now time.Time) placementSnapshot {
-	// Match the listener's existing capacity advertisement freshness gate.
-	// Keep the full domain ledger, including reservations on stale aliases.
-	snapshot.hosts = slices.Clone(snapshot.hosts)
-	for i := range snapshot.hosts {
-		host := &snapshot.hosts[i]
-		if host.State == core.HostOnline && now.Sub(host.LastSeenAt) >= time.Minute {
+// HostsWithFreshCapacity keeps every agent for worker and merge accounting,
+// but only recent heartbeats supply capacity and CPU readings. Apply this
+// before computing shared domain limits, including for the listener.
+func HostsWithFreshCapacity(hosts []core.Host, now time.Time) []core.Host {
+	hosts = slices.Clone(hosts)
+	for i := range hosts {
+		host := &hosts[i]
+		if host.State == core.HostOnline && (host.LastSeenAt.IsZero() || now.Sub(host.LastSeenAt) >= time.Minute) {
 			host.State = core.HostOffline
 		}
 	}
-	return snapshot
+	return hosts
+}
+
+func freshPlacementSnapshot(hosts []core.Host, workers []core.Worker, now time.Time) placementSnapshot {
+	return newPlacementSnapshot(HostsWithFreshCapacity(hosts, now), workers)
 }
 
 func (s placementSnapshot) needsWorker(pool core.RunnerPool, demand AdmissionDemand) bool {
@@ -127,7 +132,14 @@ olderPools:
 		empty := remaining
 		empty.domains = maps.Clone(remaining.domains)
 		for key, domain := range empty.domains {
-			domain.Reserved = core.Resources{}
+			// Draining running workers cannot clear lost resources. Holding
+			// their neighbours' capacity could block smaller jobs indefinitely.
+			domain.Reserved = domain.quarantined
+			if domain.CPUOvercommitState == CPUOvercommitSaturated {
+				// The same workers cause the saturation, so overcommit
+				// returns once they finish. Keep earlier claims subtracted.
+				domain.EffectiveCPUMillis += scaleCPU(domain.machineCPUMillis, domain.CPUOvercommitPercent) - domain.machineCPUMillis
+			}
 			empty.domains[key] = domain
 		}
 		fits, err = empty.rank(other)
@@ -204,6 +216,7 @@ func (s placementSnapshot) hold(pool core.RunnerPool, host core.Host) {
 // placement domains. Reservations are ignored when determining overlap so an
 // already full domain can still be freed for a waiting pool.
 func WarmBlockedReason(pool core.RunnerPool, pools []core.RunnerPool, hosts []core.Host, workers []core.Worker, demand map[string]AdmissionDemand, now time.Time) string {
+	hosts = HostsWithFreshCapacity(hosts, now)
 	_, domains := placementAccounting(hosts, nil)
 	eligible := make(map[string]bool)
 	draining := make(map[string]bool)
@@ -222,14 +235,13 @@ func WarmBlockedReason(pool core.RunnerPool, pools []core.RunnerPool, hosts []co
 			}
 			continue
 		}
-		if host.LastSeenAt.After(now.Add(-time.Minute)) &&
-			HostRejectionReasonWithCapacity(host, pool, core.Resources{}, domains[key].Capacity) == "" {
+		if HostRejectionReasonWithCapacity(host, pool, core.Resources{}, domains[key].Capacity) == "" {
 			eligible[key] = true
 		}
 	}
 	for key := range eligible {
 		if draining[key] {
-			return "A shared placement domain has a draining host"
+			return "A machine group this pool uses has a draining host"
 		}
 	}
 
@@ -248,9 +260,8 @@ func WarmBlockedReason(pool core.RunnerPool, pools []core.RunnerPool, hosts []co
 		}
 		for _, host := range hosts {
 			key := PlacementDomainKey(host)
-			if eligible[key] && host.LastSeenAt.After(now.Add(-time.Minute)) &&
-				HostRejectionReasonWithCapacity(host, other, core.Resources{}, domains[key].Capacity) == "" {
-				return "Another runner pool is waiting for admission on a shared placement domain"
+			if eligible[key] && HostRejectionReasonWithCapacity(host, other, core.Resources{}, domains[key].Capacity) == "" {
+				return "Another runner pool is waiting for room on the same machine group"
 			}
 		}
 	}

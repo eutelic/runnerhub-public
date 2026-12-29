@@ -275,7 +275,7 @@ func TestProxySignInUsesPublicURL(t *testing.T) {
 	const publicURL = "http://runnerhub.example"
 	t.Setenv("RUNNERHUB_TRUST_OIDC_HEADERS", "true")
 	t.Setenv("RUNNERHUB_OIDC_PROXY_UNIX_SOCKET", "/unused.sock")
-	if m := newGitHubBrowserAuth("client", "", "app", publicURL, "", "", false, nil); m != nil {
+	if m := newGitHubBrowserAuth("client", "", "app", publicURL, "", "", "", false, nil); m != nil {
 		t.Fatal("GitHub sign-in is on without a client secret")
 	}
 	registry, err := mcpaccess.New(filepath.Join(t.TempDir(), "mcp_access.json"))
@@ -321,7 +321,7 @@ func TestPublicURLWorksWithAnyPort(t *testing.T) {
 	} {
 		t.Setenv("RUNNERHUB_GITHUB_AUTH_STATE_DIR", t.TempDir())
 		publicURL := publicURLFrom(func(string) string { return raw })
-		browser := newGitHubBrowserAuth("client", "secret", "app", publicURL, "", "", false, nil)
+		browser := newGitHubBrowserAuth("client", "secret", "app", publicURL, "", "", "", false, nil)
 		browser.SetAdminAuthorizer(func(string) bool { return true })
 		login := httptest.NewRecorder()
 		browser.BeginLogin(login, httptest.NewRequest("GET", "/auth/github/login", nil))

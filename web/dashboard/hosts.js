@@ -30,7 +30,7 @@ function hostCPUOvercommitText(host){
   const percent=Number(accounting?.cpuOvercommitPercent||100);
   const own=Number(host?.cpuOvercommitPercent||100);
   const busy=Number.isFinite(host?.cpuBusyPercent)?' · Machine CPU use: '+host.cpuBusyPercent+'%':'';
-  if(percent<=100)return (own>100?' · CPU overcommit '+own/100+'× has no effect: another agent in this placement domain is set to 1×':'')+busy;
+  if(percent<=100)return (own>100?' · CPU overcommit '+own/100+'× has no effect: another agent in this machine group is set to 1×':'')+busy;
   const state={
     active:'active',
     saturated:'paused: the machine is busy, so new jobs are limited to physical CPU',
@@ -455,19 +455,19 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       : '';
     const sharedMachine=h.sharedMachine;
     const sharedMachineNote=sharedMachine?.mismatched&&state!=='archived'
-      ? '<div class="resource-note warn" role="status"><strong>Likely same physical machine, separate placement domains</strong>: '+
+      ? '<div class="resource-note warn" role="status"><strong>One machine may be counted twice</strong>: '+
         esc((sharedMachine.hostNames||[]).join(', '))+' have matching agent-reported machine fingerprints ('+esc((sharedMachine.sources||[]).join(', '))+
         ') but use '+esc((sharedMachine.placementDomainKeys||[]).join(', '))+'. If they share hardware, its capacity is counted more than once. '+
-        'Agents report this evidence; verify before grouping. Nothing changes until an admin applies a shared domain. '+
+        'Agents report this evidence; verify before grouping. Nothing changes until an admin groups the agents. '+
         '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':shared-machine" data-host-shared-machine="'+esc(sharedMachine.id)+'" data-host-shared-machine-domain="'+
-        esc(sharedMachine.suggestedPlacementDomainId||'')+'">Use one placement domain</button></div>'
+        esc(sharedMachine.suggestedPlacementDomainId||'')+'">Group these agents</button></div>'
       : '';
     const sharedCapacityNote=!sharedMachine&&sharedCapacityCandidates.has(h.id)
       ? '<div class="host-identity-note"><strong>Possibly the same machine as '+esc(sharedCapacityCandidates.get(h.id).map(o=>o.name||o.id).join(', '))+
-        '</strong>: a different provider agent reports the same CPU, RAM and GPUs and about the same disk, but uses another placement domain ('+
+        '</strong>: a different provider agent reports the same CPU, RAM and GPUs and about the same disk, but uses another machine group ('+
         esc([h,...sharedCapacityCandidates.get(h.id)].map(placementDomain).join(', '))+'). If they share hardware, RunnerHub can reserve it more than once. '+
-        'To fix that, enter the same Placement domain under Capacity and scheduling settings on each of them. '+
-        'Do not do this for separate machines: RunnerHub would then use only one machine\'s capacity. To hide this note for separate machines, give each its own Placement domain.</div>'
+        'To fix that, enter the same Machine group under Capacity and scheduling settings on each of them. '+
+        'Do not do this for separate machines: RunnerHub would then use only one machine\'s capacity. To hide this note for separate machines, give each its own Machine group.</div>'
       : '';
     const offlineNote=state==='offline'&&h.sleepState!=='sleeping'
       ? '<div class="host-identity-note">Offline cause is not confirmed by heartbeat data. Check agent logs or use Repair / re-enroll.</div>'
@@ -519,7 +519,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       (h.enrolledBy?' · Enrolled by '+esc(h.enrolledBy):'')+
       (h.renewedBy?' · Credential renewed by '+esc(h.renewedBy):'')+
       ' · ID <code title="'+esc(h.id)+'">'+esc(h.id)+'</code></div>'+
-      (h.placementDomainId?'<div class="host-identity-note">Shared physical placement domain <code>'+esc(h.placementDomainId)+'</code>; reservations shown here include every agent in that domain.</div>':'')+
+      (h.placementDomainId?'<div class="host-identity-note">Machine group <code>'+esc(h.placementDomainId)+'</code>; reservations shown here include every agent in that group.</div>':'')+
       '<div class="host-meta">Workers: '+(used?.busy??'unknown')+' busy / '+(used?.active??'unknown')+' active · Agent revision: '+
       '<code title="'+esc(version)+'">'+esc(version?version.slice(0,8):'unknown')+'</code></div>'+
       (h.schedulingDisabled&&state!=='archived'?'<div class="host-identity-note">New runners will not be assigned here. Existing running workers are not stopped.</div>':'')+
@@ -527,7 +527,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       (managedNote&&state!=='archived'?'<div class="host-identity-note">'+esc(managedNote)+'</div>':'')+
       sameNameNote+sharedMachineNote+sharedCapacityNote+offlineNote+mergedNote+previousNote+updateNote+updateOperationNote+
       (state==='archived'?'':'<details class="host-settings" data-host-settings="'+esc(h.id)+'"><summary data-focus-key="host:'+esc(h.id)+':settings-summary">Capacity and scheduling settings</summary>'+
-      '<div class="host-resources">'+(h.placementDomainId?'Shared placement-domain resources':'Agent capacity')+' · CPU: '+esc(capacity?.cpuMillis?(used?cpuCores(used.cpu):'unknown')+' / '+cpuCores(capacity.cpuMillis)+' cores':'unknown')+
+      '<div class="host-resources">'+(h.placementDomainId?'Shared machine resources':'Agent capacity')+' · CPU: '+esc(capacity?.cpuMillis?(used?cpuCores(used.cpu):'unknown')+' / '+cpuCores(capacity.cpuMillis)+' cores':'unknown')+
       esc(hostCPUOvercommitText(h))+' · RAM: '+esc(capacity?.memoryBytes?(used?gib(used.ram):'unknown')+' / '+gib(capacity.memoryBytes)+' GiB':'unknown')+
       ' · Disk available: '+esc(capacity?.diskBytes?gib(capacity.diskBytes)+' GiB':'unknown')+
       ' · DinD budget: '+esc(hostDinDBudgetText(h))+
@@ -537,8 +537,8 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
         : '')+
       '<div class="resource-grid"><label>Priority<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':priority-input" data-host-priority-input="'+esc(h.id)+
       '" type="number" min="-1000" max="1000" step="1" value="'+esc(draft?.priority??Number(h.priority||0))+'"></label>'+
-      '<label>Placement domain<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':placement-domain-input" data-host-placement-domain-input="'+esc(h.id)+'" value="'+esc(draft?.placementDomain??h.placementDomainId??'')+'" placeholder="shared-machine-01"></label>'+
-      '<div class="resource-note muted">Use the same operator-chosen ID only for agent identities on the same verified physical machine. Set RUNNERHUB_PLACEMENT_DOMAIN_ID on each agent to keep the domain through re-enrollment; domain IDs never match by hostname automatically.</div>'+
+      '<label>Machine group<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':placement-domain-input" data-host-placement-domain-input="'+esc(h.id)+'" value="'+esc(draft?.placementDomain??h.placementDomainId??'')+'" placeholder="shared-machine-01"></label>'+
+      '<div class="resource-note muted">Use the same group name (placement domain) only for agents on the same physical machine. Set RUNNERHUB_PLACEMENT_DOMAIN_ID on each agent to keep the group through re-enrollment. Hostnames do not group agents automatically.</div>'+
       '<label>Tags<input class="inline-tags" data-focus-key="host:'+esc(h.id)+':tag-input" data-host-tag-input="'+esc(h.id)+'" value="'+
       esc(draft?.tags??hostTagText(h))+'" placeholder="gpu, high-memory"></label></div>'+
       '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':save-tags" data-host-tags="'+esc(h.id)+'">'+
@@ -596,11 +596,11 @@ async function archiveOldHost(button){
 async function assignSharedMachineDomain(button){
   const group=button.dataset.hostSharedMachine;
   const names=(snapshot.hosts||[]).filter(h=>h.sharedMachine?.id===group).map(h=>h.name||h.id);
-  const domain=window.prompt('Assign one placement domain to '+names.join(', ')+
-    '. Continue only if these agents run on the same physical machine; the scheduler will then share its CPU and memory between them. Placement domain ID:',
+  const domain=window.prompt('Assign one machine group to '+names.join(', ')+
+    '. Continue only if these agents run on the same physical machine; the scheduler will then share its CPU and memory between them. Machine group name:',
     button.dataset.hostSharedMachineDomain||'');
   if(domain===null)return;
-  if(!domain.trim())return message('A placement domain ID is required.','error');
+  if(!domain.trim())return message('A machine group name is required.','error');
   // Accepting the displayed suggestion sends no ID so the server chooses a
   // non-colliding one inside its transaction; a typed ID is sent explicitly.
   const typed=domain.trim();
@@ -608,11 +608,11 @@ async function assignSharedMachineDomain(button){
   button.disabled=true;
   try{
     const result=await j('/api/v1/hosts/shared-machines/'+encodeURIComponent(group)+'/placement-domain',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
-    message('Placement domain '+(result?.placementDomainId||typed)+' assigned to '+names.join(', ')+'. Set RUNNERHUB_PLACEMENT_DOMAIN_ID on each agent to keep it across re-enrollment.','success');
+    message('Machine group '+(result?.placementDomainId||typed)+' assigned to '+names.join(', ')+'. Set RUNNERHUB_PLACEMENT_DOMAIN_ID on each agent to keep it across re-enrollment.','success');
     await refresh(true);
   }catch(e){
     // All-or-nothing: on refusal no host changed.
-    message('Placement domain not assigned: '+e.message,'error');
+    message('Machine group not assigned: '+e.message,'error');
     if(e.status===409||e.status===404)await refresh(true);
   }finally{button.disabled=false}
 }

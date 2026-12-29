@@ -1,6 +1,6 @@
 # Docker provider
 
-The Docker provider is the default execution backend for trusted private repositories. It exposes two explicit isolation modes with different compatibility and security tradeoffs.
+For a first install, follow the [self-hosting guide](../SELF_HOSTING.md). The Docker agent needs the host Docker socket, so only run jobs from trusted private repositories. Use `runs-on: runnerhub` for ordinary jobs. For Docker builds, service containers or container actions, [enable a publisher runner](../SELF_HOSTING.md#jobs-that-need-docker).
 
 ## `container-trusted` — default
 
@@ -16,7 +16,9 @@ Because the workflow runner has no Docker daemon, shell, JavaScript, and composi
 
 GitHub self-hosted runners need Docker for Docker container actions, service containers, and containerized jobs. RunnerHub supports those features without mounting the TrueNAS/host Docker socket into workflow jobs by creating a **private Docker-in-Docker sidecar for each worker**.
 
-Enable it only for trusted workflows:
+For the **release bundle**, [enable publisher runners](#publisher-runners) and use `runs-on: runnerhub-publisher`. The standard runner keeps its original isolation.
+
+For the **single-repository source setup** only, set both values in `deploy/docker/.env` before running `bash scripts/start-docker.sh` to give the standard pool Docker access.
 
 ```dotenv
 RUNNERHUB_POOL_ISOLATION=container-dind
@@ -291,13 +293,13 @@ The publisher pool is always created with `container-dind`, a private Docker dae
 
 A registered idle publisher still occupies its full host reservation while it waits for an assignment. The scale-set listener queues excess idle runners for cleanup when GitHub demand and the pool's warm target allow it. It first removes the runner from GitHub, which refuses if the runner has a job, and only then stops the worker. On job completion or provider exit, a terminal worker leaves the pool concurrency count. Its host reservation lasts until the agent confirms provider deletion, including DinD sidecar cleanup. A failed GitHub deregistration is recorded by reconciliation and the provider cleanup can still proceed.
 
-Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support. With Docker Compose, set this in `deploy/docker/.env`:
+Publisher support is intentionally gated twice. The control plane must allow privileged workers and the Docker host must advertise DinD support. For the release bundle, set this in `.env` and run `docker compose up -d` from the bundle folder.
 
 ```dotenv
 RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true
 ```
 
-In the TrueNAS template (`deploy/truenas/compose.yaml`), set `allow-privileged-workers: "true"` under `x-runnerhub-config` instead.
+On TrueNAS, [generate the YAML with privileged workers enabled](../../deploy/truenas/README.md#enable-a-publisher-runner-for-a-repository).
 
 This setting permits creation of publisher pools; it does not make ordinary `runnerhub` workers privileged. Disabling a publisher pool removes it from dynamic scale-set configuration, stops its listener, and leaves the standard repository runner unchanged.
 
@@ -316,7 +318,19 @@ That live fixture complements provider unit tests for host gating, socket non-ex
 
 ## Runner image refresh
 
-Ephemeral Docker workers use `docker run --pull always` by default, but the default runner reference is an **immutable digest pin**. Pulling `always` therefore refreshes the local cache without changing the selected runner identity. RunnerHub release validation advances that digest deliberately only after a real JIT acceptance run succeeds.
+Unless the pull policy is `never`, the Docker agent downloads its pinned runner image in the background at startup if it is missing. This includes upgrades that change the built-in pin. A pool edit alone does not tell the agent to download an image. The agent still checks the pool's image against its allowlist before starting a worker.
+
+The download at startup may take up to 30 minutes, so a slow connection can finish it. The Docker-in-Docker image is not downloaded in advance.
+
+A worker waits for any download of the same pin already in progress. It waits at most eight minutes in total for the runner and Docker-in-Docker images, within the normal ten-minute provisioning window, and then fails. A download that started with the agent continues, so a later worker can use it. If the exact image is already on the host, a worker waits at most 15 seconds for such a download and then uses the local copy.
+
+A timed-out download [pauses new starts for this pool on the host](../DIAGNOSTICS.md#runners-keep-failing-to-start). If workers keep failing because the download does not finish, check the host's connection to the registry. If the connection works, the download may be stuck: restart the RunnerHub agent on that host. Running `docker pull` does not help, because Docker joins it to the stuck download. On a connection below about 2 Mbit/s, the image does not finish within 30 minutes. Once the agent's own download has ended, run `docker pull` for the image there by hand. The agent renews the command lease every 15 seconds. The 30-second timeout for requests to the control plane does not limit a download.
+
+- `always` checks the registry for each worker. If the registry is temporarily unreachable, limits the number of requests or takes more than 15 seconds to answer, the agent can use the **exact same digest** already on the host. With no local copy, it retries the download once after one second. A rejected login, a bad certificate or a missing manifest still fails the worker. With Docker's classic image store, Docker itself accepts a digest that is already on the host without checking the login.
+- `missing` uses the local image first and downloads it only if needed.
+- `never` skips the download. Load the images on the host before starting workers.
+
+The worker and its setup containers use the checked images without another refresh. Mutable tags keep Docker's usual pull behavior. RunnerHub release validation advances the default digest only after a real JIT acceptance run succeeds.
 
 Override the pull behavior only when image lifecycle is managed separately:
 
@@ -332,7 +346,7 @@ Production policy requires a digest-pinned runner image. Do not replace the defa
 
 The Compose stack under `deploy/docker/` starts the RunnerHub control plane, a trusted Docker host agent, and—under the `autoscale` profile—the outbound GitHub scale-set listener.
 
-From the repository root:
+These commands build from a source checkout. For published images, use the [release bundle](../SELF_HOSTING.md#1-download-the-release-bundle). From the repository root, run the initializer.
 
 ```bash
 bash scripts/init-docker-env.sh

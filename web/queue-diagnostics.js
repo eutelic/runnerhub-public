@@ -48,6 +48,7 @@
       higher_priority_reservation: 'An older request from another pool has priority on the available machines.',
       missing_listener: 'The scale-set listener has no recent ready heartbeat. Check its status before retrying.',
       host_unavailable: 'Every compatible host is draining, disabled for scheduling, outside its availability schedule or in a maintenance window. Check the hosts, or wait for a window to open.',
+      runner_start_retry: 'Runners keep failing to start on the matching host. RunnerHub tries again within about a minute. If this continues, see the Failure column under Activity.',
       host_incompatible: 'No recently online host can run this worker even when empty. Check host selectors, isolation and resource requirements.',
     };
     // Jobs that wait for a sleeping host are often not in the listener target.
@@ -101,11 +102,17 @@
           warnings.push('Listener is retrying a RunnerHub control-plane conflict (HTTP 409).');
         } else if (/\b409\b|message session.*conflict/i.test(failure)) {
           warnings.push('Listener is retrying a GitHub message-session conflict. Check for duplicate listener owners or overlapping restarts.');
+        } else if (/^waiting for its turn/i.test(failure) && /\b429\b|rate.limit|\b403\b/i.test(failure)) {
+          warnings.push('GitHub rate limited or refused the listener earlier. It will try again when its turn comes. If this repeats, check the GitHub App permissions.');
         } else if (/\b429\b|rate.limit|\b403\b/i.test(failure)) {
           warnings.push('Listener may be blocked by GitHub API throttling or authorization; inspect the reported status and retry time.');
+        } else if (/^waiting for its turn/i.test(failure)) {
+          warnings.push('The listener failed earlier and will try again when its turn comes. RunnerHub starts one listener at a time.');
         } else {
           warnings.push('Scale-set listener reports backoff; GitHub API throttling or an upstream error may be involved.');
         }
+      } else if (state === 'pending' && /^waiting for its turn/i.test(String(status?.detail || ''))) {
+        warnings.push('The listener is waiting for its turn to connect to GitHub. This normally takes seconds, or up to 10 seconds for each pool ahead of it that fails. No action is needed.');
       } else if (state === 'starting' || state === 'pending') {
         warnings.push('Scale-set listener is initializing; jobs may have to wait.');
       } else if (state === 'disabled') {
@@ -121,6 +128,8 @@
           ? 'Host eligibility: ' + reasons.join('; ')
           : 'Runtime health reports a degraded pool.');
       }
+      const paused = list(health?.hostNotes);
+      if (paused.length) warnings.push('One or more hosts of this pool are paused. ' + paused.join('; '));
       const admission = pool.scaleSetDisabled ? null : admissionSummary(health?.admission, health?.healthy);
       if (admission?.warning) {
         warnings.unshift(admission.warning);
@@ -178,23 +187,23 @@
   function auditRepositories(repositories, pools, statuses, runtime, now = Date.now()) {
     const statusByPool = new Map(list(statuses).map(s => [String(s.poolId), s]));
     const healthByPool = new Map(list(runtime).map(h => [String(h.poolId), h]));
-    const allPools = list(pools).filter(p => p?.scope?.kind === 'repository');
+    const allPools = list(pools);
     return list(repositories).filter(r => typeof r?.fullName === 'string' && r.fullName.includes('/')).map(repo => {
       const name = repo.fullName;
-      const matched = allPools.filter(p =>
-        (String(p.scope.owner) + '/' + String(p.scope.repository)).toLowerCase() === name.toLowerCase());
+      const matched = allPools.filter(p => servesRepository(p, name.toLowerCase()));
       const labels = [...new Set(matched.flatMap(p =>
         [scaleSetName(p), ...list(p.labels)].map(x => String(x || '').trim()).filter(Boolean)))].sort();
-      const standard = matched.find(p => scaleSetName(p).toLowerCase() === 'runnerhub');
+      const standard = matched.find(p => !p.scaleSetDisabled && scaleSetName(p).toLowerCase() === 'runnerhub') ||
+        matched.find(p => scaleSetName(p).toLowerCase() === 'runnerhub');
       let code, explanation;
       if (!repo.private) {
         code = 'public-unsupported';
-        explanation = 'Public repositories are not eligible for trusted RunnerHub worker onboarding.';
+        explanation = 'Trusted runners cannot serve public repositories. Use a GitHub-hosted runner.';
       } else if (!standard) {
         code = 'no-standard-pool';
         explanation = matched.length
           ? 'No standard runnerhub pool. Other labels are configured, but the standard label is unavailable.'
-          : 'No repository-scoped runner pool. Connect this private repository in the dashboard.';
+          : 'No pool covers this repository. Connect this private repository in the dashboard.';
       } else {
         const status = statusByPool.get(String(standard.id));
         const health = healthByPool.get(String(standard.id));
@@ -211,7 +220,7 @@
         } else if (!health.healthy || health.onlineHosts === 0) {
           if (isPoolConcurrencyOnlyExhausted(health)) {
             code = 'ready';
-            explanation = 'Standard listener ready and compatible hosts are online; configured pool concurrency is currently occupied.';
+            explanation = 'The pool is at its concurrency limit. New runners must wait for a free slot.';
           } else {
             code = 'host-ineligible';
             const reasons = list(health.reasons).map(String).filter(Boolean);
@@ -280,67 +289,117 @@
     return {operations,skipped};
   }
 
-  // Classify only the observed job labels and current pool evidence. An
-  // apparently ready pool does not prove GitHub has assigned this queued job.
-  function diagnoseQueuedJob(job, repository, pools, statuses, runtime) {
-    const labels = list(job?.labels).map(String).filter(Boolean);
-    const wanted = labels.filter(x => x.toLowerCase().startsWith('runnerhub'));
-    if(!labels.length) return {code:'labels-unavailable',detail:'GitHub did not expose requested job labels; cannot identify the matching runner pool.'};
-    if(!wanted.length) return {code:'other-runner', detail:'Job does not request a RunnerHub label.'};
-    if(wanted.length !== 1 || labels.length !== 1) {
-      return {code:'unsupported-label-combination',detail:'RunnerHub scale sets require a single matching runs-on label. Requested: '+labels.join(', ')};
+  function servesRepository(pool, repo) {
+    const owner=String(pool.scope?.owner||'').toLowerCase();
+    if(pool.scope?.kind==='repository')return owner+'/'+String(pool.scope.repository).toLowerCase()===repo;
+    return pool.scope?.kind==='organization'&&repo.split('/')[0]===owner&&
+      list(pool.allowedRepositories).some(name=>String(name).trim().toLowerCase()===repo);
+  }
+
+  function installationWarnings(installations, pools) {
+    if(!Array.isArray(installations))return [];
+    const messages=[];
+    for(const app of installations){
+      if(app.suspended)messages.push('The GitHub App is suspended for '+app.account+'. Ask the account owner to resume it in GitHub.');
+      else if(app.permissionsKnown&&!['read','write'].includes(app.actionsPermission)){
+        messages.push('The GitHub App cannot read Actions for '+app.account+'. Approve Actions read access in GitHub to inspect jobs.');
+      }
     }
+    if(list(pools).some(p=>!p.scaleSetDisabled && p.githubInstallationId>0 &&
+        !installations.some(app=>app.id===p.githubInstallationId))){
+      messages.push('Some pools use an installation this login cannot see. Access is unknown. Check that the GitHub App is still installed and includes the repository.');
+    }
+    return messages;
+  }
+
+  // Causes that keep every matching host from starting a runner, even if the
+  // pool still counts runners there as ready or busy.
+  const closedHostSteps = {
+    'runner-start-retry':'Runners keep failing to start on the matching host. RunnerHub tries again within about a minute. If this continues, see the Failure column under Activity.',
+    'no-hosts':'No host is connected yet. Add one under Compute → Hosts.',
+    sleeping:'The matching host is asleep. RunnerHub wakes it only if automatic wake is on. You can also wake it under Compute → Hosts.',
+    offline:'A host that can run this job is offline. Check its agent under Compute → Hosts.',
+    draining:'A compatible host is draining. Check when it can resume under Compute → Hosts.',
+    scheduled:'The matching host is outside its availability schedule or in a maintenance window. Wait for it to open, or change it under Compute → Hosts.',
+    disabled:'The matching host is disabled for scheduling. Enable it under Compute → Hosts.',
+    'cleanup-full':'The matching host has too many lost workers waiting for cleanup. Ask an administrator to follow “Find quarantined workers” in the RunnerHub docs.',
+    'runner-refused':'GitHub refuses this runner version because it is too old. Update RunnerHub or the pool’s runner image. The pool warning above names the version.',
+    incompatible:'No host can run this pool’s jobs. Check the pool’s host requirements and isolation mode.',
+  };
+
+  // GitHub may hold a workflow before it asks for a runner. A local limit
+  // only describes new workers, never the assignment of a particular job.
+  function diagnoseQueuedJob(job, repository, pools, statuses, runtime, workers) {
+    if(job?.status==='waiting'||job?.status==='pending')return {code:'workflow-wait',
+      detail:'GitHub reports “'+job.status+'”. The reason is unknown. Open the run to check approvals, environment rules and concurrency groups.'};
+    if(job?.runnerName)return {code:'assigned',detail:'GitHub already names a runner. Open the job to check its progress.'};
+    const labels=list(job?.labels).map(String).filter(Boolean);
+    if(!labels.length)return {code:'labels-unavailable',detail:'Requested labels are unknown. Check runs-on in the workflow.'};
     const repo=String(repository).toLowerCase();
-    const matchingRepo=list(pools).filter(p=>{
-      if(p?.scaleSetDisabled||!(number(p?.githubInstallationId)>0))return false;
-      const owner=String(p.scope?.owner||'').toLowerCase();
-      if(p.scope?.kind==='repository')return owner+'/'+String(p.scope.repository).toLowerCase()===repo;
-      return p.scope?.kind==='organization'&&repo.split('/')[0]===owner&&
-        list(p.allowedRepositories).some(name=>String(name).trim().toLowerCase()===repo);
-    });
-    if(!matchingRepo.length)return {code:'not-connected',detail:'No enabled RunnerHub pool exists for this repository.'};
-    const matches=matchingRepo.filter(p=>scaleSetName(p).toLowerCase()===wanted[0].toLowerCase());
-    if(!matches.length)return {code:'wrong-label', detail:'Requested '+wanted[0]+' but configured labels are: '+
-      matchingRepo.map(scaleSetName).join(', ')};
-    if(matches.length>1)return {code:'ambiguous-routing',detail:'Multiple pools match this job. Check listener and runner group routing for '+matches.map(p=>p.name||p.id).join(', ')+'.'};
-    const pool=matches[0];
-    const status = list(statuses).find(s => String(s.poolId) === String(pool.id));
-    const health = list(runtime).find(h => String(h.poolId) === String(pool.id));
-    const state = listenerState(pool, status, Date.now());
-    const listenerDetail = String(status?.detail || '');
-    if(state === 'error' || state === 'backing_off') {
-      const jit = /jit|runner registration|registration token|invalid credentials/i.test(listenerDetail);
-      return {code:jit?'jit-failure':'listener-failure', detail:'Listener '+state+(listenerDetail?': '+listenerDetail:'; inspect scale-set logs')};
+    const local=list(pools).filter(p=>servesRepository(p,repo));
+    const matches=p=>labels.every(label=>[scaleSetName(p),...list(p.labels)].some(value=>String(value).toLowerCase()===label.toLowerCase()));
+    const configured=local.filter(matches);
+    const enabled=configured.filter(p=>!p.scaleSetDisabled);
+    if(configured.length&&!enabled.length)return {code:'listener-disabled',detail:'The matching pool is disabled. Check its settings in Repositories.'};
+    if(enabled.length&&!enabled.some(p=>p.githubInstallationId>0))return {code:'installation-missing',detail:'The pool has no GitHub App installation. Reconnect this repository in the dashboard.'};
+    const candidates=enabled.filter(p=>p.githubInstallationId>0);
+    if(!candidates.length){
+      const elsewhere=list(pools).some(p=>!servesRepository(p,repo)&&!p.scaleSetDisabled&&p.githubInstallationId>0&&matches(p));
+      const scope=elsewhere?'A pool matches these labels outside this repository. ':'';
+      // Mixed with other labels, or misspelled, it is a mistake in runs-on.
+      const hosted=labels.length===1&&/^(ubuntu-(latest|slim|\d\d\.\d\d)|(windows|macos)-(latest|\d+))(-[a-z0-9]+)*$/i.test(labels[0])&&labels[0];
+      if(hosted&&!elsewhere)return {code:'github-hosted',detail:'“'+hosted+'” is a GitHub-hosted runner, so RunnerHub is not involved. Check GitHub’s status and your Actions usage limits.'};
+      if(!local.length)return {code:'not-connected',detail:scope+'No pool covers this repository. To use RunnerHub, connect it in the dashboard.'};
+      const names=[...new Set(local.filter(p=>!p.scaleSetDisabled&&p.githubInstallationId>0).flatMap(p=>[scaleSetName(p),...list(p.labels)]))];
+      const step=names.length?'Check runs-on against this repository’s labels ('+names.slice(0,5).join(', ')+(names.length>5?', …':'')+').':'Check the pool settings in Repositories.';
+      return {code:labels.length>1?'unsupported-label-combination':'wrong-label',
+        detail:scope+'No local pool matches '+(labels.length>1?'all these labels. ':'this label. ')+step+' If the job is meant for another runner, RunnerHub is not involved.'};
     }
-    if(state !== 'ready')return {code:'listener-not-ready',detail:'Listener '+(state||'unknown')+'; registration not confirmed.'};
-    // Runtime history is not host capacity. Only the pool-health endpoint
-    // reports current eligible hosts after placement-domain reservations.
-    if(!hasLiveHealth(health)) {
-      return {code:'capacity-unverified',
-        detail:'Listener ready, but live pool eligibility data is unavailable. Runtime history cannot establish current host capacity.'};
+    if(candidates.length>1)return {code:'ambiguous-routing',detail:'Multiple pools match. Check which runner group can use this workflow.'};
+    const pool=candidates[0];
+    const status=list(statuses).find(s=>s.poolId===pool.id);
+    const health=list(runtime).find(h=>h.poolId===pool.id);
+    const state=listenerState(pool,status,Date.now());
+    if(!Array.isArray(statuses))return {code:'listener-not-ready',detail:'The listener status could not be loaded. Refresh and check again.'};
+    if(health?.maintenancePaused)return {code:'maintenance',detail:'Maintenance has paused new runners. Wait for maintenance to finish.'};
+    if(state==='disabled')return {code:'listener-disabled',detail:'The listener is disabled. Check the pool settings in Repositories.'};
+    if((state==='error'||state==='backing_off')&&status.updatedAt&&
+        (!observedTimestamp(status.updatedAt,Date.now())||Date.now()-Date.parse(status.updatedAt)>listenerStatusFreshnessMs)){
+      return {code:'listener-not-ready',detail:'The listener reported a problem earlier and nothing since, so its status is unknown. Check that the listener is running for this pool.'};
     }
-    const {maxConcurrency} = pool;
-    const {activeWorkers} = health;
-    const knownConcurrency = Number.isSafeInteger(maxConcurrency) && maxConcurrency >= 0 &&
-      Number.isSafeInteger(activeWorkers) && activeWorkers >= 0;
-    if(knownConcurrency && maxConcurrency > 0 && activeWorkers >= maxConcurrency) {
-      return {code:'capacity',detail:'Configured pool concurrency limit occupied ('+
-        activeWorkers+'/'+maxConcurrency+').'};
+    if(state==='error'||state==='backing_off'){
+      const failure=String(status?.detail||'');
+      if(/runner group/i.test(failure))return {code:'runner-group',detail:'The listener reported a runner group problem. Check the group’s repository and workflow access on GitHub.'};
+      if(/jit|runner registration|registration token/i.test(failure))return {code:'jit-failure',detail:'The listener reported a registration problem. Check the GitHub App permissions.'};
+      return {code:'listener-failure',detail:state==='backing_off'?'The listener is backing off. Wait for its next retry, then check listener details above.':'The listener reported an error. Check its details above.'};
     }
-    if(!health.healthy || number(health.onlineHosts)===0) {
-      const reasons=list(health.reasons).map(String);
-      const detail=[health.lastFailureReason,...reasons].filter(Boolean).join('; ');
-      const failed=/worker failed|worker failure|startup failure/i.test(detail);
-      const resources=/(?:cpu|ram|memory|disk|gpu).*(?:exhaust|insuff)|(?:exhaust|insuff).*(?:cpu|ram|memory|disk|gpu)/i.test(detail);
-      return {code:failed?'worker-failure':resources?'host-capacity':'no-compatible-host',
-        detail:detail || 'No currently eligible host has confirmed free capacity for this pool.'};
+    if(state!=='ready')return {code:'listener-not-ready',detail:'No recent ready signal. Check that the listener is running for this pool.'};
+    if(!hasLiveHealth(health))return {code:'capacity-unverified',detail:'Host capacity is unknown. Refresh the support bundle.'};
+    const {maxConcurrency}=pool;
+    const {activeWorkers}=health;
+    const knownConcurrency=Number.isSafeInteger(maxConcurrency)&&maxConcurrency>=0&&Number.isSafeInteger(activeWorkers)&&activeWorkers>=0;
+    const wake=health.admission?.waitReason;
+    if(wake==='host_waking')return {code:'host-waking',detail:'A sleeping host is being woken for queued jobs. This can take a few minutes.'};
+    if(wake==='wake_blocked')return {code:'wake-blocked',detail:['A sleeping host could run queued jobs, but RunnerHub cannot wake it now.',health.admission.waitDetail].filter(Boolean).join(' ')};
+    if(Object.hasOwn(closedHostSteps,health.hostBlocker))return {code:health.hostBlocker==='incompatible'?'no-compatible-host':health.hostBlocker,detail:closedHostSteps[health.hostBlocker]};
+    if(health.readyIdleWorkers>0)return {code:'unknown',detail:'A runner is ready. Assignment is unknown. Check runner group access and the job on GitHub.'};
+    if(knownConcurrency&&maxConcurrency>0&&activeWorkers>=maxConcurrency)return {code:'capacity',
+      detail:'The pool is at its limit ('+activeWorkers+'/'+maxConcurrency+'). Wait for a runner to become free.'};
+    if(health.hostBlocker==='too-large')return {code:'too-large',detail:'No compatible online host can fit this runner even when empty. Check the pool’s resource request.'};
+    if(health.hostBlocker==='lost-worker')return {code:'lost-worker',detail:'RunnerHub is holding resources for lost workers. Ask an administrator to check the machine before releasing the reservation.'};
+    if(health.hostBlocker==='full')return {code:'host-capacity',detail:'Compatible hosts have too little room for another runner. Wait for resources to be released.'};
+    if(!health.healthy||health.onlineHosts===0){
+      const resources=list(health.reasons).some(r=>/(cpu|memory|disk|gpu) exhausted/i.test(r));
+      return {code:resources?'host-capacity':'no-compatible-host',detail:'No new slot confirmed. Check host requirements and pool warnings above.'};
     }
-    if(!knownConcurrency) {
-      return {code:'capacity-unverified',
-        detail:'Listener ready, but the active worker count or pool concurrency limit is missing or invalid. Available slots cannot be confirmed.'};
+    if(!knownConcurrency)return {code:'capacity-unverified',detail:'Pool concurrency is unknown. Refresh the support bundle.'};
+    const now=Date.now();
+    if(list(workers).some(w=>w.poolId===pool.id&&!w.jobId&&!w.githubJobId&&!observedTimestamp(w.startedAt,now)&&
+        now-Date.parse(w.failedAt)>=0&&now-Date.parse(w.failedAt)<10*60*1000&&
+        /pull access denied|failed to pull|manifest unknown|runner image was not found|refused the runner image|could not pull the runner image|image registry (is rate limiting|took too long)|could not reach the image registry/i.test(w.failureReason))){
+      return {code:'image-pull',detail:'Pickup is unknown. A recent startup in this pool reported an image pull problem. Check the image name and registry access.'};
     }
-    return {code:'unknown',detail:'Listener ready and '+number(health.onlineHosts)+
-      ' compatible host(s) have free resources according to RunnerHub. GitHub job assignment is not verified; inspect runner-group/label routing and scale-set logs.'};
+    return {code:'unknown',detail:'The listener and a compatible host look ready. Pickup is unknown. Check runner group access for this repository and workflow on GitHub.'};
   }
 
   function lifecycleEvidence(job, repository, workers, now = Date.now()) {
@@ -433,7 +492,7 @@
     return [...rows.values()].sort((a, b) => a.domain < b.domain ? -1 : 1);
   }
 
-  const api = {summarizePlacementDomains, describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
+  const api = {summarizePlacementDomains, describeStuckJobs, describeInfraRetries, summarize, summarizeListenerReadiness, auditRepositories, installationWarnings, planOnboarding, diagnoseQueuedJob, lifecycleEvidence};
   scope.RunnerHubQueueDiagnostics = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

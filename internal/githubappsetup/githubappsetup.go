@@ -196,6 +196,9 @@ type Config struct {
 	// the login GitHub reports as the App's owner there (unless an owner
 	// already exists), so only that account can sign in as owner afterwards.
 	OwnerFile string
+	// Owner is the only GitHub login that may become owner while none is
+	// recorded; see ownerclaim.ConfiguredOwner. Empty adds no restriction.
+	Owner string
 	// OnConfigured runs after credentials are saved, e.g. to restart.
 	OnConfigured func()
 	HTTPClient   *http.Client
@@ -512,6 +515,17 @@ func (m *Manager) callback(w http.ResponseWriter, r *http.Request) {
 		// the user confirms the owner. An organization App needs no such step,
 		// because its owner must match the name chosen at the start.
 		pending.owner = creds.Owner
+		if m.reserved() && !strings.EqualFold(creds.Owner, m.cfg.Owner) {
+			m.page(w, http.StatusForbidden, "This RunnerHub is reserved for another account",
+				`<p>GitHub created the App <strong>`+htmlEscape(creds.Slug)+`</strong> on <strong>@`+htmlEscape(creds.Owner)+`</strong>, but this RunnerHub is reserved for another GitHub account. RunnerHub did not save the App.</p>
+<ol>
+  <li>If the App is on your account, <a href="`+htmlEscape(m.webURL+"/settings/apps")+`">delete it on GitHub</a>.</li>
+  <li>Sign in to GitHub with the right account.</li>
+  <li>Open your setup link again, or <a href="`+SetupPath+`">start again</a> with the admin key.</li>
+</ol>
+<p class="muted">If you run this server and the reserved account is wrong, correct <code>RUNNERHUB_GITHUB_OWNER</code> in its settings and restart RunnerHub.</p>`)
+			return
+		}
 		m.askToConfirm(w, creds, pending)
 		return
 	}
@@ -607,6 +621,9 @@ func (m *Manager) ownerInstructions(pending pendingSetup, claimed bool) string {
 		}
 	}
 	if pending.org != "" {
+		if claimed && m.cfg.Owner != "" {
+			return `sign in with GitHub as @` + htmlEscape(m.cfg.Owner) + ` <strong>from this browser within an hour</strong> and confirm; this RunnerHub is reserved for that account`
+		}
 		if claimed {
 			return `sign in with GitHub <strong>from this browser within an hour</strong>; the first account to sign in from it and confirm becomes RunnerHub's administrator (other browsers cannot claim ownership)`
 		}
@@ -888,7 +905,7 @@ func (m *Manager) page(w http.ResponseWriter, status int, title, body string) {
 	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RunnerHub setup</title><style>
 body{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#1b1f24;background:#fff}
-@media (prefers-color-scheme:dark){body{color:#e6e8eb;background:#14171a}input{background:#1d2126;color:inherit;border-color:#3a4047}}
+@media (prefers-color-scheme:dark){body{color:#e6e8eb;background:#14171a}input{background:#1d2126;color:inherit;border-color:#3a4047}a{color:#6cb0ff}}
 label{display:block;margin:1rem 0;font-weight:600}input{display:block;width:100%;box-sizing:border-box;margin-top:.25rem;padding:.5rem;font:inherit;border:1px solid #c5cbd2;border-radius:6px}
 small,.muted{display:block;font-weight:400;opacity:.75;margin-top:.25rem}button{font:inherit;padding:.6rem 1rem;border:0;border-radius:6px;background:#1f6feb;color:#fff;cursor:pointer}
 .error{color:#cf222e;font-weight:600}code{font-size:.9em}</style></head><body><h1>`+htmlEscape(title)+`</h1>`+body+`</body></html>`)

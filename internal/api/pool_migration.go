@@ -572,7 +572,7 @@ func (s *Service) planDedicatedPool(ctx context.Context, shared core.RunnerPool,
 		plan.edit("enable", before, after, "takes new jobs again with the settings it had"+lowerJobLimit(shared, after))
 	} else {
 		after = newDedicatedPool(shared, repo)
-		plan.edit("create", nil, after, fmt.Sprintf("new dedicated pool with the shared pool's machine, size and network settings and its admission weight of %d", after.AdmissionTurnSize())+lowerJobLimit(shared, after))
+		plan.edit("create", nil, after, fmt.Sprintf("new dedicated pool with the shared pool's machine, size and network settings and its runners per turn (%d)", after.AdmissionTurnSize())+lowerJobLimit(shared, after))
 	}
 	plan.compareSettings(repo, shared, after)
 	plan.confirmRestriction(before, after, pools)
@@ -889,7 +889,7 @@ func (p *poolMigrationPlan) compareSettings(repo string, from, to core.RunnerPoo
 		other = append(other, fmt.Sprintf("warm runner lifetime %d s becomes %d s", from.IdleLifetimeSeconds(), to.IdleLifetimeSeconds()))
 	}
 	if from.AdmissionTurnSize() != to.AdmissionTurnSize() {
-		other = append(other, fmt.Sprintf("admission weight %d becomes %d", from.AdmissionTurnSize(), to.AdmissionTurnSize()))
+		other = append(other, fmt.Sprintf("runners per turn %d becomes %d", from.AdmissionTurnSize(), to.AdmissionTurnSize()))
 	}
 	if from.Image != to.Image {
 		other = append(other, "runner image "+firstNonEmpty(from.Image, "chosen by the host")+" becomes "+firstNonEmpty(to.Image, "chosen by the host"))

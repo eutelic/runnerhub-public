@@ -97,7 +97,7 @@ func (s *Service) previewWarmStatus(pool core.RunnerPool, pools []core.RunnerPoo
 // that is testing it. Placement skips that host anyway.
 func hasAwakeHost(pool core.RunnerPool, hosts []core.Host, now time.Time) bool {
 	return slices.ContainsFunc(hosts, func(host core.Host) bool {
-		host.HeldRunners = nil
+		host.HeldRunners, host.RunnerStartRetries = nil, nil
 		return host.LastSeenAt.After(now.Add(-time.Minute)) && scheduler.HostRejectionReason(host, pool, core.Resources{}) == ""
 	})
 }

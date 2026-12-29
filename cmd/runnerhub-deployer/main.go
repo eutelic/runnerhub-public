@@ -55,13 +55,7 @@ func main() {
 		ManagementKey:    []byte(strings.TrimSpace(string(apiKeyBytes))),
 		ManagedAppsPath:  env("RUNNERHUB_MANAGED_APPS_FILE", "/data/managed-apps.json"),
 	}
-	server := &http.Server{
-		Addr:              env("RUNNERHUB_DEPLOY_HTTP_ADDR", "0.0.0.0:8080"),
-		Handler:           svc.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	server := newServer(env("RUNNERHUB_DEPLOY_HTTP_ADDR", "0.0.0.0:8080"), svc.Handler())
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -90,6 +84,17 @@ func main() {
 	waitCancel()
 	if serveErr != nil && serveErr != http.ErrServerClosed {
 		log.Fatal(serveErr)
+	}
+}
+
+func newServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       time.Minute, // A client could hold a connection for good by never sending its body.
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 }
 

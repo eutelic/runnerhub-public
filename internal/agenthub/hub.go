@@ -1106,6 +1106,13 @@ func (h *Hub) RenewCommandLease(ctx context.Context, hostID, commandID string, a
 	return h.store.RenewCommandLease(ctx, hostID, commandID, attempt, now, now.Add(h.lease))
 }
 
+// ReleaseCommandLease ends a lease now, so that the host's next poll gets the
+// command instead of waiting until the lease runs out.
+func (h *Hub) ReleaseCommandLease(ctx context.Context, hostID, commandID string, attempt int) (bool, error) {
+	now := h.now().UTC()
+	return h.store.RenewCommandLease(ctx, hostID, commandID, attempt, now, now)
+}
+
 func (h *Hub) HandleResult(ctx context.Context, hostID string, r agent.CommandResult) error {
 	if strings.TrimSpace(r.CommandID) == "" {
 		return errors.New("command id required")

@@ -12,6 +12,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
 
@@ -157,6 +158,8 @@ func bootstrapRefusal(err error) string {
 		return "The Android agent is still running on this machine, so setup did not replace it. " + drainAndroidHostFirst
 	case errors.Is(err, machinebootstrap.ErrSetupRunning):
 		return "Another setup is still running on this machine. Wait until it has ended, then run setup again."
+	case errors.Is(err, machinebootstrap.ErrInvalidAddress):
+		return publicerr.Describe(err)
 	}
 	return ""
 }

@@ -186,7 +186,7 @@ function showReadiness(pools, statuses, poolHealth) {
       if(domains.length){
         const resources=document.createElement('details');
         const summary=document.createElement('summary');
-        summary.textContent='Free resources across '+domains.length+' compatible placement domain'+(domains.length===1?'':'s');
+        summary.textContent='Free resources across '+domains.length+' compatible machine group'+(domains.length===1?'':'s');
         resources.append(summary);
         for(const line of domains){
           const row=document.createElement('p');
@@ -279,42 +279,52 @@ function renderQueueTimeline(evidence, workersAvailable) {
   return timeline;
 }
 
-async function inspectQueuedJobs(repository, output, pools, statuses, poolHealth, workers) {
+async function inspectQueuedJobs(repository, output, workers) {
   output.replaceChildren();
   const loading=document.createElement('p');
-  loading.textContent='Inspecting GitHub job labels and live RunnerHub pool status…';
+  loading.textContent='Checking GitHub jobs and runner availability…';
   output.append(loading);
   try {
     const parts=repository.split('/');
     if(parts.length!==2 || !parts.every(part=>/^[A-Za-z0-9_.-]+$/.test(part)))throw new Error('Invalid GitHub repository name.');
-    const path='/api/v1/github/repositories/'+parts.map(encodeURIComponent).join('/')+'/queued-jobs';
-    const report=await request(path);
+    const path='/api/v1/github/repositories/'+parts.map(encodeURIComponent).join('/')+'/queued-jobs?includeWaiting=true';
+    const [report,pools,statuses,health]=await Promise.all([
+      request(path),collect('pools','/api/v1/pools'),collect('listeners','/api/v1/scalesets/status'),
+      collect('poolHealth','/api/v1/pools/health?includeAdmission=true')
+    ]);
     output.replaceChildren();
     const summary=document.createElement('p');
-    summary.textContent='Checked '+report.checkedRuns+' recent queued/in-progress runs. '+
-      (report.truncated?'Results are incomplete because GitHub returned more runs/jobs than the per-request cap. ':'')+
-      'This is a point-in-time snapshot, not proof of job acceptance.';
+    summary.textContent='Checked '+report.checkedRuns+' recent runs.'+
+      (report.truncated?' Some runs or jobs were outside this sample.':'');
     output.append(summary);
-    const relevant=(Array.isArray(report.jobs)?report.jobs:[]).filter(job=>
-      !Array.isArray(job.labels)||!job.labels.length||job.labels.some(label=>String(label).toLowerCase().startsWith('runnerhub')));
-    if(!relevant.length){
+    for(const run of report.delayedRuns||[]){
       const note=document.createElement('p');
-      note.textContent='No pending jobs requesting a RunnerHub label or missing label data were found in the inspected runs.';
+      note.textContent=run.detail+' ';
+      const link=document.createElement('a');
+      link.href='https://github.com/'+repository+'/actions/runs/'+encodeURIComponent(run.runId);
+      link.textContent='Open run on GitHub';
+      note.append(link);
       output.append(note);
-      return;
     }
-    for(const job of relevant){
-      const diagnosis=window.RunnerHubQueueDiagnostics.diagnoseQueuedJob(job,repository,pools,statuses,poolHealth);
+    const jobs=Array.isArray(report.jobs)?report.jobs:[];
+    if(!jobs.length&&!report.delayedRuns?.length){
+      const note=document.createElement('p');
+      note.textContent='No pending jobs found in this sample. Open Actions above to check the run.';
+      output.append(note);
+    }
+    for(const job of jobs){
+      const diagnosis=pools.ok?window.RunnerHubQueueDiagnostics.diagnoseQueuedJob(job,repository,pools.value,statuses.value,health.value,workers.value):
+        {detail:'Pool settings are unknown. Refresh the support bundle.'};
       const card=document.createElement('div');
       card.className='resource-note';
       const name=document.createElement('strong');
       name.textContent=job.name+' · '+job.status;
       const labels=document.createElement('p');
-      labels.textContent='Requested: '+(job.labels?.length?job.labels.join(', '):'labels unavailable')+' · Blocker: '+diagnosis.code;
+      labels.textContent='Requested: '+(job.labels?.length?job.labels.join(', '):'labels unavailable');
       const reason=document.createElement('p');
       reason.textContent=diagnosis.detail;
       const evidence=window.RunnerHubQueueDiagnostics.lifecycleEvidence(job,repository,workers.value);
-      card.append(name,labels,reason);
+      card.append(name,reason,labels);
       if(evidence.jobAgeSeconds!==null){
         const age=document.createElement('p');
         age.textContent='GitHub job age at inspection: '+evidence.jobAgeSeconds+' seconds.';
@@ -339,17 +349,21 @@ async function inspectQueuedJobs(repository, output, pools, statuses, poolHealth
     output.replaceChildren();
     const note=document.createElement('p');
     note.className='error';
-    note.textContent='GitHub job inspection unavailable: '+String(error?.message||error)+
-      '. Verify GitHub Actions read permission and authentication; no queue diagnosis was inferred.';
+    note.textContent='Could not inspect the queue. '+String(error?.message||'Check GitHub App access and try again.');
     output.append(note);
   }
 }
 
-function showRepositoryAudit(repositories, pools, statuses, poolHealth, workers) {
+function showRepositoryAudit(repositories, pools, statuses, poolHealth, installations, workers) {
   const container=document.getElementById('repository-audit');
   if(!container)return;
   container.replaceChildren();
   const note=document.createElement('p');
+  for(const message of window.RunnerHubQueueDiagnostics.installationWarnings(installations.value,pools.value)){
+    const warning=document.createElement('p');
+    warning.textContent=message;
+    container.append(warning);
+  }
   if(!repositories.ok){
     note.textContent='Repository inventory unavailable: sign in with GitHub or check App installation access. Pool readiness above may still be available.';
     container.append(note);
@@ -393,7 +407,7 @@ function showRepositoryAudit(repositories, pools, statuses, poolHealth, workers)
       heading.textContent=entry.name;
     }
     const status=document.createElement('p');
-    status.textContent='Audit status: '+entry.code+' · configured labels: '+
+    status.textContent='Configured labels: '+
       (entry.labels.length?entry.labels.join(', '):'none');
     const detail=document.createElement('p');
     detail.textContent=entry.explanation;
@@ -407,7 +421,7 @@ function showRepositoryAudit(repositories, pools, statuses, poolHealth, workers)
       const result=document.createElement('div');
       button.addEventListener('click',()=>{
         button.disabled=true;
-        inspectQueuedJobs(entry.name,result,pools.value,statuses.value,poolHealth.value,workers)
+        inspectQueuedJobs(entry.name,result,workers)
           .finally(()=>{button.disabled=false});
       });
       article.append(button,result);
@@ -472,7 +486,7 @@ async function buildBundle(){
   statusEl.className='';
   statusEl.textContent='Collecting diagnostics…';
   try{
-    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories,stuckJobs,infraRetries]=await Promise.all([
+    const [auth,hosts,pools,workers,audit,scalesets,runtime,poolHealth,versions,metrics,repositories,installations,stuckJobs,infraRetries]=await Promise.all([
       collect('auth','/auth/github/status'),
       collect('hosts','/api/v1/hosts'),
       collect('pools','/api/v1/pools'),
@@ -484,13 +498,14 @@ async function buildBundle(){
       collect('versions','/api/v1/fleet/versions'),
       collect('metrics','/api/v1/metrics'),
       collect('repositories','/api/v1/github/connected-repositories'),
+      collect('installations','/api/v1/github/installations'),
       collect('stuckJobs','/api/v1/stuck-jobs'),
       collect('infraRetries','/api/v1/infra-retries')
     ]);
     const fullWorkerEvidence=workers.ok?{ok:true,value:workers.value}:workers;
     if(workers.ok)workers.value=sortWorkers(workers.value);
     showReadiness(pools,scalesets,poolHealth);
-    showRepositoryAudit(repositories,pools,scalesets,poolHealth,fullWorkerEvidence);
+    showRepositoryAudit(repositories,pools,scalesets,poolHealth,installations,fullWorkerEvidence);
     showCleanupEvidence(metrics);
     const {describeStuckJobs,describeInfraRetries}=window.RunnerHubQueueDiagnostics;
     showWatchdog('stuck-jobs',describeStuckJobs(stuckJobs?.ok?stuckJobs.value:null));

@@ -40,6 +40,8 @@ type systemdRecoveryRunner struct {
 
 func (r *systemdRecoveryRunner) Run(ctx context.Context, _ string, args ...string) (string, error) {
 	switch args[0] {
+	case "image", "pull":
+		return "", nil
 	case "version":
 		return "28.0.0", nil
 	case "info":

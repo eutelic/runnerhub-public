@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/publicerr"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 )
 
@@ -19,7 +20,7 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	d.DisallowUnknownFields()
 	if err := d.Decode(v); err != nil {
-		problem(w, 400, err)
+		bodyProblem(w, err)
 		return false
 	}
 	var extra any
@@ -27,10 +28,20 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 		if err == nil {
 			err = errors.New("request body must contain exactly one JSON value")
 		}
-		problem(w, 400, err)
+		bodyProblem(w, err)
 		return false
 	}
 	return true
+}
+
+// bodyProblem answers a request whose body could not be read. The server's
+// ReadTimeout cuts off one that does not arrive in time.
+func bodyProblem(w http.ResponseWriter, err error) {
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		problem(w, http.StatusRequestTimeout, publicerr.New("Your request took longer than a minute to arrive. Check your connection and try again.", nil))
+		return
+	}
+	problem(w, http.StatusBadRequest, err)
 }
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

@@ -103,6 +103,12 @@ func (m *Manager) form(w http.ResponseWriter, s formState) {
 	if s.account == accountOrganization {
 		personal, organization = "", " checked"
 	}
+	// This page is shown before the link or key is checked, so it does not name
+	// the account.
+	who := `For a personal App, the GitHub account that creates it becomes RunnerHub's administrator. For an organization App, it is the first account that signs in from this browser after setup and confirms.`
+	if m.reserved() {
+		who = `Only the GitHub account in <code>RUNNERHUB_GITHUB_OWNER</code> can become this RunnerHub's administrator. Sign in to GitHub with that account before you continue.`
+	}
 	// Everything works without JavaScript through the admin key. The script
 	// only takes the token out of the URL fragment, which browsers never send
 	// to a server, and hides fields that do not apply.
@@ -131,7 +137,7 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
     <legend>Where should GitHub create the App?</legend>
     <label class="choice"><input type="radio" name="account" value="`+accountPersonal+`"`+personal+`>My personal account</label>
     <label class="choice"><input type="radio" id="organization" name="account" value="`+accountOrganization+`"`+organization+`>An organization</label>
-    <p class="muted">For a personal App, the GitHub account that creates it becomes RunnerHub's administrator. For an organization App, it is the first account that signs in from this browser after setup and confirms.</p>
+    <p class="muted">`+who+`</p>
     <div id="org-field"><label>Organization name
       <input id="org" name="org" value="`+htmlEscape(s.org)+`" pattern="[A-Za-z0-9\-]{1,39}">
       <small>Only for an organization App.</small>
@@ -140,9 +146,9 @@ pre{overflow-x:auto;padding:.75rem;border:1px solid #8884;border-radius:6px}summ
       <small>Only needed if you want to let everyone in the organization or one of its teams sign in to RunnerHub. You can also add this later on GitHub.</small>
     </label></div>
   </fieldset>
+  <p class="muted">`+connectNotice+`</p>
   <button type="submit">Create GitHub App</button>
 </form>
-<p class="muted">`+connectNotice+`</p>
 <script>
 (function(){
   var get=function(id){return document.getElementById(id)},token=get('setup-token'),org=get('org'),members=get('members');

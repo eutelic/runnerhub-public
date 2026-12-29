@@ -7,9 +7,12 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/provider"
 	"github.com/eutelic/runnerhub/internal/publicerr"
 	"github.com/eutelic/runnerhub/internal/store"
 )
+
+const imagePullTimeoutReason = "an image that the worker needs did not finish downloading in time; check the host's connection to the registry, and restart the RunnerHub agent on the host if the download is stuck"
 
 // agentFailureReasons map what Docker, scripts and the operating system print
 // to a reason with a next step. The first match wins, so a pattern stands
@@ -18,6 +21,9 @@ var agentFailureReasons = []struct {
 	pattern *regexp.Regexp
 	reason  string
 }{
+	// First, because the agent quotes what the registry last answered, and only
+	// this reason pauses the host.
+	{agentText(`image pull: not finished after`), imagePullTimeoutReason},
 	{agentText(`add exactly`), "the DNS server for internet-only workers is on a private network; add exactly its address with port 53 to the pool's egress allowlist, or change RUNNERHUB_EGRESS_DNS on the agent"},
 	{agentText(`could not send the wake packet`), "the agent could not send the wake packet; check the sending host's network connection"},
 	{agentText(`no free address pool|predefined address pools`), "Docker on the host has no free address pool for the worker's network; add default-address-pools to its configuration"},
@@ -39,6 +45,9 @@ var agentFailureReasons = []struct {
 	{agentText(`container name .* is already in use|container is not owned by this worker`), "a container with the worker's name already exists on the host; remove it if RunnerHub does not clean it up"},
 	{agentText(`port is already allocated|address already in use`), "a network port that the worker needs is already in use on the host"},
 	{agentText(`toomanyrequests|rate limit`), "the image registry is rate limiting the host; try again later or sign the host in to the registry"},
+	{agentText(`^Docker-in-Docker image pull:.*(?:pull access denied|\bunauthorized\b|: denied\b)`), "the image registry refused the Docker-in-Docker image; check the agent's image setting and the host's registry sign-in"},
+	{agentText(`^Docker-in-Docker image pull:.*(?:deadline exceeded|awaiting headers|i/o timeout|tls handshake timeout)`), "the Docker-in-Docker image pull took too long. Check the host's connection to the registry"},
+	{agentText(`^Docker-in-Docker image pull:.*(?:manifest unknown|no such image|manifest for |not found)`), "the Docker-in-Docker image was not found. Check the agent's image setting"},
 	{agentText(`manifest unknown|no such image|manifest for `), "the runner image was not found; check the pool's image name and tag"},
 	{agentText(`is not allowlisted`), "the runner image is not on the host's allowlist; allow it on the host or change the pool's image"},
 	// Docker reports an entrypoint without its executable bit as
@@ -48,7 +57,8 @@ var agentFailureReasons = []struct {
 	{agentText(`cgroup|budget container|aggregate|systemd`), "the host could not set up the worker's resource limits; check the host's cgroup and systemd setup"},
 	{agentText(`permission denied|operation not permitted`), "the agent lacks a permission that it needs on the host; check the account it runs as"},
 	{agentText(`certificate signed by unknown authority|unable to get local issuer certificate|self.signed certificate`), "the host does not trust the certificate of a service it needs, such as the image registry; install that service's certificate authority on the host"},
-	{agentText(`(?:image pull|failed to pull|/v2/).*(?:deadline exceeded|awaiting headers)`), "the image registry took too long to answer; check the host's network connection"},
+	{agentText(`(?:image pull|failed to pull|/v2/).*(?:500 internal server error|502 bad gateway|503 service unavailable|504 gateway timeout)`), "the image registry is unavailable. Check the registry if the next worker also fails"},
+	{agentText(`(?:image pull|failed to pull|/v2/).*(?:deadline exceeded|awaiting headers|i/o timeout|tls handshake timeout)`), "the image registry took too long to answer; check the host's network connection"},
 	{agentText(`(?:image pull|failed to pull|/v2/).*(?:` + networkFailure + `)`), "the host could not reach the image registry; check the host's network connection and DNS"},
 	{agentText(`deadline exceeded|signal: killed`), "the step took too long or was stopped on the host; check the host's load and network connection"},
 	{agentText(networkFailure), "the host could not reach a service it needs, such as the image registry; check the host's network connection and DNS"},
@@ -59,7 +69,7 @@ var agentFailureReasons = []struct {
 	{agentText(`\bdind\b|docker-in-docker`), "the Docker-in-Docker sidecar could not be used; check Docker on the host"},
 }
 
-const networkFailure = `no such host|connection refused|i/o timeout|tls handshake|x509:|no route to host|network is unreachable|dial tcp`
+const networkFailure = `no such host|server misbehaving|temporary failure in name resolution|connection refused|i/o timeout|tls handshake|x509:|no route to host|network is unreachable|dial tcp`
 
 func agentText(pattern string) *regexp.Regexp { return regexp.MustCompile(`(?is)` + pattern) }
 
@@ -153,6 +163,12 @@ var agentReasonFrame = regexp.MustCompile(`(?s)^((?:` + regexp.QuoteMeta(core.In
 // redact secrets that they recognise, but quote Docker and script output, which
 // can hold anything. Only known reasons are shown.
 func agentFailureReason(text string) string {
+	return formatAgentFailure(text, true)
+}
+
+// The timeline and MCP omit variable parts such as an image name even for
+// messages the dashboard can otherwise show unchanged.
+func formatAgentFailure(text string, allowVariable bool) string {
 	if text == "" {
 		return ""
 	}
@@ -164,8 +180,10 @@ func agentFailureReason(text string) string {
 	switch {
 	case notSleeping && sleep != text:
 		reason = sleep + agentFailureLogged
-	case frame[2] == "" && isKnownAgentReason(text):
+	case frame[2] == "" && isKnownAgentReason(text) && (allowVariable || !knownAgentReason.MatchString(text)):
 		reason = text
+	case frame[2] == "" && strings.HasPrefix(text, core.ForcedAgentUpdateReasonPrefix):
+		reason = "an administrator forced an agent update while the worker was starting"
 	default:
 		for _, mapped := range agentFailureReasons {
 			if mapped.pattern.MatchString(text) {
@@ -178,10 +196,10 @@ func agentFailureReason(text string) string {
 }
 
 func isKnownAgentReason(text string) bool {
-	if knownAgentReasons[text] {
+	if knownAgentReasons[text] || provider.IsRunnerStartupFailure(text) {
 		return true
 	}
-	// A decision depends on this one: see checkRunnerRefusal.
+	// A decision depends on this one: see checkRunnerStartup.
 	if _, refused := core.DeprecatedRunnerVersion(text); refused {
 		return true
 	}

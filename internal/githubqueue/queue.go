@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // QueuedJob is a bounded, read-only snapshot of a GitHub Actions job.
@@ -23,15 +24,36 @@ type QueuedJob struct {
 	RunnerName string   `json:"runnerName,omitempty"`
 }
 
+type DelayedRun struct {
+	RunID  int64  `json:"runId"`
+	Detail string `json:"detail"`
+}
+
 type QueuedJobsReport struct {
-	Repository  string      `json:"repository"`
-	Jobs        []QueuedJob `json:"jobs"`
-	CheckedRuns int         `json:"checkedRuns"`
-	Truncated   bool        `json:"truncated"`
+	DelayedRuns []DelayedRun `json:"delayedRuns,omitempty"`
+	Repository  string       `json:"repository"`
+	Jobs        []QueuedJob  `json:"jobs"`
+	CheckedRuns int          `json:"checkedRuns"`
+	Truncated   bool         `json:"truncated"`
 }
 
 func AllowsActionsRead(permission string) bool {
 	return strings.EqualFold(permission, "read") || strings.EqualFold(permission, "write")
+}
+
+// runWithoutJobs says why a run that GitHub lists without any jobs waits.
+// createdAt belongs to the original run, so it says nothing about a retry.
+func runWithoutJobs(status, createdAt string, attempt int) string {
+	switch status {
+	case "waiting", "pending":
+		return "GitHub reports this workflow as " + status + " with no jobs. The reason is unknown. Open the run to check approvals, environment rules and concurrency groups."
+	case "queued":
+		created, err := time.Parse(time.RFC3339, createdAt)
+		if attempt == 1 && err == nil && !created.IsZero() && time.Since(created) >= 3*time.Minute {
+			return "GitHub accepted this run but hasn’t created its jobs yet. RunnerHub has nothing to start. Wait a few minutes, then check again."
+		}
+	}
+	return ""
 }
 
 func Read(repository string, runStatuses []string, get func(string, any) error) (QueuedJobsReport, error) {
@@ -46,12 +68,19 @@ func Read(repository string, runStatuses []string, get func(string, any) error) 
 		var runs struct {
 			TotalCount   int `json:"total_count"`
 			WorkflowRuns []struct {
-				ID      int64  `json:"id"`
-				HTMLURL string `json:"html_url"`
+				ID        int64  `json:"id"`
+				HTMLURL   string `json:"html_url"`
+				CreatedAt string `json:"created_at"`
+				Attempt   int    `json:"run_attempt"`
+				Status    string `json:"status"`
 			} `json:"workflow_runs"`
 		}
 		if err := get(base+"/runs?status="+runStatus+"&per_page=5", &runs); err != nil {
 			return report, fmt.Errorf("read %s GitHub Actions runs: %w", runStatus, err)
+		}
+		if len(runs.WorkflowRuns) > 5 {
+			runs.WorkflowRuns = runs.WorkflowRuns[:5]
+			report.Truncated = true
 		}
 		if runs.TotalCount > len(runs.WorkflowRuns) {
 			report.Truncated = true
@@ -63,7 +92,7 @@ func Read(repository string, runStatuses []string, get func(string, any) error) 
 			seen[run.ID] = true
 			report.CheckedRuns++
 			var jobs struct {
-				TotalCount int `json:"total_count"`
+				TotalCount *int `json:"total_count"`
 				Jobs       []struct {
 					ID         int64    `json:"id"`
 					CreatedAt  string   `json:"created_at"`
@@ -77,7 +106,17 @@ func Read(repository string, runStatuses []string, get func(string, any) error) 
 			if err := get(fmt.Sprintf("%s/runs/%d/jobs?per_page=100", base, run.ID), &jobs); err != nil {
 				return report, fmt.Errorf("read GitHub Actions jobs for run %d: %w", run.ID, err)
 			}
-			if jobs.TotalCount > len(jobs.Jobs) {
+			// Require an explicit empty page, not just no queued jobs after filtering.
+			if jobs.TotalCount != nil && *jobs.TotalCount == 0 && jobs.Jobs != nil && len(jobs.Jobs) == 0 && run.Status == runStatus {
+				if detail := runWithoutJobs(run.Status, run.CreatedAt, run.Attempt); detail != "" {
+					report.DelayedRuns = append(report.DelayedRuns, DelayedRun{RunID: run.ID, Detail: detail})
+				}
+			}
+			if len(jobs.Jobs) > 100 {
+				jobs.Jobs = jobs.Jobs[:100]
+				report.Truncated = true
+			}
+			if jobs.TotalCount != nil && *jobs.TotalCount > len(jobs.Jobs) {
 				report.Truncated = true
 			}
 			for _, job := range jobs.Jobs {

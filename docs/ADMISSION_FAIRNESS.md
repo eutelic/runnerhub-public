@@ -36,6 +36,11 @@ demand. They do not earn a turn until upgraded.
   domains or resources outside that claim. The time threshold starts
   protecting the headroom. The worker can run once earlier claims and live
   reservations, including cleanup, release enough resources.
+- [Quarantined resources](HOST_HISTORY_MERGE.md) stay reserved even after
+  other jobs finish. If that leaves too little room for an older job, it
+  won't block smaller jobs on that machine. Once the quarantine clears,
+  the older job is protected again. It keeps its place in line unless the
+  controller has restarted since.
 - Demand expires three minutes after the last report or is withdrawn when
   the listener has no deficit or loses its demand statistics. Wait order is
   rebuilt from fresh reports after a controller restart. The 10-minute wait
@@ -51,9 +56,20 @@ a retry and cleanup of the JIT registration. Pausing maintenance fences both
 preflight and new worker admission.
 
 The 10-second advertised-capacity refresh still reports the per-pool physical
-upper bound. Waiting listeners try again on GitHub deliveries and empty polls.
-While a broker poll is outstanding, a listener with fewer active workers than
-assigned jobs also retries admission every 10 seconds. Each retry checks
+upper bound. On a shared machine only agents that checked in within the last
+minute contribute capacity and CPU readings. Workers on silent agents still
+count against the machine, and its lowest configured overcommit factor still
+applies. Automatic sizing also requires a recent heartbeat from a host that
+can fit the proposed size. These checks were tested with simulated heartbeats,
+without live GitHub jobs or hardware.
+
+Waiting listeners try again on GitHub deliveries and empty polls.
+When capacity rises while every advertised slot has a job, or while there was
+no capacity, the listener interrupts the old poll and immediately advertises
+the new limit. While GitHub reports jobs assigned
+but not running, the listener checks active workers every 10 seconds,
+even during a long poll. If it finds fewer active workers than assigned jobs,
+it retries admission. Each retry checks
 controller ownership, health and admission again. A broker response stops
 the preflight. A JIT registration already underway finishes before the SDK
 handles the response. Warm capacity alone never starts these retries.
@@ -85,7 +101,7 @@ every weight at 1 nothing changes.
 - A pool starts a new turn after its demand is satisfied, withdrawn or expired,
   and after a controller restart.
 
-Set it on the dashboard under **Pools → Admission weight**, or with
+Set it on the dashboard under **Pools → Runners per turn**, or with
 `PATCH /api/v1/pools/{id}/resources` and `{"admissionWeight":3}`. Both need the
 admin role. `POST /api/v1/pools` without the field keeps the stored weight.
 
@@ -224,6 +240,7 @@ matching condition wins.
 | --- | --- |
 | `missing_listener` | The listener lacks a fresh ready heartbeat. |
 | `pool_concurrency` | Active workers occupy the pool limit. |
+| `runner_start_retry` | Runners on a matching host [kept failing to start](DIAGNOSTICS.md#runners-keep-failing-to-start). RunnerHub tries again within about a minute. |
 | `host_unavailable` | A fresh host would fit, but every such host is draining, disabled for scheduling, outside its availability schedule, in a maintenance window or going to sleep. |
 | `host_incompatible` | No fresh, enabled host can fit the worker even on an empty domain. |
 | `eligible_compute_exhausted` | Existing reservations prevent placement on every compatible domain. |

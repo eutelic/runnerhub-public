@@ -2,7 +2,9 @@
 
 RunnerHub runs GitHub Actions jobs on machines you already own. A small control plane picks up job demand from GitHub over an outbound connection and starts a fresh, single-use runner container for each job. The container is removed when the job finishes.
 
-This guide installs RunnerHub on one Linux machine with Docker. That machine runs the control plane and also runs your jobs.
+This guide installs RunnerHub on one Linux machine with Docker. That machine runs the control plane and also runs your jobs. The release bundle works with github.com. For [GitHub Enterprise Server](QUICKSTART.md#github-enterprise-server), use the source setup.
+
+Already installed? [Run a job](#6-run-a-job), [add a machine](#add-another-machine), [upgrade](#upgrading) or [troubleshoot](#troubleshooting).
 
 > **Status: alpha (v0.x).** Supported: private repositories, Docker hosts on Linux, including TrueNAS SCALE 24.10+ with RunnerHub installed as a [Custom App](../deploy/truenas/README.md).
 > Experimental: workers that run as TrueNAS SCALE apps (the `midclt` provider), Firecracker, Proxmox, Android emulator and macOS/Windows process hosts.
@@ -10,7 +12,7 @@ This guide installs RunnerHub on one Linux machine with Docker. That machine run
 
 ## What you need
 
-- A Linux machine (amd64 or arm64) with Docker Engine 24+ and the Docker Compose plugin.
+- A Linux machine (amd64 or arm64) with Docker Engine 24+ running as a system service and a Docker Compose plugin that supports `up --wait`. The agent uses `/var/run/docker.sock`. Rootless Docker and Podman are unsupported, even if the `docker` command points to Podman.
 - `openssl`.
 - A GitHub account or organization that owns the private repositories you want to run jobs for.
 - A URL your browser can use to reach the machine, such as `http://localhost:8080` on the machine itself, or an HTTPS URL behind a reverse proxy.
@@ -19,12 +21,16 @@ RunnerHub does not need any inbound connection from GitHub. No webhooks or publi
 
 ## 1. Download the release bundle
 
-Download `runnerhub-selfhost-<version>.tar.gz` from the [release page](https://github.com/eutelic/runnerhub-public/releases) and unpack it:
+Download the bundle and `runnerhub-selfhost-SHA256SUMS` from the [same release](https://github.com/eutelic/runnerhub-public/releases). In the download folder, replace `v0.1.2` below with your version. Check that the bundle says `OK` before unpacking it:
 
 ```bash
-tar -xzf runnerhub-selfhost-<version>.tar.gz
-cd runnerhub-selfhost-<version>
+version=v0.1.2
+sha256sum -c runnerhub-selfhost-SHA256SUMS &&
+  tar -xzf "runnerhub-selfhost-$version.tar.gz" &&
+  cd "runnerhub-selfhost-$version"
 ```
+
+The checksum detects an incomplete or damaged download. The release has no separate signature for the bundle.
 
 It contains:
 
@@ -36,15 +42,23 @@ It contains:
 | `README.md` | This guide |
 | `LICENSE` | AGPL-3.0-only |
 
-## 2. Start RunnerHub
+The three container images are signed separately. To check them before starting, use [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3 or newer with the same `version` as above. Cosign 2 can't read these signatures and reports `no signatures found`. The images are signed by a workflow in RunnerHub's private development repository, so the address below doesn't open in a browser. If a check fails with Cosign 3, don't start RunnerHub: first compare the version with the release.
 
 ```bash
-bash start.sh
+(
+  signer=eutelic/runnerhub
+  for image in runnerhub-control runnerhub-agent runnerhub-scaleset; do
+    cosign verify \
+      --certificate-identity "https://github.com/$signer/.github/workflows/publish-images.yml@refs/heads/main" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      "ghcr.io/eutelic/$image:$version" || exit 1
+  done
+)
 ```
 
-This generates `.env` with random internal credentials (keep that file private), starts the stack and prints a one-time setup link. It asks for your `sudo` password if it must create `/var/lib/runnerhub`. You can run it again in this folder at any time: it keeps your `.env` and data.
+## 2. Start RunnerHub
 
-RunnerHub then answers at `http://localhost:8080`, only on this machine. Choose another address the first time you start it:
+In the unpacked folder, choose **one** command for the first start. The default is local access at `http://localhost:8080`. The `--url` option only works before `.env` exists.
 
 | You open RunnerHub from | Run |
 | --- | --- |
@@ -53,7 +67,13 @@ RunnerHub then answers at `http://localhost:8080`, only on this machine. Choose 
 | Anywhere, through an HTTPS reverse proxy ([details](#reaching-the-dashboard-from-other-machines)) | `bash start.sh --url https://runnerhub.example.com` |
 | Another machine on a network you fully trust, unencrypted | `bash start.sh --url http://192.168.1.10:8080 --allow-http` |
 
-Nothing else may be using the port. If something is, free the port and run `start.sh` again. For another port from the start, use for example `--url http://localhost:9000`. After the first start, change the address [in `.env`](#use-another-port) instead.
+Nothing else may be using the port. If something is, free the port and run `start.sh` again. To use another local port on the first start, run `bash start.sh --url http://localhost:9000`. After the first start, change the address [in `.env`](#use-another-port) instead.
+
+The script generates `.env` with random internal credentials (keep that file private), starts the stack and prints a one-time setup link. It may ask for your `sudo` password to create `/var/lib/runnerhub`. You can run it again in this folder at any time: it keeps your `.env` and data.
+
+If you stop the download with Ctrl+C, run `bash start.sh` again to continue. If `.env` is a broken link, restore its target before restarting.
+
+If the registry is unreachable and you already have all three images for this version, run `bash start.sh --pull never`. You still need internet access to connect GitHub.
 
 ## 3. Create a GitHub App
 
@@ -61,10 +81,10 @@ Open the setup link, choose your personal account or an organization, and create
 
 GitHub then asks where to install the App. Choose **Only select repositories** and pick the private repositories that should use RunnerHub. Leave out any that another RunnerHub already serves, or the two will compete for the same jobs.
 
-You come back to RunnerHub signed in, or one click away from it, and it connects the repositories you picked. Continue with [step 6](#6-run-a-job).
+Back in RunnerHub, sign in if prompted. If your repository shows **Listener ready**, [run a job](#6-run-a-job). Otherwise check **Repositories** as described in [step 5](#5-sign-in-and-connect-a-repository).
 
 - For a personal App, RunnerHub first asks you to confirm the GitHub account that created it, which becomes RunnerHub's owner. For an organization App, sign in from the same browser within an hour to become owner.
-- RunnerHub connects repositories by itself only once, within an hour of creating the App, and only for the owner. It leaves the choice to you if you gave the App all repositories or picked more than 25: use **Connect all** on the **Repositories** page, or **Connect** next to a single one.
+- RunnerHub connects repositories by itself only once, within an hour of creating the App, and only for the owner. It leaves the choice to you if you gave the App all repositories or picked more than 25: use **Connect all** on the **Repositories** page, or connect one repository as in [step 5](#5-sign-in-and-connect-a-repository).
 - The link works for an hour and until an App is saved. Run `bash start.sh` again for a new one, which replaces the old. Keep it private: whoever opens it first can take over this RunnerHub. With a plain `http://` address, anyone watching the network can read it.
 - Without `start.sh`, start the stack as in [step 4](#4-fill-in-env-and-start) and print the link with `docker compose --env-file .env -f compose.yaml exec control runnerhub-setup-link`. If that command isn't available, open `<RUNNERHUB_PUBLIC_URL>/setup/github-app` and enter the `RUNNERHUB_ADMIN_KEY` value from `.env`.
 
@@ -78,6 +98,7 @@ You can also create the App yourself. On GitHub, go to **Settings → Developer 
 | Callback URL | `<RUNNERHUB_PUBLIC_URL>/auth/github/callback` |
 | Setup URL | `<RUNNERHUB_PUBLIC_URL>/auth/github/setup`, with **Redirect on update** checked |
 | Webhook | Uncheck **Active** |
+| Where can this GitHub App be installed? | **Only on this account**, unless one RunnerHub serves several accounts |
 
 Repository permissions:
 
@@ -115,9 +136,12 @@ RUNNERHUB_PUBLIC_URL=http://localhost:8080
 RUNNERHUB_GITHUB_APP_ID=123456
 RUNNERHUB_GITHUB_APP_CLIENT_ID=Iv23li...
 RUNNERHUB_GITHUB_APP_SLUG=my-runnerhub
+RUNNERHUB_GITHUB_OWNER=my-github-login
 RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=/etc/runnerhub/github-app.pem
 RUNNERHUB_GITHUB_CLIENT_SECRET_FILE=/etc/runnerhub/github-client-secret
 ```
+
+Use your personal GitHub login for `RUNNERHUB_GITHUB_OWNER`. Check that your release's `compose.yaml` passes this setting to `control` before relying on it. With v0.1.1, the first account to sign in can become owner, so keep the dashboard private until you sign in.
 
 Then start the stack:
 
@@ -131,11 +155,11 @@ All three services should report `healthy` within a minute.
 
 ## 5. Sign in and connect a repository
 
-If you used a setup link, the repositories you picked are already connected. Come back here to add more.
+If you used a setup link, check **Repositories** first. Skip any steps you already completed.
 
-1. Open `RUNNERHUB_PUBLIC_URL` and click **Sign in with GitHub**. If you created the App by hand, the first account to sign in becomes the RunnerHub owner.
+1. Open `RUNNERHUB_PUBLIC_URL` and click **Sign in with GitHub**. If you created the App by hand and reserved the owner account, sign in with that account.
 2. Click **Add / manage accounts** and install the App on the private repositories you want.
-3. Back in RunnerHub, click **Connect** next to a repository. It changes from **Starting** to **Ready** once its GitHub listener is up.
+3. In **Repositories**, expand **Connect standard runner** on the repository card and click **Connect runner**. Wait for **Listener ready**.
 
 ### Let other people sign in
 
@@ -169,20 +193,11 @@ RunnerHub stores a GitHub token for each person who signs in. See [Security](SEC
 
 ## 6. Run a job
 
-Add a workflow to the connected repository:
+1. In **Repositories**, click **Add test workflow** on the connected repository. GitHub opens with the file filled in. If the link is missing, use **Copy smoke workflow** and create `.github/workflows/runnerhub-smoke.yml` yourself.
+2. Review the file and commit it to the default branch. On GitHub, open **Actions**, select the workflow and choose **Run workflow**.
+3. In RunnerHub, watch **Active runners** while the job runs. Check **Activity → Worker history** for the result. RunnerHub removes the container when the job finishes.
 
-```yaml
-name: RunnerHub smoke
-on: workflow_dispatch
-jobs:
-  smoke:
-    runs-on: runnerhub
-    steps:
-      - uses: actions/checkout@v6
-      - run: echo "Hello from $(hostname)"
-```
-
-Run it from the **Actions** tab. RunnerHub starts a fresh runner container, runs the job and removes the container afterwards. You can follow each step on the dashboard, which also tells you when a newly connected repository's first job has passed.
+If the job stays queued, [inspect it in Diagnostics](DIAGNOSTICS.md#inspect-a-specific-queued-github-actions-job). For an existing workflow, change the job's runner to `runs-on: runnerhub`.
 
 ### Will my workflow run?
 
@@ -200,7 +215,7 @@ Not having Docker shows up as `failed to connect to the docker API`, and a block
 
 ## Reaching the dashboard from other machines
 
-By default, the dashboard only accepts connections from the machine itself (`RUNNERHUB_HTTP_BIND=127.0.0.1`), on port `8080` (`RUNNERHUB_HTTP_PORT` changes the published port). To use it from elsewhere, put a TLS reverse proxy (Caddy, nginx, Traefik) in front of `127.0.0.1:8080` and set `RUNNERHUB_PUBLIC_URL` to the proxy's HTTPS URL. If you change the URL, update the GitHub App's URLs to match. Only set `RUNNERHUB_HTTP_BIND=0.0.0.0` on a network you fully trust: without a proxy, sign-in cookies travel over plain HTTP. Behind a proxy, also set `RUNNERHUB_TRUSTED_PROXY_CIDRS` to the proxy's address (for example `127.0.0.1`) so rate limits on unauthenticated MCP pairing apply per client rather than to the proxy as a whole (this applies to TCP proxy peers and also enables `X-Forwarded-For` parsing on `RUNNERHUB_OIDC_PROXY_UNIX_SOCKET` when set); see [MCP](MCP.md#pairing-rate-limits-and-reverse-proxies).
+By default, the dashboard only accepts connections from the machine itself (`RUNNERHUB_HTTP_BIND=127.0.0.1`), on port `8080` (`RUNNERHUB_HTTP_PORT` changes the published port). To use it from elsewhere, put a TLS reverse proxy (Caddy, nginx, Traefik) in front of `127.0.0.1:8080` and set `RUNNERHUB_PUBLIC_URL` to the proxy's HTTPS URL. If you change the URL, update the GitHub App's URLs to match. Only set `RUNNERHUB_HTTP_BIND=0.0.0.0` on a network you fully trust: without a proxy, sign-in cookies travel over plain HTTP. Behind a proxy, also set `RUNNERHUB_TRUSTED_PROXY_CIDRS` under `services.control.environment` in `compose.yaml` to the address the proxy's requests come from. For a proxy on this machine that is the gateway of RunnerHub's Docker network, not `127.0.0.1`: `docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' runnerhub_default` prints it. With it, rate limits on unauthenticated MCP pairing apply per client rather than to the proxy as a whole (this applies to TCP proxy peers and also enables `X-Forwarded-For` parsing on `RUNNERHUB_OIDC_PROXY_UNIX_SOCKET` when set); see [MCP](MCP.md#pairing-rate-limits-and-reverse-proxies).
 
 If the dashboard loads but changes fail with "the browser sent it from another web address", RunnerHub can't tell that the request came from its own dashboard. Have the proxy pass on the original host name and port (nginx: `proxy_set_header Host $http_host;`, Apache: `ProxyPreserveHost On`), or set `RUNNERHUB_PUBLIC_URL` to exactly the address you open, without wildcards and with non-ASCII names in their `xn--` form. This happens mainly over plain `http://`, where browsers send less information. The approval buttons on the MCP connections page (`/mcp/connections`) always need the original host name; `RUNNERHUB_PUBLIC_URL` doesn't help there.
 
@@ -208,13 +223,13 @@ If you set up no way to sign in, set `RUNNERHUB_API_KEYS` before you use a proxy
 
 ### Use another port
 
-Set `RUNNERHUB_HTTP_PORT` in `.env` **and** change the port in `RUNNERHUB_PUBLIC_URL` to match, then run `docker compose ... up -d`. The setup link and GitHub sign-in use `RUNNERHUB_PUBLIC_URL`, so changing only the port leaves them pointing at the old one. If you already created the GitHub App, update its URLs too.
+Set `RUNNERHUB_HTTP_PORT` in `.env` **and** change the port in `RUNNERHUB_PUBLIC_URL` to match, then run `docker compose up -d`. The setup link and GitHub sign-in use `RUNNERHUB_PUBLIC_URL`, so changing only the port leaves them pointing at the old one. If you already created the GitHub App, update its URLs too.
 
 ## Add another machine
 
 The bundle runs one agent, on the control plane's machine. Every further Linux machine with Docker runs its own agent, which only makes outbound connections to RunnerHub.
 
-First make RunnerHub reachable from the other machine. Either use an HTTPS reverse proxy as described above, or, **only on a network you fully trust**, set these in `.env` and run `docker compose ... up -d`:
+First make RunnerHub reachable from the other machine. Either use an HTTPS reverse proxy as described above, or, **only on a network you fully trust**, set these in `.env` and run `docker compose up -d`:
 
 ```dotenv
 RUNNERHUB_HTTP_BIND=0.0.0.0
@@ -259,14 +274,17 @@ The token stays visible to anyone who can use Docker on that machine, and lets t
 
 By default, runner containers have no Docker daemon (`container-trusted`). Jobs that use Docker container actions, `services:` or `container:` need Docker-in-Docker:
 
-1. Set `RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true` in `.env`, then run `docker compose ... up -d`.
-2. In the dashboard, set the pool's isolation to `container-dind`.
+1. Set `RUNNERHUB_ALLOW_PRIVILEGED_WORKERS=true` in the bundle's `.env` and run `docker compose up -d` there. On [additional machines](#add-another-machine), enable the same setting on each agent that should run Docker jobs.
+2. In **Repositories**, open **Publisher runner** on the connected repository and click **Enable publisher runner**.
+3. Use `runs-on: runnerhub-publisher` for jobs that need Docker. Jobs using `runs-on: runnerhub` keep the default isolation.
 
-Each job then gets its own privileged Docker daemon, and `sudo` works. Use this only for code you trust: such a job can take over the machine. A pool's jobs also need more room, because on some machines the runner and its Docker daemon each reserve the pool's CPU and memory.
+By default each publisher job reserves 2.5 CPU cores, 8 GiB of memory and 40 GiB of disk. On a smaller machine, lower them on the repository card or the job keeps waiting.
+
+Each publisher job gets its own privileged Docker daemon, and `sudo` works. Only use it for code you trust. Such a job can take over the machine. On some machines the runner and its daemon each reserve the pool's CPU and memory. See [Docker resource budgets](providers/docker.md#aggregate-dind-resource-budgets).
 
 ### Keep a local copy of Docker Hub images
 
-Each of these jobs starts with an empty Docker daemon and downloads its images again. To cache Docker Hub images on this machine, add this to `.env` and run `docker compose ... up -d`:
+Each of these jobs starts with an empty Docker daemon and downloads its images again. To cache Docker Hub images on this machine, add this to `.env` and run `docker compose up -d`:
 
 ```dotenv
 RUNNERHUB_DOCKER_REGISTRY_MIRROR=true
@@ -277,7 +295,7 @@ It is off by default and only helps `container-dind` pools. The cache is emptied
 
 ## Detecting jobs that never get picked up
 
-Occasionally GitHub queues a job that no runner ever takes. To find these, set `RUNNERHUB_STUCK_JOB_WATCHDOG=dry-run` in `.env`, then run `docker compose ... up -d`.
+Occasionally GitHub queues a job that no runner ever takes. To find these, set `RUNNERHUB_STUCK_JOB_WATCHDOG=dry-run` in `.env`, then run `docker compose up -d`.
 
 Every 2 minutes, RunnerHub checks each repository that has a pool for jobs that have been queued for more than 5 minutes when no RunnerHub worker is running or starting for them. It records each one in the audit log, with action `stuck_job` and result `dry_run_retrigger`. A job still stuck after the control plane restarts is recorded again.
 
@@ -298,7 +316,7 @@ The default is `off`, and any value other than `off`, `dry-run` or `retry` stops
 
 ## Re-running jobs lost with their host
 
-If a host goes offline or a worker disappears in the middle of a job, GitHub marks the job as failed. RunnerHub can re-run it once, in repositories you list. This is off by default, because a re-run repeats anything the job had already deployed or published. To report such jobs without re-running them, set `RUNNERHUB_INFRA_RETRY=dry-run` in `.env`, then run `docker compose ... up -d`. See [Infrastructure retries](INFRASTRUCTURE_RETRIES.md).
+If a host goes offline or a worker disappears in the middle of a job, GitHub marks the job as failed. RunnerHub can re-run it once, in repositories you list. This is off by default, because a re-run repeats anything the job had already deployed or published. To report such jobs without re-running them, set `RUNNERHUB_INFRA_RETRY=dry-run` in `.env`, then run `docker compose up -d`. See [Infrastructure retries](INFRASTRUCTURE_RETRIES.md).
 
 ## Run setup again on a Docker host
 
@@ -317,7 +335,7 @@ If a setup of an already enrolled host fails, see [the reasons and what to do](A
 
 ## Sharing machines fairly between pools
 
-When several pools compete for the same machines, a busy pool can keep the others waiting. Set `RUNNERHUB_ADMISSION_FAIRNESS=true` in `.env`, then run `docker compose ... up -d`, to start waiting jobs in the order their pools began waiting. The default is `false`. See [Admission fairness](ADMISSION_FAIRNESS.md).
+When several pools compete for the same machines, a busy pool can keep the others waiting. Set `RUNNERHUB_ADMISSION_FAIRNESS=true` in `.env`, then run `docker compose up -d`, to start waiting jobs in the order their pools began waiting. The default is `false`. See [Admission fairness](ADMISSION_FAIRNESS.md).
 
 ## Sharing one pool between an organization's repositories
 
@@ -425,7 +443,7 @@ These do not make it unready: a GitHub outage, offline hosts, a listener that is
 
 ## Alert notifications
 
-RunnerHub shows fleet alerts, such as an offline host or a failing listener, on the dashboard. It can also send them to a webhook, an [ntfy](https://ntfy.sh) topic, or a Slack or Discord channel. This is off by default. To turn it on, set the URL in `.env`, then run `docker compose ... up -d`:
+RunnerHub shows fleet alerts, such as an offline host or a failing listener, on the dashboard. It can also send them to a webhook, an [ntfy](https://ntfy.sh) topic, or a Slack or Discord channel. This is off by default. To turn it on, set the URL in `.env`, then run `docker compose up -d`:
 
 ```bash
 RUNNERHUB_ALERT_WEBHOOK_URL=https://ntfy.example.com/my-secret-topic
@@ -633,7 +651,7 @@ RunnerHub serves Prometheus metrics to API keys with the viewer role. See [Prome
 Releases are tagged `vX.Y.Z`. Each release has its own `compose.yaml`, and a setting in `.env` reaches a container only if `compose.yaml` passes it on. With an old `compose.yaml`, newer settings are ignored without any warning. So to upgrade:
 
 1. Download and unpack the new release bundle, as in [step 1](#1-download-the-release-bundle).
-2. Replace your `compose.yaml` with the new one, but keep a copy of the old one, for example as `compose.yaml.previous`, in case you go back. Keep your `.env`, and don't run `init-env.sh` again. `start.sh` refuses to run without the old `.env`, because new secrets would lock out your agents. If you edited `compose.yaml`, for example to mount a disk for snapshots, make the same edits in the new one.
+2. Copy the new `start.sh` and `init-env.sh` into your installation folder. Replace your `compose.yaml` with the new one, but keep a copy of the old one, for example as `compose.yaml.previous`, in case you go back. Keep your `.env`, and don't run `init-env.sh` again. `start.sh` refuses to run without the old `.env`, because new secrets would lock out your agents. If you edited `compose.yaml`, for example to mount a disk for snapshots, make the same edits in the new one.
 3. Set `RUNNERHUB_IMAGE_TAG` in `.env` to the new version.
 4. In the folder with your `.env` and the new `compose.yaml`:
 
@@ -718,7 +736,7 @@ If GitHub gives no answer about a version, RunnerHub estimates the date: 63 days
 
 **GitHub Enterprise Server:** RunnerHub makes no estimate if `RUNNERHUB_GITHUB_API_URL` points to your own server, because the limit there is different. The [documentation for 3.19](https://docs.github.com/en/enterprise-server@3.19/actions/reference/runners/self-hosted-runners#runner-software-updates-on-self-hosted-runners), for example, says 30 days. The latest version still comes from github.com, so check which version your server supports before you update. You get a warning ahead only if your server gives an end date, which has not been tested. RunnerHub still notices when a version is refused.
 
-Without internet access nothing fails and no alert opens; the last answer is kept. The answers are saved in `runner-versions.json` next to the database. Set `RUNNERHUB_RUNNER_VERSION_CHECK=false` to turn the check off. RunnerHub still notices when GitHub refuses a version.
+Without internet access nothing fails and no alert opens; the last answer is kept. The answers are saved in `runner-versions.json` next to the database. To turn the check off, add `RUNNERHUB_RUNNER_VERSION_CHECK: "false"` under `services.control.environment` in `compose.yaml` and run `docker compose up -d`. RunnerHub still notices when GitHub refuses a version.
 
 Asking for the end date with a GitHub App token has not been tried against the real GitHub.
 
@@ -830,7 +848,7 @@ Stop RunnerHub before copying the data volume. A copy taken while it's running c
 
 #### Copy both volumes
 
-The backup recreates the containers, so their logs so far are gone. To keep them, run `docker compose ... logs >runnerhub.log` first.
+The backup recreates the containers, so their logs so far are gone. To keep them, run `docker compose logs >runnerhub.log` first.
 
 In the folder with `compose.yaml`:
 
@@ -852,7 +870,7 @@ The `scaleset-state` volume isn't copied. It only lists runner registrations tha
 
 #### Recover on a new machine
 
-**Keep RunnerHub on the old machine off.** Two installs with the same data would compete for the same GitHub listeners and runners. If you can still reach it, run `docker compose ... down` there, so that it doesn't start again at the next boot.
+**Keep RunnerHub on the old machine off.** Two installs with the same data would compete for the same GitHub listeners and runners. If you can still reach it, run `docker compose down` there, so that it doesn't start again at the next boot.
 
 Use a machine where RunnerHub has never run, so that the volumes are empty. Unpack the release bundle of the same version, then put your saved `.env` and backup file in that folder and any App secret files at the paths `.env` names. If the new machine has another address, change `RUNNERHUB_PUBLIC_URL` and the GitHub App's URLs.
 
@@ -874,7 +892,7 @@ gzip -t "$backup" &&
   { echo "RECOVERY DID NOT FINISH, see the errors above. If tar reported an error, delete the partly unpacked data with 'docker compose --env-file .env -f compose.yaml down -v' and run the block again. Otherwise fix the error and run it again, or start RunnerHub as it was with 'docker compose --env-file .env -f compose.yaml up -d --force-recreate'."; false; }
 ```
 
-If it says `NOT RECOVERED` because a file already exists, nothing was changed, but this machine already has RunnerHub data. To go on using that data, start RunnerHub again with `docker compose ... up -d --force-recreate`. To replace it, first delete it with `docker compose ... down -v`, which can't be undone, and run the block again.
+If it says `NOT RECOVERED` because a file already exists, nothing was changed, but this machine already has RunnerHub data. To go on using that data, start RunnerHub again with `docker compose up -d --force-recreate`. To replace it, first delete it with `docker compose down -v`, which can't be undone, and run the block again.
 
 The files in both volumes must belong to user and group ID `10001`, which the commands above keep. If you copied them another way, fix it before starting:
 
@@ -896,7 +914,7 @@ docker compose --env-file .env -f compose.yaml down
 docker compose --env-file .env -f compose.yaml down -v
 ```
 
-If you turned on the local image cache, set `RUNNERHUB_DOCKER_REGISTRY_MIRROR=false` and run `docker compose ... up -d` a minute or two before `down`, so the agent removes it. To remove it by hand instead:
+If you turned on the local image cache, set `RUNNERHUB_DOCKER_REGISTRY_MIRROR=false` and run `docker compose up -d` a minute or two before `down`, so the agent removes it. To remove it by hand instead:
 
 ```bash
 docker rm -f $(docker ps -aq --filter label=io.runnerhub.role=registry-mirror)
@@ -927,15 +945,17 @@ The Docker host agent mounts the host's Docker socket, so it has root-level acce
 
 ## Troubleshooting
 
-Start with what the control plane says:
+If a job is queued, open **Diagnostics** and [inspect pending GitHub jobs](DIAGNOSTICS.md#inspect-a-specific-queued-github-actions-job). If a worker failed to start, check [Worker history](DIAGNOSTICS.md#a-worker-failed-before-registration).
+
+If the dashboard won't open, run these in the bundle folder.
 
 ```bash
 docker compose --env-file .env -f compose.yaml ps
 docker compose --env-file .env -f compose.yaml logs --tail=100 control
 ```
 
-If `control` keeps restarting, its last log line says why, for example a setting with an invalid value. If `up` reports that port 8080 is already allocated, see [Use another port](#use-another-port). If you free the port instead, run `up -d --force-recreate`: after such a failure a plain `up -d` can start the containers without publishing the port. If a machine doesn't appear under **Hosts**, check `logs agent`. If a repository stays on **Starting**, check `logs scaleset`.
+If `control` keeps restarting, its last log line says why, for example a setting with an invalid value. If `up` reports that port 8080 is already allocated, see [Use another port](#use-another-port). If you free the port instead, run `up -d --force-recreate`: after such a failure a plain `up -d` can start the containers without publishing the port. If a machine doesn't appear under **Hosts**, run `docker compose logs --tail=100 agent`. If a repository never shows **Listener ready**, run `docker compose logs --tail=100 scaleset`.
 
 ## Getting help
 
-When reporting a problem, include the output of `docker compose ... ps`, the last 200 lines of `docker compose ... logs`, and the version from `RUNNERHUB_IMAGE_TAG`.
+Include the version from `RUNNERHUB_IMAGE_TAG`, the output of `docker compose ps` and relevant lines from `docker compose logs --tail=200`. Remove secrets, setup links and private details before sharing. You can also [copy a support bundle](DIAGNOSTICS.md#copy-a-support-bundle).

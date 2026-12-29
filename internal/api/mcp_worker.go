@@ -55,6 +55,7 @@ func (s *Service) mcpWorker(w http.ResponseWriter, r *http.Request) {
 		JobDiagnostics:  visibleJobDiagnostics(r.Context(), worker),
 	}
 	clearMCPWorkerDetails(&result.Worker)
+	result.FailureReason = startupFailureReason(worker)
 	for _, event := range []mcpWorkerEvent{
 		{Event: "created", At: worker.CreatedAt}, {Event: "queued", At: worker.QueuedAt}, {Event: "acquired", At: worker.AcquiredAt},
 		{Event: "registration_started", At: worker.RegistrationStartedAt}, {Event: "registered", At: worker.RegisteredAt},
@@ -80,6 +81,15 @@ func (s *Service) mcpWorker(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
+// Older records can hold raw Docker output. Only expose the same fixed
+// reasons as new worker records, and only before registration or a job.
+func startupFailureReason(w core.Worker) string {
+	if !w.RegisteredAt.IsZero() || w.RegistrationObserved || w.JobStarted() || w.JobResult != "" {
+		return ""
+	}
+	return strings.TrimSuffix(formatAgentFailure(w.FailureReason, false), agentFailureLogged)
+}
+
 func clearMCPWorkerDetails(worker *core.Worker) {
 	worker.ProviderDiagnostics = ""
 	worker.ProviderHandle = ""
@@ -92,7 +102,7 @@ var startupSignals = []struct {
 	pattern  *regexp.Regexp
 	evidence string
 }{
-	{regexp.MustCompile(`image pull|pull access denied|failed to pull|manifest unknown|toomanyrequests|the runner image was not found|refused the runner image|could not pull the runner image|image registry is rate limiting|image registry took too long|could not reach the image registry`), "Startup evidence mentions an image pull."},
+	{regexp.MustCompile(`image pull|pull access denied|failed to pull|manifest unknown|toomanyrequests|the runner image was not found|refused the runner image|could not pull the runner image|image registry is rate limiting|image registry is unavailable|image registry took too long|could not reach the image registry`), "Startup evidence mentions an image pull."},
 	{regexp.MustCompile(`permission denied|operation not permitted|lacks a permission|refused the runner image|is executable`), "Startup evidence includes a permission denial."},
 	{regexp.MustCompile(`registration`), "Startup evidence mentions runner registration."},
 	{regexp.MustCompile(`deadline exceeded|i/o timeout|took too long`), "Startup evidence includes a timeout."},

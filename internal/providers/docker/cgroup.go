@@ -597,7 +597,7 @@ func (p *Provider) hostSystemd(ctx context.Context, program string, args ...stri
 func (p *Provider) hostSystemdArgs(program string, args ...string) []string {
 	hostProgram := "/usr/bin/" + program
 	dockerArgs := []string{
-		"--pull", p.cfg.PullPolicy,
+		"--pull", p.helperPullPolicy(),
 		"--network", "none",
 		// systemctl/systemd-run validate the private-bus peer with
 		// SO_PEERCRED; from a private PID namespace PID 1 appears as PID 0 and

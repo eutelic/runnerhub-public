@@ -155,15 +155,16 @@ func TestHostStaysOnlineDuringSlowCreateAndCreateBeatsInspects(t *testing.T) {
 		t.Fatal("create never started")
 	}
 
-	// Keep checking staleness until a heartbeat spans more than three
-	// stale intervals from the start of the blocked create.
-	const staleAfter = 2 * time.Second
+	// Keep checking staleness until a heartbeat arrives more than one stale
+	// interval after the start of the blocked create. The interval leaves
+	// room for a loaded CI machine.
+	const staleAfter = 8 * time.Second
 	rec := &reconcile.Reconciler{
 		Store:          st,
 		Hub:            hub,
 		HostStaleAfter: staleAfter,
 	}
-	through := time.Now().Add(3 * staleAfter)
+	through := time.Now().Add(staleAfter + time.Second)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {

@@ -44,6 +44,15 @@ test('a stale listener heartbeat degrades the fleet count and pool row', () => {
   });
   assert.equal(summarize([pool()],[status],[healthy()],now)[0].listener,'stale');
 });
+test('a pool waiting for its turn says so instead of blaming GitHub', () => {
+  const turn='waiting for its turn to connect to GitHub';
+  const text=(state,detail)=>summarize([pool()],[{...listener(state),detail}],[healthy()])[0].explanation;
+  assert.match(text('pending',turn),/waiting for its turn.*No action is needed/);
+  assert.match(text('backing_off',turn+'; last failure: request deadline exceeded'),/try again when its turn comes/);
+  assert.match(text('backing_off',turn+'; last failure: GitHub message session conflict (409)'),/message-session conflict/);
+  assert.match(text('backing_off',turn+'; last failure: GitHub API authorization or rate limit (403)'),/when its turn comes.*permissions/);
+  assert.match(text('pending',''),/initializing/);
+});
 test('disabled pools do not count as connected listener outages', () => {
   assert.deepEqual(summarizeListenerReadiness([pool({scaleSetDisabled:true})],[]),
     {ready:0,total:0,unavailable:[]});
@@ -380,7 +389,7 @@ test('pool concurrency exhaustion with online hosts is treated as ready/busy wit
 
   const [auditReady] = auditRepositories(repos, pools, statuses, [busyAtLimit]);
   assert.equal(auditReady.code, 'ready');
-  assert.match(auditReady.explanation, /concurrency is currently occupied/);
+  assert.match(auditReady.explanation, /concurrency limit.*free slot/);
 
   for (const ineligible of [
     {...busyAtLimit, onlineHosts:0},
@@ -403,6 +412,7 @@ test('admission explanations describe the next worker and shared physical resour
     ['eligible_compute_exhausted', /short of free resources/],
     ['higher_priority_reservation', /another pool has priority/],
     ['missing_listener', /no recent ready heartbeat/],
+    ['runner_start_retry', /failing to start.*within about a minute.*Failure column/],
     ['host_incompatible', /even when empty/],
   ]) {
     const [row] = summarize([pool({maxConcurrency:3})], [listener()],
@@ -425,6 +435,12 @@ test('waking a sleeping host is explained even without a listener target', () =>
     assert.equal(row.severity, 'attention');
     assert.match(row.explanation, expected);
   }
+});
+
+test('a host that pauses failing starts is named while other hosts still work', () => {
+  const [row] = summarize([pool()], [listener()], [healthy({hostNotes:['nas: Runners keep failing to start.']})]);
+  assert.equal(row.severity, 'attention');
+  assert.match(row.explanation, /hosts of this pool are paused.*nas: Runners keep failing to start/);
 });
 
 test('unknown or satisfied admission demand never implies a GitHub queue count', () => {
@@ -476,6 +492,12 @@ test('the run investigation says it covers 7 days and points to worker history',
   assert.match(read('diagnostics.html'), /workers from the last 7 days.*href="\/#activity">worker history/);
 });
 
+test('a job inspection asks for the wake reason that its message needs', () => {
+  const script = require('node:fs').readFileSync(require('node:path').join(__dirname, 'diagnostics.js'), 'utf8');
+  const inspect = script.slice(script.indexOf('async function inspectQueuedJobs'));
+  assert.match(inspect.slice(0, inspect.indexOf('\n}\n')), /'\/api\/v1\/pools\/health\?includeAdmission=true'/);
+});
+
 test('support bundle lists each placement domain once with its capacity source and no host names', () => {
   const shared = {domain:'domain:box',domainSource:'configured',capacity:{cpuMillis:32000},effectiveCpuMillis:32000,
     capacityHostIds:['h1','h2'],reserved:{cpuMillis:5000},activeWorkers:2};
@@ -495,4 +517,76 @@ test('support bundle lists each placement domain once with its capacity source a
   assert.deepEqual([rows[0].capacity.cpuMillis, rows[0].reserved.cpuMillis], [32000, 5000]);
   assert.doesNotMatch(JSON.stringify(rows), /secret-name/);
   assert.deepEqual(summarizePlacementDomains(null), []);
+});
+
+test('pickup distinguishes typos, extra labels, repository scope and disabled listeners',()=>{
+  const repo='acme/app';
+  const local=pool({scope:{kind:'repository',owner:'acme',repository:'app'},labels:['linux']});
+  const other=pool({id:'other',scope:{kind:'repository',owner:'acme',repository:'other'},scaleSetName:'gpu'});
+  const check=(labels,pools=[local,other])=>diagnoseQueuedJob({status:'queued',labels},repo,pools,[listener()],[healthy()]);
+  assert.match(check(['runerhub']).detail,/runs-on.*runnerhub/);
+  assert.match(check(['runnerhub','self-hosted']).detail,/all these labels/);
+  assert.equal(check(['runnerhub','linux']).code,'unknown');
+  assert.match(check(['gpu']).detail,/outside this repository/);
+  assert.match(check(['ubuntu-latest']).detail,/GitHub-hosted runner.*not involved/);
+  assert.equal(check(['ubuntu-latest'],[]).code,'github-hosted');
+  for(const label of ['ubuntu-24.04-arm','ubuntu-latest-8-cores','windows-2025','macos-15-xlarge'])assert.equal(check([label]).code,'github-hosted',label);
+  assert.match(check(['runnerhub','ubuntu-latest']).detail,/all these labels/);
+  assert.equal(check(['ubuntu-latst']).code,'wrong-label');
+  assert.match(check(['big-runner']).detail,/meant for another runner/);
+  assert.equal(check(['ubuntu-latest'],[{...local,labels:['ubuntu-latest']}]).code,'unknown');
+  assert.match(check(['runnerhub'],[]).detail,/connect it/);
+  assert.equal(check(['runnerhub'],[{...local,scaleSetDisabled:true}]).code,'listener-disabled');
+  assert.equal(check(['runnerhub'],[{...local,githubInstallationId:0}]).code,'installation-missing');
+  const shared=pool({scope:{kind:'organization',owner:'acme'},allowedRepositories:['acme/app']});
+  assert.equal(auditRepositories([{fullName:repo,private:true}],[shared],[listener()],[healthy()])[0].code,'ready');
+  assert.match(auditRepositories([{fullName:repo,private:false}],[shared],[],[])[0].explanation,/GitHub-hosted/);
+});
+
+test('installed, suspended, hidden and denied installations use only the reported facts',()=>{
+  const {installationWarnings}=require('./queue-diagnostics.js');
+  const app={id:123,account:'acme'};
+  const warnings=items=>installationWarnings(items,[pool()]).join(' ');
+  assert.equal(warnings(undefined),'');
+  assert.equal(warnings([app]),'');
+  assert.match(warnings([{...app,suspended:true}]),/suspended.*resume/);
+  assert.match(warnings([]),/unknown.*still installed/);
+  assert.doesNotMatch(warnings([]),/uninstalled/);
+  assert.match(warnings([{...app,permissionsKnown:true,actionsPermission:'none'}]),/Approve Actions read/);
+});
+
+test('pickup gives a next step for scheduler and listener evidence without guessing assignment',()=>{
+  const check=(health,status=listener(),job={})=>diagnoseQueuedJob({status:'queued',labels:['runnerhub'],...job},
+    'eutelic/runnerhub',[pool()],[status],[healthy(health)]);
+  for(const [hostBlocker,step] of [['runner-start-retry',/failing to start/],['draining',/resume/],['offline',/is offline.*agent/],['no-hosts',/Add one/],['sleeping',/asleep.*wake it/],['scheduled',/schedule or in a maintenance window/],['disabled',/Enable it/],['cleanup-full',/Find quarantined workers/],['runner-refused',/too old.*Update/],['incompatible',/host requirements/],['too-large',/even when empty/],['full',/Wait for resources/],['lost-worker',/check the machine before releasing/]]){
+    assert.match(check({onlineHosts:0,healthy:false,hostBlocker}).detail,step);
+  }
+  // A dead host keeps its workers on record until they count as lost.
+  assert.match(check({onlineHosts:0,healthy:false,hostBlocker:'offline',activeWorkers:2,busyWorkers:2}).detail,/Check its agent/);
+  assert.match(check({onlineHosts:0,healthy:false,hostBlocker:'offline',readyIdleWorkers:1}).detail,/Check its agent/);
+  assert.match(check({onlineHosts:0,healthy:false,hostBlocker:'sleeping',admission:{waitReason:'host_waking'}}).detail,/being woken/);
+  assert.match(check({onlineHosts:0,healthy:false,hostBlocker:'offline',admission:{waitReason:'wake_blocked',waitDetail:'Three attempts failed.'}}).detail,/cannot wake it now\. Three attempts/);
+  assert.match(diagnoseQueuedJob({status:'queued',labels:['runnerhub']},'eutelic/runnerhub',[pool()],undefined,[healthy()]).detail,/could not be loaded/);
+  assert.match(check({activeWorkers:2}).detail,/2\/2.*Wait/);
+  assert.match(check({activeWorkers:2,maintenancePaused:true}).detail,/Maintenance.*Wait/);
+  assert.match(check({activeWorkers:2,readyIdleWorkers:1}).detail,/Assignment is unknown/);
+  assert.match(check({},{}).detail,/Check that the listener is running/);
+  assert.match(check({},listener('backing_off')).detail,/next retry/);
+  assert.match(check({},{...listener('backing_off'),updatedAt:new Date(Date.now()-180000).toISOString()}).detail,/unknown/);
+  assert.equal(check({},{...listener('error'),detail:'runner group access refused'}).code,'runner-group');
+  assert.match(check({}).detail,/unknown.*runner group/);
+  for(const status of ['waiting','pending']){
+    assert.match(check({activeWorkers:2},listener(),{status,labels:[]}).detail,/unknown.*approvals.*environment.*concurrency/);
+  }
+  assert.equal(check({activeWorkers:2},listener(),{runnerName:'assigned'}).code,'assigned');
+});
+
+test('image pull hints are recent pre-job evidence for this pool only',()=>{
+  const failure={poolId:'p1',failedAt:new Date().toISOString(),failureReason:'the image registry refused the runner image; private detail'};
+  const check=changes=>diagnoseQueuedJob({labels:['runnerhub']},'eutelic/runnerhub',[pool()],[listener()],[healthy()],[{...failure,...changes}]);
+  assert.match(check({}).detail,/unknown.*image pull.*registry/);
+  assert.doesNotMatch(check({}).detail,/private detail/);
+  for(const changes of [{poolId:'other'},{failedAt:new Date(Date.now()-700000).toISOString()},{jobId:'1'},{startedAt:new Date().toISOString()},{failureReason:'unrelated'}]){
+    assert.equal(check(changes).code,'unknown');
+  }
 });

@@ -96,6 +96,8 @@ func TestRedact(t *testing.T) {
 		"AWS_SECRET_ACCESS_KEY=" + secret, "RUNNERHUB_TOKEN: " + secret, "Cookie: a=1; session=" + secret, `"Set-Cookie":"s=` + secret + `"`,
 		"docker login --token " + secret, "x --registry-password=" + secret, "Authorization: [Bearer " + secret + "]", "Authorization: Basic " + secret,
 		"map[Authorization:[Bearer " + secret + "] X-Api-Key:[" + secret + "]]", `{\"Authorization\":\"Bearer ` + secret + `\"}`,
+		`Get "https://cdn.example/blob?X-Amz-Date=1&X-Amz-Signature=` + secret + `": EOF`, "https://cdn.example/b?sp=r&sig=" + secret + "&sv=1",
+		`?a=1\u0026X-Amz-Signature=` + secret + `\u0026b=2`, "?a=1&amp;sig=" + secret, "?a=1&amp;amp;sig=" + secret, "?a=1&#38;sig=" + secret, "?a=1&#x26;sig=" + secret, "?a=1&amp;#038;sig=" + secret, "https%3A%2F%2Fcdn.example%2Fb%3Fa%3D1%26X-Goog-Signature%3D" + secret, "?verify=" + secret, "?a=1&cf_sign=" + secret,
 		"password=" + secret + " rejected", "https://user:" + secret + "@example.com/x", "ghs_" + secret, "--token " + secret, "https://user:p/" + secret + "@host.example/x", "TOKEN_OLD: " + secret, "secret-v2=" + secret,
 		"secret-key: " + secret, `{"secret-key":"` + secret + `"}`, "secret-id:" + secret, "client-secret-value: " + secret, "password-old: " + secret, "X-Token-Id: " + secret,
 		"password:12.34-" + secret, "secret-key:12.34-" + secret, "acme/runner-token:1.2-" + secret, "https://u:12345/" + secret + "@h", "\x1b[31mpassword=" + secret,

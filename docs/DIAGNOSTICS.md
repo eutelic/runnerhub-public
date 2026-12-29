@@ -1,10 +1,20 @@
 # RunnerHub diagnostics
 
-RunnerHub can retain bounded, redacted startup evidence for Docker workers that exit before GitHub reaches a runnable/job-started state.
+- **Job still queued?** Open **Diagnostics → Repository onboarding audit** and choose **Inspect pending GitHub jobs** under the repository. [Check the labels and next step](#inspect-a-specific-queued-github-actions-job).
+- **Worker failed?** Open **Activity → Worker history** and read the **Failure** column. [Check startup failures](#a-worker-failed-before-registration) or [job failures](#job-failure-diagnostics).
+- **Host paused after failed starts?** [See when it retries](#runners-keep-failing-to-start).
+
+## A worker failed before registration
+
+Open the worker's timeline and check **Worker failed**. The dashboard and `runnerhub_get_worker` show a short reason (`failureReason`) even when no container log was saved. For example, a registry timeout is different from a full disk. The reason uses fixed text and stays on the worker after cleanup. In MCP, `diagnosticsRetained` still refers only to saved container output.
+
+A [runner image download](providers/docker.md#runner-image-refresh) can take several minutes after an upgrade. A temporary registry failure gets an automatic retry when the image is missing. If workers keep failing, check the host's connection to the registry. The download and retry were tested with Docker and a local test registry, without a live GitHub job or a TrueNAS deployment.
+
+If the registration token expired, the next worker gets fresh credentials. If this keeps happening, check the time between worker admission and registration on the timeline. The Docker agent recognizes an explicit expiration, a missing or invalid runner configuration, or a Docker-in-Docker readiness failure in a complete startup log up to 256 KiB. It sends a fixed explanation instead of those log lines. These messages were tested with simulated runner output.
 
 ## Enable startup diagnostics
 
-Set this on the RunnerHub **agent** service:
+For the release bundle, add this line under `services.agent.environment` in `compose.yaml`, then run `docker compose up -d` in the bundle folder. Setting it in `.env` alone has no effect.
 
 ```yaml
 RUNNERHUB_DIAGNOSTICS_ENABLED: "true"
@@ -75,6 +85,23 @@ Captures are cleared after 14 days, and only the newest 500 are kept. After a br
 - The sidecar failed, and GitHub ended the job before the next inspection.
 - A custom runner image keeps the runner somewhere other than `/home/runner`.
 
+## Runners keep failing to start
+
+RunnerHub waits **one minute after the last failed start** before trying that host again. You don't need to restart anything. Another eligible host can take the job during the pause.
+
+If the pause keeps coming back, check **Activity → Worker history → Failure**. Check the host for a full disk or a Docker error, or [check the runner image](providers/docker.md#runner-image-refresh). If the reason is missing, check the control plane log.
+
+**What triggers a pause?**
+
+- Three failed starts in ten minutes. Failures within five seconds of the first in a group count once.
+- A single download of a digest-pinned image that hits the eight-minute limit.
+
+A failed start means the host couldn't create the worker, or the Docker runner exited within a minute of starting registration, even with exit code 0. Out-of-memory kills and exit codes 130, 137 and 143 don't count as early exits. Very short jobs can look like early exits until GitHub reports them.
+
+The pause affects only that host, pool, image and isolation mode. A successful registration clears earlier failures. The pool health API lists the host under `hostNotes` if another host can take work, or `reasons` if none can.
+
+The retry delay was tested with simulated failures, without a live GitHub job.
+
 ## Workers exit at once because the runner version is too old
 
 **What you see:** jobs stay queued. Workers register, then fail within seconds with "runner version 2.337.0 is deprecated". A critical alert says "GitHub refuses runner version 2.337.0". The runner's own log says `Runner version v2.337.0 is deprecated and cannot receive messages`.
@@ -95,7 +122,7 @@ RunnerHub keeps only the reason and the version, not the log line. This works wi
 
 **Limits:**
 
-- The agent recognizes the message, so the host's agent must be new enough. An older one reports a normal exit, and workers keep being replaced.
+- The agent recognizes the message, so the host's agent must be new enough. An older one can report a normal exit. The short delay above can still apply.
 - Hosts that use the same image share one record of refusals. If you update some agents before the control plane, they already use the newer built-in runner while the pool still names the old image. Refusals on the old hosts then also hold new workers on the updated ones, for up to 30 minutes at a time. Update the control plane first, or all of them together.
 - It works for Docker and native hosts, and for Firecracker if the VM writes the runner's output to its console. RunnerHub cannot see the runner's output on Proxmox or through the TrueNAS provider.
 - RunnerHub searches a worker's log only if the whole log is at most 256 KiB, so that a job's own text cannot pass for the message. The log of a refused runner is about 17 KiB.
@@ -175,7 +202,11 @@ still needs cleanup.
 Below the pool readiness panel, Diagnostics audits repositories visible to the
 signed-in identity through the installed GitHub App. It explicitly reports:
 
-- private repositories with no standard `runnerhub` pool;
+- private repositories with no standard `runnerhub` pool, including shared
+  organization pools that explicitly allow the repository;
+- suspensions and missing Actions read access reported by GitHub. If a pool's
+  installation is invisible to your login, check the App's repository access.
+  Missing access alone cannot confirm an uninstall;
 - repositories with only custom/publisher labels (not silently treated as standard-connected);
 - scale-set listeners that are starting, missing, backing off or errored;
 - known host-eligibility and capacity blockers;
@@ -247,30 +278,55 @@ use the existing **Inspect pending GitHub jobs** action on Diagnostics.
 
 ## Inspect a specific queued GitHub Actions job
 
-From the repository onboarding audit, click **Inspect pending GitHub jobs**
-for an installed private repository. RunnerHub performs an authenticated,
-read-only inspection of GitHub's latest queued and in-progress workflow
-runs. Requests are on-demand, not part of the periodic dashboard refresh.
+Open **Diagnostics** and click **Inspect pending GitHub jobs** under your
+private repository. If it is missing, check the GitHub App installation and
+the repositories your GitHub login can see. Use a GitHub-hosted runner for
+public repositories.
 
-The inspection reads up to 5 runs in each state and up to 100 jobs per run;
-results are marked incomplete when GitHub reports more data than was
-retrieved. Each matching pending job shows its GitHub job link, requested
-`runs-on` labels and a conservative current-state explanation:
+**If GitHub has not created any jobs**, RunnerHub has nothing to start.
+Wait a few minutes and check again. Diagnostics, **Check GitHub queues**
+and MCP `runnerhub_live_queue` show this for first attempts still queued
+at least three minutes after creation, only when GitHub returns both zero
+jobs and an empty list. A retry keeps the original creation time, so the
+same test would be misleading. This check needs no extra requests.
 
-- `not-connected` — no enabled repository pool or matching organization pool that allows this repository;
-- `wrong-label` — pool exists but not for the requested scale-set label;
-- `unsupported-label-combination` — requested multiple labels instead of one scale-set label;
-- `listener-not-ready` / `listener-failure` / `jit-failure` — known listener/registration problem;
-- `no-compatible-host` / `host-capacity` / `capacity` — host eligibility, resource limits or occupied concurrency,
-- `capacity-unverified` — missing live host eligibility, worker counts or concurrency limits prevent confirming free slots,
-- `worker-failure` — worker startup failure reported in health evidence;
-- `runtime-unverified` / `unknown` — evidence is not sufficient to diagnose the queue.
+**If GitHub says waiting or pending**, open the run to check for approval,
+environment rules and concurrency groups. GitHub may not say which applies.
+RunnerHub does not treat these states as proof of a runner shortage.
 
-These are best-effort classifications from observed state, not declarations
-of GitHub's root cause. GitHub may expose job labels only after a workflow
-run is planned; jobs without a RunnerHub label are not listed in this panel.
-Inspect the linked GitHub job and live scale-set logs when the code is
-`unknown`. A queued job is not proof that RunnerHub is broken.
+**If a job is queued**, look at its requested labels and the next step.
+
+- All labels must match one pool for this repository. The inspection also
+  shows other runners' jobs so a typo in `runs-on` stays visible.
+- Check listener errors and runner group access on GitHub. A ready listener
+  cannot prove that GitHub has assigned a particular job.
+- A full pool or host may have room when work finishes. Compare ages on
+  **Active runners**. They start at GitHub job creation and cannot tell
+  you the order in which jobs will start.
+- If a runner cannot fit even on an empty host, check the pool's resource
+  request. If a lost worker holds the needed space, have an administrator
+  [check the machine before releasing it](HOST_HISTORY_MERGE.md#find-quarantined-workers).
+- If every matching host is offline, asleep, draining, disabled or outside its
+  schedule, the message names that cause, even if the pool still lists runners
+  there. Fix it under **Compute → Hosts**. Maintenance pauses new runners until
+  it ends.
+- If the matching host has too many lost workers waiting for cleanup, an
+  administrator must [find and release them](HOST_HISTORY_MERGE.md#find-quarantined-workers).
+- A job that asks only for a label such as `ubuntu-latest` runs on a
+  GitHub-hosted runner. RunnerHub is not involved. Together with one of your
+  own labels, no runner matches, so remove one of them from `runs-on`.
+- An image pull warning comes from a failed startup in the same pool in
+  the last ten minutes. It may belong to a different job. Refresh the
+  support bundle to update the worker records.
+
+The check refreshes pool and listener status. It reads up to five runs
+per state and 100 jobs per run. **Active runners** samples queued and
+in-progress runs (up to 12 Actions requests per repository). A single
+repository inspection and MCP also sample waiting and pending runs (up
+to 24). These limits exclude authentication and repository discovery.
+Truncated samples are marked. The check changes no settings and never
+retries a run. Tested with fake GitHub responses and simulated hosts,
+without live GitHub or physical host tests.
 
 ## Scale-set message-session conflict (HTTP 409)
 

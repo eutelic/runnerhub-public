@@ -4,9 +4,16 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/eutelic/runnerhub/internal/deployer"
 )
+
+func TestServerLimitsHowLongARequestMayTakeToArrive(t *testing.T) {
+	if server := newServer("", nil); server.ReadTimeout != time.Minute {
+		t.Fatalf("limit is %s", server.ReadTimeout)
+	}
+}
 
 func TestReadPrivateSecretAcceptsPrivateRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "secret")

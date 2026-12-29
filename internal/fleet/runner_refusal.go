@@ -30,6 +30,7 @@ func (h *Health) ApplyRunnerRefusal(r core.RunnerRefusal, now time.Time) {
 		return
 	}
 	h.Healthy = false
+	h.HostBlocker = "runner-refused"
 	h.Reasons = append(h.Reasons, reason)
 	h.CapacityLimit = min(h.CapacityLimit, h.ActiveWorkers)
 }

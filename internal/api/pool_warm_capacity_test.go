@@ -124,10 +124,10 @@ func TestPoolHealthWarmSuppression(t *testing.T) {
 		return w.Body.String()
 	}
 	post("second/scale-admission", `{"target":1}`, http.StatusOK)
-	check("waiting for admission")
+	check("waiting for room")
 	warmRequest := `{"runnerName":"warm","githubRunnerId":42,"jitConfig":"` + encodeTestScaleJITConfig(t, 42, "warm", 1, "https://github.com/acme/first") + `","warm":true}`
 	result := post("first/scale-workers", warmRequest, http.StatusConflict)
-	if !strings.Contains(result, "waiting for admission") {
+	if !strings.Contains(result, "waiting for room") {
 		t.Fatalf("warm worker admission did not enforce contention: %s", result)
 	}
 	if workers, err := svc.listNonDeletedWorkers(ctx); err != nil || len(workers) != 0 {
@@ -149,7 +149,7 @@ func TestPoolHealthWarmSuppression(t *testing.T) {
 	setHeartbeat(now.Add(-2 * time.Minute))
 	check("")
 	setHeartbeat(now)
-	check("waiting for admission")
+	check("waiting for room")
 
 	worker := core.Worker{ID: "second-worker", State: core.WorkerBusy, PoolID: "second", HostID: "second", Resources: resources}
 	if err := db.UpsertWorker(ctx, worker); err != nil {
@@ -168,7 +168,7 @@ func TestPoolHealthWarmSuppression(t *testing.T) {
 	if _, err := db.SetHostPlacementDomain(ctx, hosts[1].ID, "shared"); err != nil {
 		t.Fatal(err)
 	}
-	check("waiting for admission")
+	check("waiting for room")
 
 	// Expire the competing report between health and create. A retry must
 	// recheck demand under the reservation lock without another health read.

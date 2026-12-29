@@ -150,7 +150,7 @@ func TestAdaptiveReserveDropsAtOnceWhenSuppressed(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{"contention", "waiting for admission", func(_ *testing.T, svc *Service, _ *store.SQLite) {
+		{"contention", "waiting for room", func(_ *testing.T, svc *Service, _ *store.SQLite) {
 			svc.workerScheduleMu.Lock()
 			svc.recordAdmissionIntent("rival", 1, time.Now())
 			svc.workerScheduleMu.Unlock()
@@ -689,5 +689,25 @@ func TestSlowHistoryReadDoesNotMakeHostsLookSilent(t *testing.T) {
 		if got := svc.adaptiveWarm.states["p"].Target; w.Code != http.StatusOK || got != 1 {
 			t.Errorf("%s: %d, target %d", path, w.Code, got)
 		}
+	}
+}
+
+func TestRetryingRunnerStartsDoesNotHideQueuedWorkFromIdleSleep(t *testing.T) {
+	now, pool := time.Now(), adaptivePool()
+	pool.Image = "runner:1"
+	key := core.RunnerStartKey{PoolID: pool.ID, Image: pool.Image, Isolation: pool.Isolation}
+	host := core.Host{ID: "h", State: core.HostOnline, LastSeenAt: now, Provider: "docker",
+		Tags: map[string]string{"isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 4000, MemoryBytes: 8 << 30},
+		RunnerStartRetries: map[core.RunnerStartKey]time.Time{key: now.Add(time.Minute)}}
+	hosts := []core.Host{host}
+	if !hasAwakeHost(pool, hosts, now) {
+		t.Fatal("a retry delay counted as a sleeping host")
+	}
+	s := &Service{scaleSetStatuses: map[string]scaleSetStatusResponse{
+		pool.ID: {State: "ready", UpdatedAt: now, Jobs: &listenerJobs{Available: 1, ObservedAt: now}},
+	}}
+	view := sleepView{now: now, hosts: hosts, pools: []core.RunnerPool{pool}}
+	if hold := s.demandHold(host, view); !strings.Contains(hold, "jobs are queued") {
+		t.Fatalf("host could sleep while waiting to retry: %q", hold)
 	}
 }

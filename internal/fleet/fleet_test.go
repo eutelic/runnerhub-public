@@ -144,3 +144,98 @@ func TestPoolHealthSharedAliasMatchesPlacement(t *testing.T) {
 		})
 	}
 }
+
+func TestPoolHealthDistinguishesLostWorkerReservations(t *testing.T) {
+	now := time.Now().UTC()
+	host := core.Host{ID: "agent", Provider: "docker", State: core.HostOnline, LastSeenAt: now,
+		Capacity: core.Resources{CPUMillis: 4000}, PlacementDomainID: "shared"}
+	other := core.Host{ID: "alias", State: core.HostOffline, PlacementDomainID: "shared",
+		PendingLostCleanup: []core.LostWorkerCleanup{{WorkerID: "lost", Resources: core.Resources{CPUMillis: 2000}}}}
+	busy := core.Worker{HostID: "agent", State: core.WorkerBusy, Resources: core.Resources{CPUMillis: 1000}}
+	for _, tc := range []struct {
+		cpu  int64
+		want string
+	}{
+		{1000, ""}, {2000, "full"}, {3000, "lost-worker"}, {5000, "too-large"},
+	} {
+		pool := core.RunnerPool{ID: "pool", Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: tc.cpu}}
+		h := PoolHealth(pool, []core.Host{host, other}, []core.Worker{busy}, now)
+		if h.HostBlocker != tc.want {
+			t.Errorf("request %d: got %+v, want %q", tc.cpu, h, tc.want)
+		}
+	}
+}
+
+// The pool still lists the workers of a host that is gone, so the blocker must
+// not depend on the pool's limit or on unrelated hosts.
+func TestHostBlockerNamesWhyTheMatchingHostIsClosed(t *testing.T) {
+	now := time.Now()
+	pool := core.RunnerPool{ID: "pool", MaxConcurrency: 1, Isolation: core.IsolationContainerTrusted,
+		HostSelector: map[string]string{"gpu": "yes"}, Resources: core.Resources{CPUMillis: 1000}}
+	other := core.Host{ID: "other", State: core.HostOnline, LastSeenAt: now, Capacity: core.Resources{CPUMillis: 8000}}
+	full := make([]core.LostWorkerCleanup, core.MaxPendingLostCleanup)
+	for want, change := range map[string]func(*core.Host){
+		"":         func(*core.Host) {},
+		"offline":  func(h *core.Host) { h.LastSeenAt = now.Add(-time.Hour) },
+		"sleeping": func(h *core.Host) { h.State, h.Sleep = core.HostOffline, &core.SleepRequest{} },
+		"draining": func(h *core.Host) { h.State = core.HostDraining },
+		"disabled": func(h *core.Host) { h.SchedulingDisabled = true },
+		"scheduled": func(h *core.Host) {
+			h.Unavailable = &core.HostUnavailability{Kind: core.UnavailableSchedule, Reason: "outside its schedule"}
+		},
+		"cleanup-full":   func(h *core.Host) { h.PendingLostCleanup = full },
+		"incompatible":   func(h *core.Host) { delete(h.Tags, "gpu") },
+		"runner-refused": nil,
+	} {
+		host := core.Host{ID: "gpu", State: core.HostOnline, LastSeenAt: now, Provider: "docker",
+			Tags: map[string]string{"gpu": "yes", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 4000}}
+		if change != nil {
+			change(&host)
+		}
+		busy := core.Worker{PoolID: "pool", HostID: "gpu", State: core.WorkerBusy, Resources: pool.Resources}
+		h := PoolHealth(pool, []core.Host{other, host}, []core.Worker{busy}, now)
+		if change == nil {
+			h.ApplyRunnerRefusal(core.RunnerRefusal{Version: "2.337.0", Refused: 100, LastAt: now}, now)
+		}
+		if h.HostBlocker != want {
+			t.Errorf("blocker %q, want %q (%v)", h.HostBlocker, want, h.Reasons)
+		}
+	}
+	// A host closed on purpose does not hide that the working one is down.
+	host := core.Host{State: core.HostOnline, LastSeenAt: now, Provider: "docker",
+		Tags: map[string]string{"gpu": "yes", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 4000}}
+	crashed, disabled, draining, held := host, host, host, host
+	crashed.LastSeenAt = now.Add(-time.Hour)
+	disabled.SchedulingDisabled = true
+	draining.State = core.HostDraining
+	held.HeldRunners = map[core.IsolationMode]string{pool.Isolation: "GitHub refuses this runner"}
+	for want, hosts := range map[string][]core.Host{
+		"offline":        {disabled, draining, held, crashed},
+		"runner-refused": {disabled, draining, held},
+		"draining":       {disabled, draining},
+	} {
+		if h := PoolHealth(pool, hosts, nil, now); h.HostBlocker != want {
+			t.Errorf("several hosts: blocker %q, want %q", h.HostBlocker, want)
+		}
+	} // While another host works, a failing one is named but the pool is healthy.
+	failing, working := host, host
+	failing.Name = "failing"
+	failing.RunnerStartRetries = map[core.RunnerStartKey]time.Time{{PoolID: pool.ID, Image: "runner:1", Isolation: pool.Isolation}: now}
+	starts := pool
+	starts.Image = "runner:1"
+	if h := PoolHealth(starts, []core.Host{failing, working}, nil, now); !h.Healthy || len(h.HostNotes) != 1 || !strings.HasPrefix(h.HostNotes[0], "failing: Runners keep failing") {
+		t.Errorf("one failing host: %+v", h)
+	}
+	failing.SchedulingDisabled = true
+	if h := PoolHealth(starts, []core.Host{failing, working}, nil, now); len(h.HostNotes) != 0 {
+		t.Errorf("a disabled host promises a retry: %v", h.HostNotes)
+	}
+	failing.SchedulingDisabled = false
+	if h := PoolHealth(starts, []core.Host{failing}, nil, now); h.Healthy || h.HostBlocker != "runner-start-retry" || len(h.HostNotes) != 0 {
+		t.Errorf("only a failing host: %+v", h)
+	}
+
+	if h := PoolHealth(pool, nil, nil, now); h.HostBlocker != "no-hosts" {
+		t.Errorf("no hosts: %q", h.HostBlocker)
+	}
+}

@@ -22,7 +22,7 @@ body:
     id: version
     attributes:
       label: RunnerHub version
-      placeholder: v0.1.1
+      placeholder: v0.1.2
     validations: {required: true}
   - type: dropdown
     id: install

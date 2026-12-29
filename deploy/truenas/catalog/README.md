@@ -13,9 +13,13 @@ deployment:
   one-time setup link; credentials of an existing App can instead be entered as
   masked form values, which the short-lived bootstrap container materializes
   into the app's private secrets storage;
-- control and scale-set containers get only `CHOWN`, `SETGID` and `SETUID`.
-  `test-live-start.sh` starts every rendered scenario in CI, because rendering
-  cannot show that an entrypoint needs more;
+- control and scale-set containers get only `CHOWN`, `SETGID` and `SETUID`; the
+  agent gets `CHOWN`, `DAC_OVERRIDE` and `FOWNER` to hand each worker its
+  credential. `test-live-start.sh` starts every rendered scenario in CI and
+  repeats that hand-over, because rendering and health checks cannot show that a
+  container needs more;
+- the agent's state is mounted at the same path as on the host, because the host
+  Docker daemon mounts files from it into workers;
 - RunnerHub's agent is the only long-running container with the host Docker
   socket;
 - runtime images use a versioned RunnerHub release tag rather than `latest`.
@@ -93,13 +97,17 @@ environment. Leave the field blank to add no key.
 
 1. Publish the `vX.Y.Z` release as `docs/RELEASE.md` describes
    and check that all four catalog images pull without credentials. The staged
-   package names `v0.1.0`.
+   package names `v0.1.1`.
 2. Add each release image's `@sha256:...` digest to its tag in `ix_values.yaml`,
    and set `app_version` in `app.yaml` to the same tag.
 3. Set `date_added` to the day of the pull request, and `lib_version` to the
-   newest library upstream, with its hash from `library/hashes.yaml`.
-4. Run the upstream port validator. The staged default is 30694, last validated
-   on December 26, 2026.
+   newest library upstream, with its hash from `library/hashes.yaml`. Set the
+   version in `validate.sh` too, and move the `upstream` commit in
+   `.github/workflows/deployment-ci.yml` to the newest one. CI checks the package
+   against that commit only, so it does not notice later upstream changes.
+4. Run the upstream port validator on the newest upstream commit. The staged default is 30757, last validated
+   on December 29, 2026. Open upstream pull requests may claim a port before they
+   merge, so check those too.
 5. Test a fresh install, restart and upgrade on TrueNAS, with a real GitHub App
    and a real job.
 6. Open the app request issue, then the app addition pull request. Copy only

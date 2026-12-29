@@ -43,6 +43,9 @@ func TestCancelledSignInSaysSoAndOffersAnother(t *testing.T) {
 			}
 			rec := answer(cookies)
 			body := rec.Body.String()
+			if !strings.Contains(body, "color-scheme:dark") || !strings.Contains(body, "background:#0b0f14") {
+				t.Fatal("sign-in problem page lost the dashboard dark theme")
+			}
 			if rec.Code != http.StatusBadRequest || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") ||
 				!strings.Contains(body, "You cancelled the sign-in on GitHub") || !strings.Contains(body, tc.again) || strings.Contains(body, "<script>") {
 				t.Fatalf("%d %s", rec.Code, body)

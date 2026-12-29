@@ -26,8 +26,9 @@ const (
 	// checked again after this time instead of the whole interval.
 	autoWakeGrace = 30 * time.Second
 	// autoWakeEvidenceTTL is when unconfirmed demand, notes and a listener's job
-	// count are forgotten. A listener confirms its count each time GitHub answers
-	// a poll, which takes up to about a minute, and reports it every 10 seconds.
+	// count are forgotten. An idle listener asks GitHub for its count about every
+	// two minutes, retries a failure within a minute, and reports it every 10
+	// seconds.
 	autoWakeEvidenceTTL = 3 * time.Minute
 
 	waitHostWaking  = "host_waking"

@@ -194,7 +194,7 @@ func (p *Provider) startBudgetContainer(ctx context.Context, ref, workerID, pool
 func (p *Provider) budgetRunArgs(container, workerID, poolID string, resources core.Resources, weight int) []string {
 	args := []string{
 		"run", "-d",
-		"--pull", p.cfg.PullPolicy,
+		"--pull", p.helperPullPolicy(),
 		"--name", container,
 		"--label", "io.runnerhub.worker=" + workerID,
 		"--label", "io.runnerhub.pool=" + poolID,

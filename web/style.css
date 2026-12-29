@@ -329,6 +329,7 @@ pre{white-space:pre-wrap;margin:12px 0 0;color:var(--muted)}
 .data-warning{padding:10px 12px;margin-top:12px;border:1px solid rgba(210,153,34,.4);
   border-radius:9px;background:var(--yellow-bg);color:#f3d68e;font-size:12px;overflow-wrap:anywhere}
 .pool-status-table td{white-space:normal;min-width:90px}
+.pool-status-table .pool-warm{min-width:8.5rem;overflow-wrap:anywhere}
 .pool-status-table td:first-child{font-weight:600;min-width:140px}
 .pool-advanced{margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
 .pool-advanced summary{font-size:12px}
@@ -349,6 +350,18 @@ pre{white-space:pre-wrap;margin:12px 0 0;color:var(--muted)}
   .fleet-stat .stat-detail{font-size:11px}
   .fleet-stat strong{font-size:22px}
   .runner-filters{width:100%;justify-content:space-between}
+  #active-runners table,#active-runners tbody,#active-runners tr{display:block}
+  #active-runners tr:first-child{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+  #active-runners tr+tr{padding:8px 0}
+  #active-runners tr+tr+tr{border-top:1px solid var(--border-strong)}
+  #active-runners td{
+    display:grid;grid-template-columns:40% minmax(0,1fr);gap:8px;
+    padding:4px 10px;border:0;white-space:normal;overflow-wrap:anywhere
+  }
+  #active-runners td::before{content:attr(data-label);color:var(--muted-strong);font-size:12px}
+  #active-runners td.empty-cell{display:none}
+  #active-runners .cell-wrap{width:auto;max-width:none}
+  #active-runners button{max-width:100%;white-space:normal}
 }
 @media(max-width:340px){
   .fleet-stats{grid-template-columns:1fr}
@@ -385,6 +398,7 @@ pre{white-space:pre-wrap;margin:12px 0 0;color:var(--muted)}
 .history-filters label{font-size:12px;color:var(--muted);flex:1 1 180px;min-width:140px}
 .history-filters input,.history-filters select{width:100%;min-height:36px}
 .history-filters button{flex:0 0 auto;min-height:36px}
+.history-filters details{flex:1 1 100%}
 .history-pager{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px}
 .history-pager button{min-width:75px}
 @media(max-width:700px){

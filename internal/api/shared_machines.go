@@ -56,11 +56,11 @@ func detectSharedMachineAlerts(hosts []core.Host) []fleetAlertCandidate {
 	for _, g := range fleet.DetectSharedMachineMismatches(hosts) {
 		out = append(out, fleetAlertCandidate{
 			ID:    "shared-machine:" + g.ID,
-			Title: "Hosts " + strings.Join(g.HostNames, ", ") + " may share one machine but not a placement domain",
-			Detail: "Agent-reported machine fingerprints (" + strings.Join(g.Sources, ", ") + ") match, but the hosts use placement domains " +
+			Title: "Hosts " + strings.Join(g.HostNames, ", ") + " may share one machine but not a machine group",
+			Detail: "Agent-reported machine fingerprints (" + strings.Join(g.Sources, ", ") + ") match, but the hosts use separate machine groups (placement domains): " +
 				strings.Join(g.PlacementDomainKeys, ", ") + ". If they are the same machine, the scheduler counts its CPU and memory more than once. " +
-				"Fingerprints are reported by the agents and are not independently verified. After verifying, an admin can assign placement domain " + g.SuggestedPlacementDomainID +
-				" from Compute or POST /api/v1/hosts/shared-machines/" + g.ID + "/placement-domain. If they are different machines, regenerate the cloned /etc/machine-id.",
+				"Fingerprints are reported by the agents and are not independently verified. After verifying, an admin can choose Group these agents in Compute, which suggests the group " + g.SuggestedPlacementDomainID +
+				", or POST /api/v1/hosts/shared-machines/" + g.ID + "/placement-domain. If they are different machines, regenerate the cloned /etc/machine-id.",
 			Href: "#compute-section", Severity: "warning", Cause: "shared_machine_placement_domain", Type: "host", EntityID: g.HostIDs[0],
 		})
 	}
@@ -109,7 +109,7 @@ type sharedMachineDomainResult struct {
 // heartbeats and reservations are ordered entirely before or after it.
 func (s *Service) assignSharedMachinePlacementDomain(w http.ResponseWriter, r *http.Request) {
 	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
-		problem(w, http.StatusForbidden, errors.New("admin access required to assign a shared-machine placement domain"))
+		problem(w, http.StatusForbidden, errors.New("admin access required to assign a machine group"))
 		return
 	}
 	var in assignSharedMachineDomainRequest
@@ -177,12 +177,12 @@ func planSharedMachineDomain(hosts []core.Host, workers []core.Worker, groupID, 
 		domain = group.SuggestedPlacementDomainID
 	}
 	if domain == "" || fleet.DomainUsedOutsideGroup(hosts, group, domain) {
-		return nil, domain, nil, sharedMachineRefusal{http.StatusConflict, "placement domain " + domain +
-			" is already used by a host outside this group; choose another ID, or use host PATCH to merge deliberately"}
+		return nil, domain, nil, sharedMachineRefusal{http.StatusConflict, "machine group " + domain +
+			" is already used by a host outside this group; choose another name, or use host PATCH to merge deliberately"}
 	}
 	if stranded := strandedDomainHosts(hosts, workers, group, domain); len(stranded) > 0 {
-		return nil, domain, nil, sharedMachineRefusal{http.StatusConflict, "refusing to move group members out of a placement domain still shared with hosts holding active workers or reservations: " +
-			strings.Join(stranded, ", ") + "; drain those hosts or move them to the new domain with PATCH first"}
+		return nil, domain, nil, sharedMachineRefusal{http.StatusConflict, "refusing to move group members out of a machine group still shared with hosts holding active workers or reservations: " +
+			strings.Join(stranded, ", ") + "; drain those hosts or move them to the new group with PATCH first"}
 	}
 	moves := map[string]string{}
 	for _, h := range hosts {

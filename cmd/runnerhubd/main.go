@@ -22,6 +22,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/infraretry"
 	"github.com/eutelic/runnerhub/internal/machinebootstrap"
 	"github.com/eutelic/runnerhub/internal/mcpaccess"
+	"github.com/eutelic/runnerhub/internal/ownerclaim"
 	"github.com/eutelic/runnerhub/internal/policy"
 	"github.com/eutelic/runnerhub/internal/readiness"
 	"github.com/eutelic/runnerhub/internal/reconcile"
@@ -59,6 +60,8 @@ func main() {
 	// Before the database is opened, so a refused upgrade leaves it as it was.
 	must(auth.CheckSecretLengths(os.Getenv))
 	must(checkAPIKeys(os.Getenv("RUNNERHUB_API_KEYS")))
+	owner, err := ownerclaim.ConfiguredOwner(os.Getenv("RUNNERHUB_GITHUB_OWNER"))
+	must(err)
 	enroll := mustEnv("RUNNERHUB_ENROLLMENT_TOKEN")
 	agentSecret := mustEnv("RUNNERHUB_AGENT_SECRET")
 	dbPath := env("RUNNERHUB_DB", "runnerhub.db")
@@ -103,7 +106,7 @@ func main() {
 		hasAdminKey(auth.ParseKeys(os.Getenv("RUNNERHUB_API_KEYS")))
 	var githubBrowser *githubauth.Manager
 	if !appSetupMode {
-		githubBrowser = newGitHubBrowserAuth(appClientID, clientSecret, appSlug, publicURL, dbPath, appDir, dashboardApp, queueTokens)
+		githubBrowser = newGitHubBrowserAuth(appClientID, clientSecret, appSlug, publicURL, dbPath, appDir, owner, dashboardApp, queueTokens)
 	}
 	allowed, err := allowedImages()
 	must(err)
@@ -127,7 +130,7 @@ func main() {
 	}
 	var appSetup *githubappsetup.Manager
 	if appSetupMode {
-		appSetup = newAppSetup(appDir, publicURL, filepath.Join(authStateDir(dbPath), githubauth.OwnerFileName), authm, stop)
+		appSetup = newAppSetup(appDir, publicURL, filepath.Join(authStateDir(dbPath), githubauth.OwnerFileName), owner, authm, stop)
 	}
 	deployerBootstrap := &deployer.BootstrapManager{
 		Root:             deployerRoot,
@@ -239,7 +242,8 @@ func main() {
 	if oidcUnixSocket != "" {
 		must(startOIDCProxyUnixListener(ctx, oidcUnixSocket, svc.Handler()))
 	}
-	server := &http.Server{Addr: addr, Handler: svc.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20, TLSConfig: tlsCfg}
+	server := newHTTPServer(svc.Handler())
+	server.Addr, server.TLSConfig = addr, tlsCfg
 	go func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -410,6 +414,14 @@ func buildServerTLSConfig(addr, certFile, keyFile string, oidcClientCAs *x509.Ce
 	return tlsCfg
 }
 
+// newHTTPServer returns a server without an address. A whole request must arrive
+// within ReadTimeout, or a client could keep its connection open for good by
+// announcing a body and never sending it. The largest JSON body is 1 MiB; cache
+// uploads lift the limit.
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20}
+}
+
 func loadOIDCProxyClientCAs(path string) (*x509.CertPool, error) {
 	// #nosec G304 G703 -- trusted operator CA file path from RUNNERHUB_OIDC_PROXY_CLIENT_CA_FILE.
 	pemData, err := os.ReadFile(path)
@@ -439,14 +451,9 @@ func startOIDCProxyUnixListener(ctx context.Context, sockPath string, handler ht
 		_ = ln.Close()
 		return fmt.Errorf("chmod OIDC proxy unix socket: %w", err)
 	}
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-		ConnContext: func(connCtx context.Context, _ net.Conn) context.Context {
-			return auth.WithTrustedOIDCProxy(connCtx)
-		},
+	srv := newHTTPServer(handler)
+	srv.ConnContext = func(connCtx context.Context, _ net.Conn) context.Context {
+		return auth.WithTrustedOIDCProxy(connCtx)
 	}
 	go func() {
 		<-ctx.Done()
@@ -652,11 +659,12 @@ func publicURLFrom(getenv func(string) string) string {
 	return u.String()
 }
 
-func newAppSetup(dir, publicURL, ownerFile string, authm *auth.Manager, stop func()) *githubappsetup.Manager {
+func newAppSetup(dir, publicURL, ownerFile, owner string, authm *auth.Manager, stop func()) *githubappsetup.Manager {
 	m, err := githubappsetup.New(githubappsetup.Config{
 		Dir:       dir,
 		PublicURL: publicURL,
 		OwnerFile: ownerFile,
+		Owner:     owner,
 		APIURL:    env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"),
 		Authorize: adminKeyAuthorizer(authm),
 		OnConfigured: func() {
@@ -718,7 +726,7 @@ func newGitHubBackend(issuer, slug string, savedKey []byte) (githubrunner.Backen
 
 // newGitHubBrowserAuth returns nil when browser sign-in is not configured and
 // exits when it is only partially configured.
-func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDir string, dashboardApp bool, queueTokens githubauth.QueueTokenSource) *githubauth.Manager {
+func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDir, owner string, dashboardApp bool, queueTokens githubauth.QueueTokenSource) *githubauth.Manager {
 	if clientSecret == "" && publicURL == "" {
 		return nil
 	}
@@ -737,7 +745,7 @@ func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDi
 	if dashboardApp {
 		bindingDir = appDir
 	}
-	m, err := githubauth.New(githubauth.Config{ClientID: clientID, ClientSecret: clientSecret, AppSlug: slug, PublicURL: publicURL, APIURL: env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"), StateDir: authStateDir(dbPath), QueueTokens: queueTokens, BindingDir: bindingDir, RequireBinding: dashboardApp})
+	m, err := githubauth.New(githubauth.Config{ClientID: clientID, ClientSecret: clientSecret, AppSlug: slug, PublicURL: publicURL, APIURL: env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com"), StateDir: authStateDir(dbPath), QueueTokens: queueTokens, BindingDir: bindingDir, RequireBinding: dashboardApp, Owner: owner})
 	must(err)
 	return m
 }

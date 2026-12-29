@@ -293,7 +293,7 @@ questions:
                 label: Port Number
                 schema:
                   type: int
-                  default: 30694
+                  default: 30757
                   min: 1
                   max: 65535
                   required: true
@@ -482,7 +482,7 @@ questions:
 
         - variable: agent_state
           label: Agent State Storage
-          description: Stores Docker-agent state.
+          description: Stores Docker-agent state. A host path must be an empty directory used only by RunnerHub, because the agent makes it private.
           schema:
             type: dict
             attrs:
@@ -763,7 +763,7 @@ questions:
             type: list
             default: []
             items:
-              - variable: storageEntry
+              - variable: storage_entry
                 label: Storage Entry
                 schema:
                   type: dict

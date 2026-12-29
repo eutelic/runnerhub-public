@@ -128,7 +128,7 @@ async function record(browser,capture){
   await page.locator('#history-results .state-good').first().waitFor();
   assert.equal(await page.locator('#history-results .state-good').count(),3);
   await page.evaluate(()=>{
-    const history=document.querySelector('#worker-history-section');
+    const history=document.querySelector('#activity-section');
     window.scrollBy(0,history.getBoundingClientRect().top-document.querySelector('.app-header').offsetHeight-14);
   });
   await label(3,'Review completed jobs in Worker history.');

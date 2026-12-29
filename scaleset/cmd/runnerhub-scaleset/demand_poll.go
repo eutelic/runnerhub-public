@@ -27,8 +27,15 @@ func (p *demandPoller) waitingForCapacity() bool {
 	return s.hasAssignedStats && s.count() < desiredRunnerTarget(0, s.max, s.lastAssignedJobs)
 }
 
+// A worker counted at the last delivery can disappear before its job
+// starts. Check again until GitHub reports all assignments running.
+func (p *demandPoller) shouldCheckWorkers() bool {
+	s := p.scaler
+	return s.hasAssignedStats && (s.lastAssignedJobs > s.lastRunningJobs || p.waitingForCapacity())
+}
+
 func (p *demandPoller) GetMessage(ctx context.Context, lastMessageID, maxCapacity int) (*scaleset.RunnerScaleSetMessage, error) {
-	if !p.waitingForCapacity() {
+	if !p.shouldCheckWorkers() {
 		return p.Client.GetMessage(ctx, lastMessageID, maxCapacity)
 	}
 	type result struct {
@@ -61,8 +68,8 @@ func (p *demandPoller) GetMessage(ctx context.Context, lastMessageID, maxCapacit
 				p.scaler.logger.Warn("retry assigned demand during long poll", "pool", p.scaler.hub.poolID, "failure", listenerFailureSummary(err))
 			}
 			// Always join the poll before returning ownership to the SDK,
-			// including during shutdown. Only an outstanding deficit re-arms.
-			if preflight.Err() == nil && p.waitingForCapacity() {
+			// including during shutdown.
+			if preflight.Err() == nil && p.shouldCheckWorkers() {
 				timer.Reset(assignedDemandRetryInterval)
 			}
 		case <-timer.C:

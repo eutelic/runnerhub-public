@@ -539,7 +539,7 @@ function organizationMigrationSettings(pool,allowed,existing){
     ['Size per runner',cpuCores(pool.resources?.cpuMillis)+' CPU · '+gib(pool.resources?.memoryBytes)+' GiB RAM · '+
       (pool.resources?.diskBytes?gib(pool.resources.diskBytes)+' GiB disk':'no disk limit')+(pool.resources?.gpus?' · '+pool.resources.gpus+' GPU':'')+(pool.autoTuneResources?' · sized automatically':''),null],
     ['Warm runners',pool.minIdle||pool.adaptiveWarmMax?(pool.adaptiveWarmMax?'adaptive, 0 to '+pool.adaptiveWarmMax+' (minimum idle '+pool.minIdle+')':pool.minIdle)+' for up to '+(pool.maxIdleAgeSeconds||1800)+' s':'none',null],
-    ['Admission weight',String(pool.admissionWeight||1),null],
+    ['Runners per turn',String(pool.admissionWeight||1),null],
     ['Runner image',pool.image||'chosen by the host',null],
     ['Required machine tags',Object.entries(pool.hostSelector||{}).map(x=>x.join('=')).sort().join(', ')||'none',null]
   ];

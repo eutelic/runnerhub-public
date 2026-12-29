@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -193,6 +194,7 @@ func (t *githubRateLimitTracker) detail(now time.Time) string {
 func waitForGitHubCooldown(ctx context.Context, tracker *githubRateLimitTracker, registration bool) {
 	for {
 		until, limited := tracker.requestCooldown(time.Now(), registration)
+		recordJobCountLimit(ctx, limited)
 		if !limited {
 			return
 		}
@@ -247,9 +249,13 @@ func newGitHubRetryClient(tracker *githubRateLimitTracker) *retryablehttp.Client
 		// GitHub also reports installation rate limiting as HTTP 403, not
 		// only 429. Retry those responses according to reset/retry headers,
 		// but never retry ordinary permission-related 403s.
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			recordJobCountLimit(ctx, true)
+		}
 		if resp != nil && resp.StatusCode == http.StatusForbidden &&
 			(strings.TrimSpace(resp.Header.Get("Retry-After")) != "" ||
 				strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining")) == "0") {
+			recordJobCountLimit(ctx, true)
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
@@ -626,8 +632,12 @@ type scaler struct {
 	hub        runnerHubClient
 	logger     *slog.Logger
 
-	// The SDK calls Scale serially. Keep only the most recent message's demand.
+	// The SDK calls Scale serially. Only GitHub statistics set demand.
+	readScaleSet            func(context.Context, int) (*scaleset.RunnerScaleSet, error)
+	lastStatistics          time.Time
+	lastStatsLookup         time.Time
 	lastAssignedJobs        int
+	lastRunningJobs         int
 	hasAssignedStats        bool
 	jobStats                *jobStatsCell // may be nil
 	reportedAdmissionDemand bool
@@ -678,9 +688,9 @@ func (s *scaler) syncWorkers(workers []workerResponse) {
 // Scale implements the v0.5.0 listener protocol. Acknowledgement happens in
 // the SDK only after this method succeeds, so all operations must be retryable.
 func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMessage) error {
-	s.jobStats.observe(message, time.Now())
 	if message == nil {
 		s.lastEmptyPoll = time.Now()
+		s.refreshJobStatistics(ctx)
 		if s.hasAssignedStats {
 			if _, err := s.HandleDesiredRunnerCount(ctx, s.lastAssignedJobs); err != nil && ctx.Err() == nil {
 				// An empty poll has no acknowledgment to preserve. Keep the
@@ -690,6 +700,7 @@ func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMess
 		}
 		return nil
 	}
+	s.jobStats.observe(message, time.Now())
 	if err := s.checkOrganizationJobs(message); err != nil {
 		return err
 	}
@@ -719,6 +730,18 @@ func (s *scaler) Scale(ctx context.Context, message *scaleset.RunnerScaleSetMess
 	s.hasAssignedStats = message.Statistics != nil
 	if s.hasAssignedStats {
 		s.lastAssignedJobs = message.Statistics.TotalAssignedJobs
+		s.lastRunningJobs = message.Statistics.TotalRunningJobs
+		s.lastStatistics = time.Now()
+		// Offers carry counts from before AcquireJobs. If the corresponding
+		// assignment never arrives, check again on the next empty poll.
+		if len(message.JobAvailableMessages) > 0 {
+			s.lastStatistics = time.Time{}
+		}
+	} else {
+		s.lastStatistics = time.Time{}
+		s.refreshJobStatistics(ctx)
+	}
+	if s.hasAssignedStats {
 		if _, err := s.HandleDesiredRunnerCount(ctx, s.lastAssignedJobs); err != nil {
 			return fmt.Errorf("reconcile scale-set desired runners: %w", err)
 		}
@@ -1173,6 +1196,17 @@ func listenerRetryStatus(retry listenerRetryState) string {
 	return detail
 }
 
+// A pool can wait minutes for its turn if many others keep failing. Say so,
+// or it looks silent. Every change is audited, so the text has no times. It
+// also leaves out upstreamInfo, whose cooldown has always ended by now.
+func listenerWaitingTurn(retry listenerRetryState) (state, detail string) {
+	detail = "waiting for its turn to connect to GitHub"
+	if retry.lastFailure == "" {
+		return "pending", detail
+	}
+	return "backing_off", detail + "; last failure: " + retry.lastFailure
+}
+
 // Record a successful 409 recovery as a resolved incident, never as a warning.
 // Only fixed failure classifications are accepted in server-backed status.
 func listenerRecoveryStatus(retry listenerRetryState, at time.Time) string {
@@ -1420,6 +1454,42 @@ func loadManagerConfig(ctx context.Context) (config, error) {
 	return c, nil
 }
 
+// listenerStartOrder starts after each installation's previous winner and wraps
+// once. Otherwise two pools that repeatedly connect then fail can alternate
+// forever, keeping later pools from ever getting a session.
+func listenerStartOrder(desired map[string]managedConfig, lastStarted map[int64]string) []string {
+	poolIDs := make([]string, 0, len(desired))
+	for key := range desired {
+		poolIDs = append(poolIDs, key)
+	}
+	sort.Slice(poolIDs, func(i, j int) bool {
+		a, b := poolIDs[i], poolIDs[j]
+		wrappedA := a <= lastStarted[desired[a].AppInstallationID]
+		wrappedB := b <= lastStarted[desired[b].AppInstallationID]
+		if wrappedA != wrappedB {
+			return !wrappedA
+		}
+		return a < b
+	})
+	return poolIDs
+}
+
+// startCandidates lists the pools that may start now. After a tick, turnOf is
+// zero and every pool may. When a pool becomes ready, only the others of its
+// GitHub App installation may, and none that failed: a listener can connect
+// and then fail, so passing the turn to those would repeat bursts of sessions
+// for as long as GitHub has the problem.
+func startCandidates(desired map[string]managedConfig, lastStarted map[int64]string, retries map[string]listenerRetryState, turnOf int64) []string {
+	poolIDs := listenerStartOrder(desired, lastStarted)
+	if turnOf == 0 {
+		return poolIDs
+	}
+	return slices.DeleteFunc(poolIDs, func(key string) bool {
+		_, failed := retries[key]
+		return failed || desired[key].AppInstallationID != turnOf
+	})
+}
+
 func runDynamicManager(ctx context.Context, base config) error {
 	hub := runnerHubClient{
 		base:  base.ControlURL,
@@ -1429,6 +1499,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 	active := map[string]managedListener{}
 	desired := map[string]managedConfig{}
 	retries := map[string]listenerRetryState{}
+	lastStarted := map[int64]string{}
 	rateLimits := map[int64]*githubRateLimitTracker{}
 	trackerFor := func(installationID int64) *githubRateLimitTracker {
 		tracker := rateLimits[installationID]
@@ -1450,7 +1521,8 @@ func runDynamicManager(ctx context.Context, base config) error {
 		}
 	}
 
-	reconcile := func() {
+	// See startCandidates for turnOf.
+	reconcile := func(turnOf int64) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -1492,12 +1564,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 		// Launch one new listener per GitHub App installation per cycle.
 		// Starting every configured repository at once produces a burst of
 		// scale-set auth/discovery calls on shared GitHub App credentials.
-		// Stable ordering also makes startup progression observable.
-		poolIDs := make([]string, 0, len(desired))
-		for key := range desired {
-			poolIDs = append(poolIDs, key)
-		}
-		sort.Strings(poolIDs)
+		poolIDs := startCandidates(desired, lastStarted, retries, turnOf)
 		startedInstallations := map[int64]bool{}
 		for _, key := range poolIDs {
 			item := desired[key]
@@ -1524,6 +1591,8 @@ func runDynamicManager(ctx context.Context, base config) error {
 				continue
 			}
 			if startedInstallations[item.AppInstallationID] {
+				state, detail := listenerWaitingTurn(retries[key])
+				_ = hub.scaleSetStatus(ctx, key, state, detail)
 				continue
 			}
 			cfg := configFromManaged(base, item)
@@ -1533,6 +1602,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 			childCtx, childCancel := context.WithCancel(ctx)
 			active[key] = managedListener{identity: identity, cancel: childCancel, fingerprint: fingerprint, installation: cfg.cleanupInstallation, jobStats: cfg.jobStats}
 			startedInstallations[item.AppInstallationID] = true
+			lastStarted[item.AppInstallationID] = key
 			_ = hub.scaleSetStatus(ctx, key, "starting", "")
 			slog.Info("starting managed scale-set listener", "pool", key, "repository", item.RegistrationURL, "name", item.Name)
 			listeners.Add(1)
@@ -1560,7 +1630,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 	if err := setReadiness(false); err != nil {
 		slog.Error("clear initial scale-set readiness", "error", err)
 	}
-	reconcile()
+	reconcile(0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -1582,7 +1652,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 			}
 			return ctx.Err()
 		case <-ticker.C:
-			reconcile()
+			reconcile(0)
 		case result := <-results:
 			running, ok := active[result.key]
 			if !ok || running.fingerprint != result.fingerprint {
@@ -1601,6 +1671,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 				if running.stopping {
 					continue
 				}
+				firstReady := !running.ready
 				running.ready = true
 				if retry, ok := retries[result.key]; ok && retry.fingerprint == result.fingerprint {
 					running.recoveryDetail = listenerRecoveryStatus(retry, time.Now())
@@ -1609,6 +1680,12 @@ func runDynamicManager(ctx context.Context, base config) error {
 				delete(retries, result.key)
 				updateReadiness()
 				_ = hub.reportStatus(ctx, running.report(result.key, time.Now()))
+				if firstReady {
+					// Give the next pool its turn now. With many pools, one start
+					// per tick would leave the last without jobs for minutes after
+					// every restart.
+					reconcile(desired[result.key].AppInstallationID)
+				}
 				continue
 			}
 			if blockListenerOnSessionCloseFailure(active, result.key, result.err) {
@@ -1626,7 +1703,7 @@ func runDynamicManager(ctx context.Context, base config) error {
 				updateReadiness()
 				// Do not start a replacement until runListener has returned, which
 				// includes closing its GitHub message session.
-				reconcile()
+				reconcile(0)
 				continue
 			}
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
@@ -1813,26 +1890,27 @@ func runListener(ctx, managerCtx context.Context, c config, onReady func(), onCl
 	sc := &scaler{
 		allowedRepositories: allowed,
 
-		journal:    journal,
-		min:        c.MinRunners,
-		max:        c.MaxRunners,
-		scaleSetID: set.ID,
-		github:     gh,
-		jobs:       sessions,
-		hub:        hub,
-		logger:     slog.Default(),
-		jobStats:   c.jobStats,
+		journal:      journal,
+		min:          c.MinRunners,
+		max:          c.MaxRunners,
+		scaleSetID:   set.ID,
+		github:       gh,
+		jobs:         sessions,
+		hub:          hub,
+		logger:       slog.Default(),
+		jobStats:     c.jobStats,
+		readScaleSet: gh.GetRunnerScaleSetByID,
 	}
 
-	poller := &demandPoller{Client: sessions, scaler: sc}
+	capacity := &capacityPoller{Client: sessions, assigned: func() int { return sc.lastAssignedJobs }, capacity: initialCapacity}
+	poller := &demandPoller{Client: capacity, scaler: sc}
 	l, err := listener.New(poller, listener.Config{ScaleSetID: set.ID, MaxRunners: c.MaxRunners, Logger: slog.Default()})
 	if err != nil {
 		return fmt.Errorf("listener: %w", err)
 	}
-	l.SetMaxRunners(initialCapacity)
 	capacityCtx, stopCapacity := context.WithCancel(ctx)
 	defer stopCapacity()
-	go refreshAdvertisedCapacity(capacityCtx, hub, c.MaxRunners, l, initialCapacity, 10*time.Second)
+	go refreshAdvertisedCapacity(capacityCtx, hub, c.MaxRunners, capacity, initialCapacity, 10*time.Second)
 	if err := sc.syncActiveWorkers(ctx); err != nil {
 		return fmt.Errorf("recover registration owners: %w", err)
 	}

@@ -364,11 +364,12 @@ func listenerAlertSignalUnknown(alert store.FleetAlert, pools []core.RunnerPool,
 			// even if an earlier pool has missing or stale telemetry.
 			return false
 		}
-		if !fresh || status.State == "disabled" {
+		if !fresh || status.State == "disabled" || status.State == "pending" {
 			unknown = true
 		}
 	}
-	// Missing/stale telemetry for any connected pool cannot prove recovery.
+	// Missing/stale telemetry for any connected pool cannot prove recovery,
+	// and neither can a pool that waits for its first turn.
 	return connected > 0 && unknown
 }
 
@@ -511,10 +512,13 @@ func detectListenerFleetAlerts(pools []core.RunnerPool, statuses []scaleSetStatu
 		}
 		connected++
 		status, exists := statusByPool[pool.ID]
-		if !exists || status.State == "disabled" {
+		statusFresh := exists && !status.UpdatedAt.IsZero() && now.Sub(status.UpdatedAt) <= listenerStatusFreshness
+		// Listeners start one at a time after a restart. A pool still waiting
+		// for its first turn says nothing about the fleet yet. A pending state
+		// that nobody renews means the listener process itself is missing.
+		if !exists || status.State == "disabled" || (status.State == "pending" && statusFresh) {
 			allStatusesKnown = false
 		}
-		statusFresh := exists && !status.UpdatedAt.IsZero() && now.Sub(status.UpdatedAt) <= listenerStatusFreshness
 		if statusFresh && status.State == "ready" {
 			ready++
 		}

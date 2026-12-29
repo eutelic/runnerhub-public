@@ -243,6 +243,10 @@ cmd_up() {
     esac
   done
   check_config
+  if [ "$ref" = local ]; then
+    docker buildx version >/dev/null 2>&1 ||
+      fail "Building local images requires Docker Buildx. Install docker-buildx-plugin (docker-buildx in some distributions), then check it with docker buildx version."
+  fi
   lock
   start_daemon
 

@@ -74,6 +74,7 @@ For image-based Docker, configure `RUNNERHUB_PUBLIC_URL`, `RUNNERHUB_GITHUB_APP_
 RUNNERHUB_GITHUB_APP_ID=123456789
 RUNNERHUB_GITHUB_APP_CLIENT_ID=Iv1.your-client-id
 RUNNERHUB_GITHUB_APP_SLUG=your-app-slug
+RUNNERHUB_GITHUB_OWNER=your-github-login
 RUNNERHUB_PUBLIC_URL=http://runnerhub-host:8080
 RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=/absolute/path/github-app.pem
 RUNNERHUB_GITHUB_CLIENT_SECRET_FILE=/absolute/path/github-client-secret
@@ -121,13 +122,12 @@ for target in control agent scaleset; do
   docker build -f deploy/docker/Dockerfile --target "$target" -t "ghcr.io/eutelic/runnerhub-$target:local" .
 done
 RUNNERHUB_IMAGE_TAG=local bash deploy/docker/init-release-env.sh
-sudo mkdir -p /var/lib/runnerhub
-docker compose --env-file deploy/docker/.env -f deploy/docker/compose.release.yaml up -d --pull never
+bash deploy/docker/start-release.sh --pull never
 ```
 
 **Add machine** can't use these images: the new machine pulls the agent from a registry, and `runnerhub-agent:local` is in none. Before you add one, set `RUNNERHUB_MACHINE_AGENT_IMAGE` in `deploy/docker/.env` to an image it can pull, either a published release such as `ghcr.io/eutelic/runnerhub-agent:vX.Y.Z` or your own build pushed to your registry, and run the last command again.
 
-`init-release-env.sh` refuses to overwrite an existing `.env`, such as one made for the source Compose stack. Pass it another file name in that case, and use that name with `--env-file`.
+`init-release-env.sh` refuses to overwrite an existing `.env`, such as one made for the source Compose stack. In that case, use `RUNNERHUB_IMAGE_TAG=local bash deploy/docker/init-release-env.sh release.env` and start with `docker compose --env-file release.env -f deploy/docker/compose.release.yaml up -d --pull never`.
 
 ### GitHub Enterprise Server
 
@@ -176,9 +176,11 @@ Complete sign-in in the browser where you started it. RunnerHub checks an HttpOn
 
 An existing owner keeps ownership. For a new installation, the rules depend on how you configured the App.
 
-- **Environment variables.** The first GitHub account to complete confirmation becomes owner.
+- **Environment variables.** The first GitHub account to complete confirmation becomes owner. GitHub also limits who can sign in: only members of the organization that owns the App can authorize a private App, and any GitHub user can authorize a public one.
 - **Personal App created at `/setup/github-app`.** GitHub reports which account owns the new App. Setup checks that it is a personal account, asks you to confirm it and records it as owner. If `github-owner` is lost, sign in as that account and confirm to restore ownership.
 - **Organization App created at `/setup/github-app`.** Setup verifies the organization. GitHub does not identify the member who created the App, so setup gives the browser a single-use HttpOnly claim cookie valid for one hour. Only its digest and expiry are stored in `github-owner-claim`. Sign in and confirm from that browser before the hour ends.
+
+To reserve ownership for your account, set `RUNNERHUB_GITHUB_OWNER` to your GitHub account name before the first start. Use a personal account name, not an organization. This works for every way of creating the App: RunnerHub then refuses a personal App of another account, and every other account that tries to become owner. It does not change an owner that is already recorded.
 
 Dashboard setup saves `github-owner-binding` alongside the App credentials in `RUNNERHUB_GITHUB_APP_DIR`. For a new organization App this initially requires a claim. After confirmation, the binding names the verified owner. Losing the auth state directory does not reopen first-come ownership.
 

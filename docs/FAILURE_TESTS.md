@@ -24,6 +24,12 @@ Each test runs the real scale-set listener binary, control-plane API, SQLite dat
 
 | Scenario | Test |
 | --- | --- |
+| Queue token expires during polling, acquisition and acknowledgement, with transient 503s | `TestPickupAfterBrokerRetries` |
+| GitHub offers the same job again after cancelling its first assignment | `TestPickupAfterRequeueBeforeStart` |
+| A host returns while the listener is polling with zero capacity | `TestPickupAfterZeroCapacityPoll` |
+| A runner dies during a long poll before starting its assigned job | `TestPickupAfterRunnerDiesDuringLongPoll` |
+| GitHub assigns a job without sending any message | `TestPickupAfterSilentAssignment` |
+| Acquisition succeeds but the assignment message or its counts are missing | `TestPickupAfterIncompleteAssignment` |
 | Listener restarts or is killed with jobs queued | `TestListenerRestartWithQueuedJobs` |
 | Listener is down while running jobs finish | `TestListenerRestartWhileJobsFinish` |
 | Listener is killed while requesting a runner | `TestListenerKilledDuringAdmission` |
@@ -46,6 +52,18 @@ Each test runs the real scale-set listener binary, control-plane API, SQLite dat
 | Listener is killed after GitHub creates a runner, before the reply | `TestListenerKilledBeforeRunnerReply` |
 
 Tests where every host returns also check that no containers, registrations, active workers or messages are left, and that no job started twice.
+
+## Jobs waiting during a long poll
+
+The listener checks capacity every 10 seconds. If a host becomes available while a poll advertises zero capacity, the listener interrupts that poll and asks again with the new capacity. It keeps the session and the last message ID. While GitHub reports an assignment that hasn't started, the listener also checks for workers that disappeared every 10 seconds. It requests a replacement only after RunnerHub confirms a shortage and admission succeeds.
+
+The host-return and runner-exit tests hold a poll open for up to 50 seconds. They use a fake GitHub service and a fake container runtime. Live GitHub timing and real hardware were not tested.
+
+## Missing job counts
+
+A job can stay queued even though the listener says ready. The listener now checks the scale set's counts on the first empty poll after a minute without new counts. It checks sooner if a message has no counts or if an offer is followed by an empty poll. Lookups for a pool are at least 30 seconds apart, with a 10-second timeout. An idle pool makes about one every two minutes. GitHub server errors can be retried within that timeout. Only assigned jobs count toward the worker target. An available job still needs GitHub to offer or assign it.
+
+The tests use a fake that returns up-to-date statistics when asked for a scale set by ID. We haven't confirmed this with live GitHub. If the lookup fails or returns no counts, the listener keeps polling and retries the lookup automatically.
 
 ## Host lost before a job starts
 

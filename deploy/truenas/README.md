@@ -1,18 +1,10 @@
 # Deploy RunnerHub on TrueNAS SCALE
 
-This is the supported image-based deployment path for TrueNAS SCALE 24.10+.
+This guide installs RunnerHub as a **Custom App via YAML** on TrueNAS SCALE 24.10+. You'll create a GitHub App, install RunnerHub on the NAS, then connect a trusted private repository from the dashboard.
 
-RunnerHub now uses a **deploy first, connect repositories from the browser later** flow:
+Download **Source code (tar.gz)** from the [release](https://github.com/eutelic/runnerhub-public/releases/latest) and unpack it. Run the commands from the top of the source tree. The Docker self-hosting bundle doesn't include the TrueNAS scripts. Run the host preflight and verification on the NAS.
 
-1. create one GitHub App;
-2. deploy RunnerHub with the App's numeric App ID, client ID, client secret and private key;
-3. open the RunnerHub dashboard;
-4. sign in with GitHub;
-5. install/manage the RunnerHub GitHub App and choose repositories;
-6. click **Connect** beside a private repository;
-7. use `runs-on: runnerhub` in that repository.
-
-You no longer put a GitHub installation ID or repository URL in the TrueNAS YAML.
+Already installed? [Connect a repository](#9-sign-in-and-connect-repositories), [run a test job](#10-run-a-smoke-workflow) or [upgrade](#upgrading-runnerhub-itself-to-a-published-release).
 
 ## Security model
 
@@ -40,7 +32,7 @@ Replace `tank` with your TrueNAS pool.
 
 ## 2. Create the GitHub App
 
-Create one GitHub App, preferably owned by the same organization as RunnerHub.
+On GitHub, open **Settings → Developer settings → GitHub Apps → New GitHub App** for the account or organization that will own the App.
 
 Repository permissions:
 
@@ -51,30 +43,15 @@ Pull requests: Read-only
 Metadata: Read-only
 ```
 
-Webhook:
+For shared organization pools, also grant **Organization permissions → Self-hosted runners → Read and write**. Under **Webhook**, uncheck **Active**.
 
-```text
-Inactive
-```
+Use the address you'll open in your browser. Replace the example address below and use the same base URL for `--public-url` in step 6.
 
-Set the App URLs to your RunnerHub dashboard URL. If RunnerHub will be opened at:
-
-```text
-http://100.64.0.10:8787
-```
-
-configure:
-
-```text
-Homepage URL:
-http://100.64.0.10:8787
-
-Callback URL:
-http://100.64.0.10:8787/auth/github/callback
-
-Setup URL:
-http://100.64.0.10:8787/auth/github/setup
-```
+| Field | Example |
+| --- | --- |
+| Homepage URL | `http://100.64.0.10:8787` |
+| Callback URL | `http://100.64.0.10:8787/auth/github/callback` |
+| Setup URL | `http://100.64.0.10:8787/auth/github/setup` |
 
 Enable redirect after installation/update for the Setup URL.
 
@@ -142,30 +119,13 @@ The preflight checks TrueNAS/Docker readiness, RunnerHub datasets, the App priva
 
 ## 5. Verify the release images
 
-RunnerHub publishes:
-
-```text
-ghcr.io/eutelic/runnerhub-control
-ghcr.io/eutelic/runnerhub-agent
-ghcr.io/eutelic/runnerhub-bootstrap
-ghcr.io/eutelic/runnerhub-scaleset
-ghcr.io/eutelic/runnerhub-deployer
-ghcr.io/eutelic/runnerhub-agent-updater
-```
-
-Verify the release:
+The generator uses `latest` by default. To check that tag, run this on a machine with Docker and Python 3.
 
 ```bash
 bash deploy/truenas/check-images.sh --tag latest
 ```
 
-Or pin one commit:
-
-```bash
-bash deploy/truenas/check-images.sh --tag sha-FULL_COMMIT_SHA
-```
-
-If the packages are private, TrueNAS needs a GHCR credential that can pull packages from `eutelic`.
+For a specific release, replace `latest` with its version (for example `v0.1.1`) and pass the same tag to `prepare-compose.sh` with `--runnerhub-tag`. The `latest` images can differ from the newest release.
 
 ## 6. Generate the TrueNAS YAML
 
@@ -206,9 +166,9 @@ Useful options:
 --dind-image docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
 ```
 
-There is intentionally no `--github-installation-id` and no `--github-url`.
+**Reserve the owner account before first sign-in.** If the generated YAML has a `RUNNERHUB_GITHUB_OWNER` line under `control`, replace its value with your personal GitHub login in quotes. Keep that edit when regenerating the YAML. With no reservation, including on v0.1.1, the first account to sign in can become owner. Limit dashboard access until you sign in. This matters most if the GitHub App is set to **Any account**, because then any GitHub user who can reach RunnerHub can sign in.
 
-The dashboard port and the redeployer's port `8789` are published on every address of the NAS over plain HTTP, so anyone who can watch that network can read API keys and session cookies; use a trusted LAN, Tailscale or a TLS reverse proxy.
+The dashboard listens on every NAS address over plain HTTP (port `8787` by default). The optional redeployer publishes port `8789`. Restrict access to a trusted network. Anyone who can watch plain HTTP traffic can read session cookies and API keys.
 
 ## 7. Install RunnerHub
 
@@ -220,21 +180,7 @@ In TrueNAS:
 4. Paste `runnerhub-truenas.yaml`
 5. Save
 
-Startup order is now:
-
-```text
-init-secrets
-    ↓
-control
-    ↓
-agent
-    ↓
-dynamic scale-set manager
-```
-
-TrueNAS container health tracks whether the scale-set manager is running. Check the RunnerHub dashboard or Diagnostics for each pool's GitHub listener readiness. TrueNAS can show the app as running while a pool is starting or backing off, and pools become ready independently as their listeners connect.
-
-No bootstrap container needs to create a repository pool before the UI can start.
+TrueNAS can show the app as running before any repository is connected. Check each repository's listener in RunnerHub after you connect it.
 
 ## 8. Verify the pre-onboarding deployment
 
@@ -244,6 +190,14 @@ Run:
 sudo bash deploy/truenas/verify.sh \
   /mnt/tank/runnerhub \
   http://127.0.0.1:8787
+```
+
+If you supplied external secret paths, pass them as arguments six and seven to each `verify.sh` command. Before connecting a repository, leave the three pool arguments empty.
+
+```bash
+sudo bash deploy/truenas/verify.sh /mnt/tank/runnerhub http://127.0.0.1:8787 "" "" "" \
+  /mnt/tank/app-secrets/secrets/runnerhub_github_app \
+  /mnt/tank/app-secrets/secrets/runnerhub_github_client_secret
 ```
 
 A valid fresh deployment may report:
@@ -268,42 +222,21 @@ The verifier checks:
 
 ## 9. Sign in and connect repositories
 
-Open the exact URL configured as `--public-url`.
+1. Open the address you passed to `--public-url`. Choose **Sign in with GitHub** and use the owner account.
+2. Choose **Add / manage accounts**. On GitHub, install the App using **Only select repositories** and pick the private repositories you trust.
+3. Back in **Repositories**, expand **Connect standard runner** on a repository card and click **Connect runner**. Wait for **Listener ready**, then [run a test job](#10-run-a-smoke-workflow).
 
-The dashboard shows:
+RunnerHub then starts a listener that connects out to GitHub. If it can't, the card shows the reason and RunnerHub keeps trying. You don't need to edit the YAML or restart anything.
 
-```text
-Sign in with GitHub
-```
-
-After sign-in, choose:
-
-```text
-Add / manage accounts
-```
-
-GitHub then lets you install the RunnerHub App on your user/org and choose **All repositories** or **Only select repositories**.
-
-After GitHub redirects back to RunnerHub, the dashboard lists repositories available through every installation of that App that the signed-in RunnerHub owner can access. Repositories are grouped by GitHub account, so a personal installation and one or more organization installations can be used by the same RunnerHub deployment.
+You stay signed in across restarts and updates for up to 90 days. RunnerHub keeps the sessions in `data/github-sessions.json` (mode `0600`), and signing out removes yours. API keys keep working if GitHub sign-in is unavailable.
 
 ### Personal repositories and multiple accounts
 
-To use both organization repositories and personal repositories with one RunnerHub deployment, configure the GitHub App as **Any account** rather than **Only on this account**. GitHub only allows a private/owner-only App to be installed on the account that owns it.
-
-Then use **Add / manage accounts** in RunnerHub and install the same GitHub App on each desired account:
-
-1. install it on the organization, such as `eutelic`;
-2. install it on the personal account, such as `Octouser`;
-3. choose **All repositories** or the specific repositories RunnerHub should access on each account.
-
-RunnerHub discovers all accessible installations through the signed-in user's GitHub App user token and shows each account separately. No second RunnerHub deployment, PAT, or second GitHub App is required.
-
-RunnerHub continues to reject public repositories by default. This is intentional because self-hosted runners attached to public repositories require a stronger untrusted-contribution threat model. Private personal repositories can be connected normally.
-
+To serve several accounts with one GitHub App, choose **Any account** when creating it. Use **Add / manage accounts** to install it on each account. RunnerHub groups the available repositories by account and refuses public repositories.
 
 ### Enable a publisher runner for a repository
 
-For Docker builds and image publishing, deploy RunnerHub with publisher capability enabled while leaving the normal runner class trusted:
+Add `--allow-privileged-workers true` to your original generation command. Keep your existing tag, secret paths and owner setting. The example below uses the default paths and tag.
 
 ```bash
 bash deploy/truenas/prepare-compose.sh \
@@ -317,7 +250,7 @@ bash deploy/truenas/prepare-compose.sh \
   --output runnerhub-truenas.yaml
 ```
 
-This does **not** make normal `runnerhub` jobs privileged. It only lets the host advertise the separate Docker-capable class. In the repository card, enable **Publisher runner** and use `runs-on: runnerhub-publisher` for Docker/image jobs. Normal CI continues to use `runs-on: runnerhub`.
+Install the updated YAML. On the repository card, open **Publisher runner** and click **Enable publisher runner**. Use `runs-on: runnerhub-publisher` for Docker jobs. Ordinary `runs-on: runnerhub` jobs keep their existing isolation.
 
 Publisher pools are repository-scoped and can be disabled independently. They use a private Docker-in-Docker daemon rather than exposing the TrueNAS host Docker socket to workflow jobs.
 
@@ -342,51 +275,11 @@ Changing a pool's CPU, RAM, GPU request, isolation mode, runner image, or machin
 
 Because runtime usage is sampled periodically, very short bursts can be missed. RunnerHub refuses to auto-downsize until at least 25 jobs have two or more runtime samples, and OOM kills are treated as memory-limit pressure. Users with unusually bursty workloads should still review the displayed CPU p95, RAM maximum, and learning coverage.
 
-For each private repository you want RunnerHub to serve, click:
-
-```text
-Connect
-```
-
-RunnerHub then:
-
-1. verifies the selected repository belongs to an App installation accessible to the signed-in user;
-2. creates a repository-scoped RunnerHub pool;
-3. stores the GitHub installation ID with that pool;
-4. exposes it to the dynamic scale-set manager;
-5. starts an outbound GitHub scale-set listener;
-6. creates/resolves the `runnerhub` scale set;
-7. reports **Ready** only after the GitHub scale-set listener and message session are established.
-
-The dashboard shows **Pending/Starting/Ready/Error** per repository. Creating the local pool is not treated as a successful GitHub connection. Listener failures are surfaced in the dashboard and retried by the dynamic manager.
-
-No Compose edit or container restart is required.
-
-The first GitHub user to complete sign-in becomes the local RunnerHub owner. That owner identity is persisted in the RunnerHub data directory. Browser sessions are also persisted server-side in `data/github-sessions.json` with mode `0600`, so normal control-plane restarts and redeploys do not require another GitHub sign-in. Expiring GitHub App user access tokens are refreshed automatically while the 90-day browser session remains valid; signing out removes the persisted session.
-
-API-key administration remains available as a fallback.
-
 ## 10. Run a smoke workflow
 
-In a connected repository:
+In **Repositories**, choose **Add test workflow** on the repository card. Review the file on GitHub, commit it to the default branch, then select it under **Actions** and choose **Run workflow**.
 
-```yaml
-name: RunnerHub smoke
-
-on:
-  workflow_dispatch:
-
-jobs:
-  smoke:
-    runs-on: runnerhub
-    steps:
-      - uses: actions/checkout@v6
-      - run: |
-          uname -a
-          echo "RunnerHub smoke test passed"
-```
-
-Dispatch the workflow. The dynamic listener should receive demand, RunnerHub should create an ephemeral worker, and the worker should be removed afterward.
+Check **Activity → Worker history** for the result. If the job stays queued, [inspect it in Diagnostics](../../docs/DIAGNOSTICS.md#inspect-a-specific-queued-github-actions-job).
 
 ## 11. Optional post-onboarding verification
 
@@ -405,21 +298,7 @@ The pool ID is visible through the RunnerHub API/dashboard. When a pool ID is su
 
 ## Docker workflow compatibility
 
-Default:
-
-```text
-container-trusted
-```
-
-This does not provide Docker inside workflow jobs.
-
-For trusted repositories that require Docker actions/services/job containers, generate with:
-
-```bash
---isolation container-dind
-```
-
-This enables a private privileged Docker-in-Docker sidecar per worker rather than mounting the TrueNAS host Docker socket into workflow containers.
+The standard `runnerhub` pool uses `container-trusted` and has no Docker daemon. Generating YAML with `--isolation container-dind` allows privileged workers but does not change the standard pool created by the dashboard. [Enable a publisher runner](#enable-a-publisher-runner-for-a-repository) and use `runs-on: runnerhub-publisher` for Docker jobs.
 
 ## Persistence and backup
 
@@ -661,7 +540,8 @@ failure after that point keeps them paused for review.
 The `runnerhub` target's `timeout_seconds` (bootstrap default 600, maximum
 900) bounds the TrueNAS redeploy and, separately, the health wait. TrueNAS only
 reports the app RUNNING once every service is healthy, and the scale-set
-service starts its listeners about one every 10 seconds. Give large fleets
+service normally connects its listeners within seconds. Each pool that fails to
+connect can delay the ones behind it by about 10 seconds. Give large fleets
 enough time, or a healthy redeploy ends in `recovery_required` with CI paused.
 
 When `self_redeploy_mode` is unset, the deployer picks the mode per request:

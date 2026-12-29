@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,6 +45,18 @@ const (
 //
 // It is a fixed reason because its text names a route, which looks like a path.
 var ErrClaimMissing error = publicerr.New("runnerhub ownership requires a claim and none is open; reissue one with the RunnerHub admin key at /auth/github/claim", nil)
+
+var loginPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$`)
+
+// ConfiguredOwner reads RUNNERHUB_GITHUB_OWNER, the only GitHub account that may
+// become owner while none is recorded. It may be empty.
+func ConfiguredOwner(raw string) (string, error) {
+	owner := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+	if owner != "" && !loginPattern.MatchString(owner) {
+		return "", fmt.Errorf("RUNNERHUB_GITHUB_OWNER is %.100q, which is not a GitHub account name; use the name in your GitHub profile address, such as octocat for github.com/octocat", raw)
+	}
+	return owner, nil
+}
 
 // ErrOwnerMismatch means the App is bound to a specific GitHub account.
 var ErrOwnerMismatch = errors.New("this RunnerHub is bound to a different github account")

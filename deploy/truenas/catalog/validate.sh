@@ -57,7 +57,7 @@ grep -Fq 'private: true' <<<"$metrics_key"
 grep -Fq 'default: ""' <<<"$metrics_key"
 grep -A1 -F '{% if values.runnerhub.metrics_key %}' "$template" | grep -Fq 'RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key'
 grep -Fq 'host_path: /var/run/docker.sock' "$app/app.yaml"
-grep -Fq 'lib_version: 2.3.24' "$app/app.yaml"
+grep -Fq 'lib_version: 2.4.1' "$app/app.yaml"
 
 # Upstream conventions that reviewers check: a new app starts at 1.0.0, offers
 # the standard form fields and keeps its README short.

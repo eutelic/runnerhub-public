@@ -123,6 +123,12 @@ its reservation, even after quarantine. Once the command is pruned, use
 manual resolution. RunnerHub never automatically deletes a quarantined
 resource on reconnect because a VMID or PID can be reused.
 
+Moving a worker into quarantine keeps its original reservation. Docker-in-Docker
+still reserves CPU and memory for both containers unless they shared an
+aggregate limit. A trusted Docker or TrueNAS worker with a tmpfs work directory
+still uses no disk reservation. Tests cover transfer and reconnect with a
+local store and simulated hosts, without live GitHub jobs or hardware.
+
 Each host holds up to 256 entries. A full quarantine prevents scheduling on
 that host and raises the critical `lost_cleanup_full` fleet alert. Additional
 lost workers retain their reservations in `cleanup_pending` without sending

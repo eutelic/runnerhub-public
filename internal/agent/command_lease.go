@@ -16,6 +16,8 @@ import (
 const (
 	commandRenewInterval = 15 * time.Second
 	commandRenewTimeout  = 10 * time.Second
+	// Docker gives a container ten seconds to stop by default.
+	commandReleaseTimeout = 3 * time.Second
 )
 
 func (c *Client) runCommand(ctx context.Context, p provider.Provider, cmd Command, cap provider.Capabilities) error {
@@ -119,6 +121,32 @@ func (c *Client) renewCommandLease(ctx context.Context, cmd Command) (bool, erro
 	in := CommandLeaseRenewal{HostID: hostID, CommandID: cmd.ID, Attempt: cmd.LeaseAttempt}
 	err := c.doAuth(ctx, http.MethodPost, "/api/v1/agent/commands/renew", in, &renewed)
 	return renewed, err
+}
+
+// handBackCommand lets the next agent on this host run a command at once that
+// this stopping agent did not finish. Call it only when the provider has
+// returned. If it fails, for example because the control plane is older, the
+// lease runs out within a minute.
+func (c *Client) handBackCommand(ctx context.Context, cmd Command) {
+	if cmd.LeaseAttempt == 0 || !c.canHandBack(cmd.Type) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commandReleaseTimeout)
+	defer cancel()
+	hostID, _ := c.credentials()
+	in := CommandLeaseRenewal{HostID: hostID, CommandID: cmd.ID, Attempt: cmd.LeaseAttempt}
+	_ = c.doAuth(ctx, http.MethodPost, "/api/v1/agent/commands/release", in, nil)
+}
+
+// canHandBack excludes commands that must not run twice in a row, such as
+// putting the host to sleep, and Proxmox and TrueNAS, where the server goes on
+// with a create after the agent stopped waiting for it.
+func (c *Client) canHandBack(t CommandType) bool {
+	switch t {
+	case CommandCreate, CommandDelete, CommandInspect:
+		return c.cfg.Provider != "proxmox" && c.cfg.Provider != "truenas"
+	}
+	return false
 }
 
 func (c *Client) keepCommandLease(ctx context.Context, cancel context.CancelFunc, cmd Command, ticks <-chan time.Time, done chan<- struct{}) {

@@ -101,6 +101,7 @@ func (s *Service) poolHealthAll(w http.ResponseWriter, r *http.Request) {
 	for _, pool := range pools {
 		health := fleet.PoolHealth(pool, hosts, workers, now)
 		if maintenance.Paused {
+			health.MaintenancePaused = true
 			health.Healthy = false
 			health.Reasons = append(health.Reasons, "RunnerHub maintenance: new CI admissions paused for self-redeployment")
 			health.CapacityLimit = min(health.CapacityLimit, health.ActiveWorkers)

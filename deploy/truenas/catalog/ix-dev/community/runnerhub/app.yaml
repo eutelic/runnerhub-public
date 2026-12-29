@@ -1,8 +1,12 @@
-app_version: v0.1.0
+app_version: v0.1.1
 capabilities:
-- description: Runnerhub Control, Runnerhub Scaleset are able to change file ownership
-    arbitrarily
+- description: Runnerhub Agent, Runnerhub Control, Runnerhub Scaleset are able to
+    change file ownership arbitrarily
   name: CHOWN
+- description: Runnerhub Agent is able to bypass file permission checks
+  name: DAC_OVERRIDE
+- description: Runnerhub Agent is able to bypass permission checks for file operations
+  name: FOWNER
 - description: Runnerhub Control, Runnerhub Scaleset are able to change group ID of
     processes
   name: SETGID
@@ -12,7 +16,7 @@ capabilities:
 categories:
 - development
 changelog_url: https://github.com/eutelic/runnerhub-public/releases
-date_added: '2026-10-05'
+date_added: '2026-12-28'
 description: Self-hosted GitHub Actions runner control plane for owned compute
 home: https://github.com/eutelic/runnerhub-public
 host_mounts:
@@ -25,8 +29,8 @@ keywords:
 - actions
 - ci
 - runners
-lib_version: 2.3.24
-lib_version_hash: e7d267a3d06a268abd65e89f72f8b1d71bf4e958056a96bf69de145786bbdf06
+lib_version: 2.4.1
+lib_version_hash: 4471bea8d35eb3001e1e468c82141351625994568452421f0bddb05a945a9a32
 maintainers:
 - email: dev@truenas.com
   name: truenas

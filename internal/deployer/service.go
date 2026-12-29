@@ -140,6 +140,10 @@ func (s *Service) handleDeploy(w http.ResponseWriter, r *http.Request) {
 	body := io.LimitReader(r.Body, 32<<10)
 	decoder := json.NewDecoder(body)
 	if err := decoder.Decode(&req); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			http.Error(w, "The request took longer than a minute to arrive. Check the connection to the deployer and try again.", http.StatusRequestTimeout)
+			return
+		}
 		http.Error(w, "invalid json body", http.StatusBadRequest)
 		return
 	}

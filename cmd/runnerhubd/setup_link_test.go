@@ -28,6 +28,7 @@ func TestSetupLink(t *testing.T) {
 		{name: "partial app", change: map[string]string{"RUNNERHUB_GITHUB_APP_SLUG": "x"}, problem: "already configured"},
 		{name: "key file", change: map[string]string{"RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE": secret}, problem: "already configured"},
 		{name: "client secret file", change: map[string]string{"RUNNERHUB_GITHUB_CLIENT_SECRET_FILE": secret}, problem: "already configured"},
+		{name: "owner that is no account name", change: map[string]string{"RUNNERHUB_GITHUB_OWNER": "me@example.com"}, problem: `RUNNERHUB_GITHUB_OWNER is "me@example.com"`},
 		{name: "no app directory", change: map[string]string{"RUNNERHUB_GITHUB_APP_DIR": ""}, problem: "RUNNERHUB_GITHUB_APP_DIR is not set"},
 		{name: "no public URL", change: map[string]string{"RUNNERHUB_PUBLIC_URL": " "}, problem: "RUNNERHUB_PUBLIC_URL is not set"},
 		{name: "API keys without an admin", change: map[string]string{"RUNNERHUB_API_KEYS": "k:viewer:v", "RUNNERHUB_ADMIN_KEY": "a", "RUNNERHUB_SCALESET_KEY": "s"}, problem: "no admin key"},

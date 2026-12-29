@@ -190,7 +190,7 @@ function renderEfficiencyCriticalPath(path,waste){
   if(!path||!Number(path.findings))return '';
   const measured=path.savingsSeconds!==undefined&&path.savingsSeconds!==null;
   const unmeasured=Object.entries(path.unmeasured||{}).sort((a,b)=>Number(b[1])-Number(a[1]));
-  return '<div class="resource-note"><strong>Provably avoidable work: compute and execution critical path</strong>'+
+  return '<div class="resource-note"><strong>Runner time and run duration that could be saved</strong>'+
     '<div class="small">Compute: '+esc(efficiencySeconds(waste?.provablyAvoidable?.runnerSeconds))+' runner time</div>'+
     '<div class="small">Execution critical path: '+(measured
       ? (Number(path.savingsSeconds)===0
@@ -293,7 +293,7 @@ function renderCIEfficiency(items){
       queueText
     ];
   });
-  let html='<div class="table-wrap" tabindex="0" role="region" aria-label="CI efficiency by repository" data-focus-key="table:ci-efficiency-by-repository"><table><thead><tr><th>Repository</th><th>Jobs</th><th>Validation identity</th><th>Provably avoidable</th><th>Confirmed waste</th><th>Potential</th><th>Queue p95 · samples</th></tr></thead><tbody>'+
+  let html='<div class="table-wrap" tabindex="0" role="region" aria-label="CI efficiency by repository" data-focus-key="table:ci-efficiency-by-repository"><table><thead><tr><th>Repository</th><th>Jobs</th><th>Jobs with comparable inputs</th><th>Avoidable runner time</th><th>Confirmed waste</th><th>Potential</th><th>Queue p95 · samples</th></tr></thead><tbody>'+
     rows.map(([name,...cells])=>'<tr><td><div class="cell-wrap">'+esc(name)+'</div></td>'+
       cells.map(cell=>'<td>'+esc(cell)+'</td>').join('')+'</tr>').join('')+
     '</tbody></table></div>';
@@ -318,7 +318,7 @@ function renderCIEfficiency(items){
     html+='<div class="resource-note"><span class="badge'+analyzerClass+'">'+esc(efficiencyAnalyzerLabel(analyzer))+'</span>'+
       '<div class="muted small">'+
       'Queue timing '+esc(efficiencyCoverage(coverage.queueSamples,jobs))+
-      ' · validation identity '+esc(efficiencyCoverage(coverage.validationIdentityJobs,jobs))+
+      ' · jobs with comparable inputs '+esc(efficiencyCoverage(coverage.validationIdentityJobs,jobs))+
       ' · '+esc(windowText)+
       (analyzer.lastSuccessAt?' · last success '+esc(fmtTime(analyzer.lastSuccessAt)):'')+
       '</div>'+
@@ -346,8 +346,8 @@ function renderCIEfficiency(items){
     }
     const exclusions=Object.entries(coverage.validationExclusions||{}).sort((a,b)=>Number(b[1])-Number(a[1]));
     if(exclusions.length||Number(coverage.validationPendingJobs||0)>0){
-      html+='<div class="resource-note"><strong>Validation identity coverage</strong>'+
-        '<div class="muted small">'+esc(String(coverage.validationIdentityJobs||0))+' reusable identities · '+
+      html+='<div class="resource-note"><strong>Which jobs can be compared for duplicate work?</strong>'+
+        '<div class="muted small">'+esc(String(coverage.validationIdentityJobs||0))+' comparable jobs · '+
         esc(String(coverage.validationExcludedJobs||0))+' excluded · '+
         esc(String(coverage.validationPendingJobs||0))+' not analyzed yet</div>';
       if(exclusions.length){

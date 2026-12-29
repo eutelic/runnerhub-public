@@ -754,6 +754,13 @@ func TestSanitizeDiagnosticsRedactsVercelToken(t *testing.T) {
 	}
 }
 
+func TestSanitizeDiagnosticsRedactsSignedLinks(t *testing.T) {
+	got := sanitizeDiagnostics(`Get "https://cdn.example/blob?X-Amz-Credential=KEY1&X-Amz-Signature=SIGN2": EOF https://b.example/x?sp=r&sig=SIGN3`)
+	if strings.Contains(got, "KEY1") || strings.Contains(got, "SIGN") || !strings.Contains(got, "cdn.example/blob") || !strings.HasSuffix(got, "[REDACTED]") {
+		t.Fatalf("got %q", got)
+	}
+}
+
 func TestSanitizeDiagnosticsBoundsOutputAndRedactsJWT(t *testing.T) {
 	jwt := "eyJaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccc"
 	input := jwt + "\n" + strings.Repeat("x ", maxDiagnosticsBytes)

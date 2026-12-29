@@ -79,6 +79,10 @@ func (s *Service) scanSSHHostKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fingerprints, err := scanner.ScanHostKey(r.Context(), in.Address)
+	if errors.Is(err, machinebootstrap.ErrInvalidAddress) {
+		problemForRequester(w, http.StatusBadRequest, err)
+		return
+	}
 	if err != nil {
 		problemForRequester(w, 502, err)
 		return

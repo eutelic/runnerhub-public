@@ -188,7 +188,7 @@ func TestCPUOvercommitDefaultFactorChangesNothing(t *testing.T) {
 				t.Fatalf("summary differs\n%+v\n%+v", a, b)
 			}
 			choose := func(hosts []core.Host) string {
-				s := newPlacementSnapshot(hosts, workers).withFreshHosts(now)
+				s := freshPlacementSnapshot(hosts, workers, now)
 				choices, err := s.rank(p)
 				if err != nil {
 					return err.Error()
@@ -304,13 +304,13 @@ func TestStaleHeartbeatNeverAdmitsOvercommittedWork(t *testing.T) {
 	live := overcommitHost("live", 32, 125, nil)
 	live.PlacementDomainID = "machine"
 	for running, want := range map[int]bool{5: true, 6: false} {
-		s := newPlacementSnapshot([]core.Host{stale, live}, workersOn("live", running, pool.Resources)).withFreshHosts(now)
+		s := freshPlacementSnapshot([]core.Host{stale, live}, workersOn("live", running, pool.Resources), now)
 		choices, err := s.rank(pool)
 		if (err == nil) != want || (want && choices[0].Host.ID != "live") {
 			t.Errorf("%d running: err=%v", running, err)
 		}
 	}
-	s := newPlacementSnapshot([]core.Host{stale}, nil).withFreshHosts(now)
+	s := freshPlacementSnapshot([]core.Host{stale}, nil, now)
 	if _, err := s.rank(pool); err == nil {
 		t.Error("placed on a stale host")
 	}
@@ -324,7 +324,7 @@ func TestFairnessClaimsUseOvercommittedCapacityOnce(t *testing.T) {
 	pools := []core.RunnerPool{newer, older}
 	demand := map[string]AdmissionDemand{"newer": {Target: 9, WaitingSince: now}, "older": {Target: 9, WaitingSince: now.Add(-10 * time.Second)}}
 	try := func(p core.RunnerPool, running int) error {
-		s := newPlacementSnapshot([]core.Host{h}, workersOn("h", running, p.Resources)).withFreshHosts(now)
+		s := freshPlacementSnapshot([]core.Host{h}, workersOn("h", running, p.Resources), now)
 		choices, err := s.rank(p)
 		if err != nil {
 			return err

@@ -51,7 +51,8 @@ function renderUnknownDashboard(){
   els.fleetOverview.innerHTML=unavailable('Fleet health');
   els.hosts.innerHTML=unavailable('Hosts');
   els.pools.innerHTML=unavailable('Pools');
-  els.activeRunners.innerHTML=els.workers.innerHTML=unavailable('Runners');
+  els.activeRunners.innerHTML=unavailable('Runners');
+  if(els.historyResults)els.historyResults.innerHTML=unavailable('Worker history');
   els.audit.innerHTML=unavailable('Audit events');
   els.ciEfficiency.innerHTML=unavailable('CI efficiency');
   if(els.queueLatency)els.queueLatency.innerHTML=unavailable('Queue latency');
@@ -74,8 +75,10 @@ function freshnessText(failedReads,partial,now=Date.now()){
 
 function renderSignedOutDashboard(){
   renderSourceLink(null);
-  els.hosts.innerHTML=els.pools.innerHTML=els.activeRunners.innerHTML=els.workers.innerHTML=els.audit.innerHTML=els.ciEfficiency.innerHTML=signInPrompt('Sign in to view.');
-  if(els.queueLatency)els.queueLatency.innerHTML=signInPrompt('Sign in to view.');
+  const view=needsGitHubSetup()?'Connect GitHub to see this.':'Sign in to view.';
+  els.hosts.innerHTML=els.pools.innerHTML=els.activeRunners.innerHTML=els.audit.innerHTML=els.ciEfficiency.innerHTML=signInPrompt(view);
+  if(els.queueLatency)els.queueLatency.innerHTML=signInPrompt(view);
+  if(els.historyResults)els.historyResults.innerHTML=signInPrompt(view);
   els.fleetOverview.innerHTML='<div class="empty sign-in-empty">'+signInPrompt(auth.expired||(needsGitHubSetup()?'RunnerHub is running. Connect it to GitHub to finish the setup.':'Sign in to view your runner fleet.'),true)+'</div>';
   const alerts=document.getElementById('fleet-alerts');
   if(alerts)alerts.innerHTML='';
@@ -84,10 +87,9 @@ function renderSignedOutDashboard(){
   show(els.fleetWarning,false);
   els.deployerSummary.textContent='';
   show(els.repairDeployer,false);
-  els.deployerStatus.innerHTML='<span class="muted">Sign in to view.</span>';
-  if(els.deployerAppsList)els.deployerAppsList.textContent='Sign in to manage TrueNAS apps.';
+  els.deployerStatus.innerHTML='<span class="muted">'+view+'</span>';
+  if(els.deployerAppsList)els.deployerAppsList.textContent=needsGitHubSetup()?'Connect GitHub to manage TrueNAS apps.':'Sign in to manage TrueNAS apps.';
   els.activeRunnerSummary.textContent='';
-  els.workerSummary.textContent='';
   renderGitHubQueue();
   els.repos.innerHTML='';
   renderAccessGrants(null);
@@ -174,9 +176,10 @@ async function refresh(force=false){
     const isCurrent=()=>generation===refreshGeneration&&cycleEpoch===snapshotGeneration&&
       currentDashboardIdentity()===identity;
     if(!canAPI){
+      // Clear first: it also writes loading texts, which would stay.
+      clearDashboardSnapshot();
       if(authKnown)renderSignedOutDashboard();
       else renderUnknownDashboard();
-      clearDashboardSnapshot();
       return;
     }
     const coreErrors=[];
@@ -256,10 +259,9 @@ async function refresh(force=false){
         renderGitHubQueue();
         if(loaded('workers')){
           renderActiveRunners(w,poolByID,hostByID,progressByWorker);
-          renderWorkers(w,poolByID);
         }else{
-          els.activeRunners.innerHTML=els.workers.innerHTML=unavailable('Runners');
-          els.activeRunnerSummary.textContent=els.workerSummary.textContent='';
+          els.activeRunners.innerHTML=unavailable('Runners');
+          els.activeRunnerSummary.textContent='';
         }
         if(efficiencyCache.at&&loaded('pools'))renderCIEfficiency(efficiencyCache.value);
         if(latencyCache.at)renderQueueLatency(latencyCache.value,latencyCache.error);

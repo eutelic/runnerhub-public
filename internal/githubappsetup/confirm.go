@@ -169,6 +169,9 @@ func (m *Manager) setBrowserCookie(w http.ResponseWriter, value string, ttl time
 	})
 }
 
+// reserved reports whether only cfg.Owner may become owner.
+func (m *Manager) reserved() bool { return m.cfg.Owner != "" && m.existingOwner() == "" }
+
 // existingOwner returns the owner a save would keep. An owner left by a setup
 // that crashed before saving does not count, as in recordOwner.
 func (m *Manager) existingOwner() string {

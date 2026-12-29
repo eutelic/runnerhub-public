@@ -61,6 +61,7 @@ func main() {
 			RegistryMirror:         mirror,
 		})
 		must(err)
+		go p.WarmRunnerImage(ctx)
 		hostPortProber = p
 		localWorkers = p
 		egressChecker = p

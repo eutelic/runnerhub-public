@@ -7,7 +7,7 @@ function summarizeQueuedGitHubJobs(report,repository=report?.repository||''){
   const waiting=runnerhub.filter(job=>['waiting','pending'].includes(String(job.status||'').toLowerCase()));
   const other=jobs.length-runnerhub.length;
   const runs=new Set(queued.map(job=>String(job.runId||'')).filter(Boolean));
-  return {groups:queuedJobGroups(repository,queued,Date.now()),queuedJobs:queued.length,queuedRuns:runs.size,waitingJobs:waiting.length,
+  return {delayedRuns:report?.delayedRuns||[],groups:queuedJobGroups(repository,queued,Date.now()),queuedJobs:queued.length,queuedRuns:runs.size,waitingJobs:waiting.length,
     otherJobs:other,partial:report?.truncated===true,checkedRuns:Number(report?.checkedRuns)||0};
 }
 
@@ -38,9 +38,10 @@ function queuedJobGroups(repository,jobs,now){
     const labels=job.labels.map(label=>String(label).toLowerCase()).sort();
     const key=JSON.stringify(labels);
     if(!groups.has(key)){
-      const candidates=labels.length===1?pools.filter(pool=>
-        String(pool.scaleSetName||'runnerhub').toLowerCase()===labels[0]
-      ).map(pool=>(pool.name||pool.id)+' · '+queueCandidateStatus(pool,now)):['Use a single scale-set label'];
+      const candidates=pools.filter(pool=>labels.every(label=>
+        [pool.scaleSetName||'runnerhub',...(pool.labels||[])].some(value=>String(value).toLowerCase()===label)
+      )).map(pool=>(pool.name||pool.id)+' · '+queueCandidateStatus(pool,now));
+      if(!candidates.length&&labels.length>1)candidates.push('No pool matches all labels. Use a single scale-set label or check runs-on.');
       groups.set(key,{labels,candidates,count:0,missing:0});
     }
     const group=groups.get(key);
@@ -66,7 +67,7 @@ function queuePickupDetails(row){
         '" target="_blank" rel="noopener noreferrer">'+age+'</a>';
     }
     const missing=group.missing&&job?' · '+group.missing+' without age':'';
-    const candidates=group.candidates.map(esc).join('<br>')||'No matching pool in snapshot';
+    const candidates=group.candidates.map(esc).join('<br>')||'No matching pool in snapshot. Check runs-on in Diagnostics.';
     return '<div><strong>'+group.count+' × '+esc(group.labels.join(', '))+'</strong><br>'+age+missing+
       '<div class="muted small">'+candidates+'</div></div>';
   }).join('<hr>');
@@ -153,6 +154,13 @@ function renderGitHubQueue(){
     (failures?' '+failures+' inspection failure(s); counts do not include them.':'')+
     (skipped?' '+skipped+' not checked after an installation, login, or rate-limit failure.':'')+
     (incomplete?' '+incomplete+' repository result(s) truncated; counts are lower bounds.':'')+'</p>';
+  for(const row of inspected){
+    for(const run of row.summary.delayedRuns){
+      const repo=row.repository.split('/').map(encodeURIComponent).join('/');
+      html+='<p><a href="https://github.com/'+repo+'/actions/runs/'+encodeURIComponent(run.runId)+
+        '" target="_blank" rel="noopener noreferrer">'+esc(row.repository)+' · Open run</a> '+esc(run.detail)+'</p>';
+    }
+  }
   const failedInstallations=new Map(rows.filter(row=>row.errorCode==='github-installation-actions-permission'&&!row.skipped)
     .map(row=>[row.installation,row.detail]));
   for(const detail of failedInstallations.values()){
@@ -186,7 +194,7 @@ function renderGitHubQueue(){
   html+='<p class="muted small">Only jobs observed in recent queued/in-progress GitHub workflow runs are counted. '+
     'Ages start at GitHub job creation and stop at inspection. Candidate pools match repository and labels. Spare capacity does not guarantee assignment. '+
     'Counts are point-in-time observations, not GitHub queue positions or scheduling guarantees. '+
-    'Waiting/pending jobs may be blocked on approvals or workflow dependencies. '+
+    'For waiting or pending jobs, check approvals, environment rules and concurrency groups on GitHub. '+
     'For a specific job\'s labels and blockers, use <a href="/diagnostics.html">Diagnostics</a>. '+
     'GitHub API inspection runs only when you click Check GitHub queues, not on the dashboard refresh timer.</p>';
   node.innerHTML=html;

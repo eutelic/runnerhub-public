@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/eutelic/runnerhub/internal/agenthub"
@@ -34,6 +35,23 @@ func (c *captureMachineBootstrap) Bootstrap(_ context.Context, req machinebootst
 
 func (c *captureMachineBootstrap) ScanHostKey(_ context.Context, _ string) ([]string, error) {
 	return []string{"SHA256:observed-test-key"}, nil
+}
+
+func TestHostKeyScanExplainsAWrongAddress(t *testing.T) {
+	svc := &Service{MachineBootstrap: machinebootstrap.SSH{}, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("admin-key:admin:ops")})}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/hosts/ssh-fingerprints", strings.NewReader(`{"address":"root@nas"}`))
+	req.Header.Set("Authorization", "Bearer admin-key")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	// A proxy may replace the text of a 502 with its own page.
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "The user name goes in its own field.") {
+		t.Fatalf("answer %d %s", rec.Code, rec.Body)
+	}
+	_, err := machinebootstrap.SSH{}.Bootstrap(t.Context(), machinebootstrap.Request{Address: "root@nas"}, "token",
+		func(context.Context, string) (core.Host, error) { return core.Host{}, nil })
+	if got := bootstrapRefusal(err); !strings.Contains(got, "The user name goes in its own field.") {
+		t.Fatalf("enrollment shows %q", got)
+	}
 }
 
 func TestBootstrapHostPassesEphemeralCredentialsAndPublisherCapability(t *testing.T) {

@@ -511,10 +511,16 @@ func (c *Client) executeLeasedCommand(
 		select {
 		case <-prev:
 		case <-ctx.Done():
+			c.handBackCommand(ctx, cmd)
 			return
 		}
 	}
-	if err := c.runCommand(ctx, p, cmd, provider.Capabilities{}); err != nil && ctx.Err() == nil {
+	err := c.runCommand(ctx, p, cmd, provider.Capabilities{})
+	if err != nil && ctx.Err() != nil {
+		c.handBackCommand(ctx, cmd)
+		return
+	}
+	if err != nil {
 		// A control plane that was rolled back answers 401 to the result of a
 		// wake or sleep command, because it does not know the type. If the
 		// credential really is revoked, the next heartbeat finds out.

@@ -463,8 +463,8 @@ func TestPoolRecommendationsUsePoolSpecificQueueAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, h := range []core.Host{
-		{ID: "fast-host", Name: "fast-host", Provider: "docker", State: core.HostOnline, Tags: map[string]string{"lane": "fast", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
-		{ID: "slow-host", Name: "slow-host", Provider: "docker", State: core.HostOnline, Tags: map[string]string{"lane": "slow", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
+		{ID: "fast-host", Name: "fast-host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Tags: map[string]string{"lane": "fast", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
+		{ID: "slow-host", Name: "slow-host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Tags: map[string]string{"lane": "slow", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
 	} {
 		if err := st.UpsertHost(ctx, h); err != nil {
 			t.Fatal(err)
@@ -534,8 +534,8 @@ func TestPoolRecommendationsBatchMatchesPerPool(t *testing.T) {
 		}
 	}
 	for _, h := range []core.Host{
-		{ID: "fast-host", Name: "fast-host", Provider: "docker", State: core.HostOnline, Tags: map[string]string{"lane": "fast", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
-		{ID: "slow-host", Name: "slow-host", Provider: "docker", State: core.HostOnline, Tags: map[string]string{"lane": "slow", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
+		{ID: "fast-host", Name: "fast-host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Tags: map[string]string{"lane": "fast", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
+		{ID: "slow-host", Name: "slow-host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Tags: map[string]string{"lane": "slow", "isolation.container-trusted": "true"}, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 16 << 30}},
 	} {
 		if err := st.UpsertHost(ctx, h); err != nil {
 			t.Fatal(err)
@@ -712,7 +712,7 @@ func testAutoTunePool(t *testing.T, schedule *core.AvailabilitySchedule) {
 	if err := st.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}, AvailabilitySchedule: schedule}
+	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Capacity: core.Resources{CPUMillis: 6000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}, AvailabilitySchedule: schedule}
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatal(err)
 	}
@@ -755,7 +755,7 @@ func TestAutoTunePoolCapsCPUToFitConfiguredConcurrency(t *testing.T) {
 	if err := st.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
-	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, Capacity: core.Resources{CPUMillis: 8000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}}
+	host := core.Host{ID: "host", Name: "host", Provider: "docker", State: core.HostOnline, LastSeenAt: time.Now(), Capacity: core.Resources{CPUMillis: 8000, MemoryBytes: 32 << 30, DiskBytes: 100 << 30}}
 	if err := st.UpsertHost(ctx, host); err != nil {
 		t.Fatal(err)
 	}

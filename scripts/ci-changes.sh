@@ -6,7 +6,7 @@ head="${2:-HEAD}"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 
 all_true() {
-  for key in core minimum root_permission core_race scaleset agent docker_stack; do
+  for key in core minimum root_permission core_race scaleset agent docker_stack browser; do
     printf '%s=true\n' "$key" >> "$out"
   done
 }
@@ -21,7 +21,8 @@ if ! git cat-file -e "$base^{commit}" 2>/dev/null || ! git cat-file -e "$head^{c
   exit 0
 fi
 
-mapfile -t changed < <(git diff --name-only "$base" "$head")
+# Without, a file moved out of a folder would count only at its new place.
+mapfile -t changed < <(git diff --name-only --no-renames "$base" "$head")
 if [ "${#changed[@]}" -eq 0 ]; then
   all_true
   exit 0
@@ -34,6 +35,7 @@ core_race=false
 scaleset=false
 agent=false
 docker_stack=false
+browser=false
 broad=false
 
 for path in "${changed[@]}"; do
@@ -50,6 +52,7 @@ for path in "${changed[@]}"; do
       ;;
     web/*|cmd/runnerhubd/*|migrations/*)
       core=true
+      if [[ "$path" == web/* ]]; then browser=true; fi
       ;;
     cmd/runnerhub-agent/*|internal/agent/*|internal/agenthub/*|internal/providers/*|internal/provider/*)
       core=true; minimum=true; root_permission=true; core_race=true; agent=true; docker_stack=true
@@ -99,3 +102,4 @@ printf 'core_race=%s\n' "$core_race" >> "$out"
 printf 'scaleset=%s\n' "$scaleset" >> "$out"
 printf 'agent=%s\n' "$agent" >> "$out"
 printf 'docker_stack=%s\n' "$docker_stack" >> "$out"
+printf 'browser=%s\n' "$browser" >> "$out"

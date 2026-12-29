@@ -2,7 +2,9 @@ package fleet
 
 import (
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
@@ -50,17 +52,69 @@ func Versions(hosts []core.Host, workers []core.Worker) VersionSummary {
 }
 
 type Health struct {
-	PoolID      string `json:"poolId"`
-	OnlineHosts int    `json:"onlineHosts"`
+	HostBlocker       string `json:"hostBlocker,omitempty"`
+	MaintenancePaused bool   `json:"maintenancePaused,omitempty"`
+	PoolID            string `json:"poolId"`
+	OnlineHosts       int    `json:"onlineHosts"`
 	scheduler.PoolWorkerCounts
 	CapacityLimit int      `json:"capacityLimit"`
 	Healthy       bool     `json:"healthy"`
 	Reasons       []string `json:"reasons,omitempty"`
+	// HostNotes name hosts that briefly get no new workers while another host
+	// still serves the pool. They do not make the pool unhealthy.
+	HostNotes []string `json:"hostNotes,omitempty"`
+}
+
+// closedHost says why no host accepts the pool's workers, whether or not the
+// pool is at its limit. It looks only at hosts that could run them, so an
+// unrelated online host does not hide that the right one is offline.
+func closedHost(pool core.RunnerPool, hosts []core.Host, now time.Time) string {
+	blocker := "incompatible"
+	if !slices.ContainsFunc(hosts, func(h core.Host) bool { return h.State != core.HostArchived }) {
+		return "no-hosts"
+	}
+	// With several causes, name one that ends by itself first, then a fault,
+	// then what someone chose. A host closed on purpose must not hide a crash.
+	order := []string{"runner-start-retry", "sleeping", "scheduled", "offline", "runner-refused", "cleanup-full", "draining", "disabled", "incompatible"}
+	for _, host := range hosts {
+		if host.State == core.HostArchived {
+			continue
+		}
+		open := host
+		open.State, open.SchedulingDisabled, open.Unavailable, open.HeldRunners, open.PendingLostCleanup = core.HostOnline, false, nil, nil, nil
+		open.RunnerStartRetries = nil
+		if scheduler.HostRejectionReason(open, pool, core.Resources{}) != "" {
+			continue
+		}
+		cause := "offline"
+		switch {
+		case host.Sleep != nil:
+			cause = "sleeping"
+		case !hasFreshHeartbeat(host, now) || host.State == core.HostOffline:
+			cause = "offline"
+		case host.State == core.HostDraining:
+			cause = "draining"
+		case host.LostCleanupFull():
+			cause = "cleanup-full"
+		case host.SchedulingDisabled:
+			cause = "disabled"
+		case host.Unavailable != nil:
+			cause = "scheduled"
+		case host.HeldRunners[pool.Isolation] != "":
+			cause = "runner-refused"
+		case scheduler.RunnerStartRetryReason(host, pool) != "":
+			cause = "runner-start-retry"
+		}
+		if slices.Index(order, cause) < slices.Index(order, blocker) {
+			blocker = cause
+		}
+	}
+	return blocker
 }
 
 func PoolHealth(pool core.RunnerPool, hosts []core.Host, workers []core.Worker, now time.Time) Health {
 	h := Health{PoolID: pool.ID}
-	eligible := hostsWithFreshCapacity(hosts, now)
+	eligible := scheduler.HostsWithFreshCapacity(hosts, now)
 	capacity := scheduler.SummarizeCapacity(pool, eligible, workers)
 	h.PoolWorkerCounts = capacity.PoolWorkerCounts
 	var rejects []string
@@ -74,7 +128,21 @@ func PoolHealth(pool core.RunnerPool, hosts []core.Host, workers []core.Worker, 
 			rejects = append(rejects, decision.Host.Name+": "+decision.Reason)
 		}
 	}
+	if h.OnlineHosts > 0 {
+		for _, host := range eligible {
+			reason := scheduler.RunnerStartRetryReason(host, pool)
+			host.RunnerStartRetries = nil
+			// A host that is closed for another reason will not retry.
+			if reason != "" && scheduler.HostRejectionReason(host, pool, core.Resources{}) == "" {
+				h.HostNotes = append(h.HostNotes, host.Name+": "+reason)
+			}
+		}
+	}
 	if h.OnlineHosts == 0 {
+		h.HostBlocker = capacity.ResourceBlocker
+		if capacity.CompatibleHosts == 0 && !strings.HasPrefix(capacity.Bottleneck, "invalid") {
+			h.HostBlocker = closedHost(pool, hosts, now)
+		}
 		if len(rejects) > 0 {
 			h.Reasons = append(h.Reasons, rejects...)
 		} else {
@@ -102,26 +170,11 @@ func PoolHealth(pool core.RunnerPool, hosts []core.Host, workers []core.Worker, 
 // It is NOT a global claim for concurrent pools that compete for the same
 // unreserved physical slot; the server-side admission lock remains mandatory.
 func EligibleCapacityCeiling(pool core.RunnerPool, hosts []core.Host, workers []core.Worker, now time.Time) int {
-	return clampCapacityLimit(pool, scheduler.SummarizeCapacity(pool, hostsWithFreshCapacity(hosts, now), workers).CapacityLimit)
+	return clampCapacityLimit(pool, scheduler.SummarizeCapacity(pool, scheduler.HostsWithFreshCapacity(hosts, now), workers).CapacityLimit)
 }
 
 func hasFreshHeartbeat(host core.Host, now time.Time) bool {
 	return !host.LastSeenAt.IsZero() && now.Sub(host.LastSeenAt) < time.Minute
-}
-
-func hostsWithFreshCapacity(hosts []core.Host, now time.Time) []core.Host {
-	// Keep the full host identity ledger for reservation accounting.
-	// Filtering stale/archived aliases out before SummarizeCapacity loses
-	// placement-domain and merge mappings for workers still assigned there,
-	// potentially advertising the same physical capacity twice.
-	eligible := append([]core.Host(nil), hosts...)
-	for i := range eligible {
-		host := &eligible[i]
-		if host.State == core.HostOnline && !hasFreshHeartbeat(*host, now) {
-			host.State = core.HostOffline
-		}
-	}
-	return eligible
 }
 
 func clampCapacityLimit(pool core.RunnerPool, limit int) int {

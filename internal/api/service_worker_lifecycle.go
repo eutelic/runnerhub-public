@@ -229,6 +229,10 @@ func (s *Service) applyAgentWorkerResult(ctx context.Context, hostID string, wk 
 		}
 	}
 	if !res.OK {
+		if rec.Command.Type == agent.CommandCreate && !isCleanupPhase(wk.State) {
+			wk.CreateFailed = true
+			wk.ImagePullTimedOut = strings.HasPrefix(res.SafeError, imagePullTimeoutReason)
+		}
 		return s.handleFailedAgentResult(ctx, hostID, before, wk, res)
 	}
 	terminal, absentBeforeCleanup := applySuccessfulProviderObservation(&wk, res, now)
@@ -285,15 +289,14 @@ func visibleJobDiagnostics(ctx context.Context, wk core.Worker) *core.JobDiagnos
 	return wk.JobDiagnostics
 }
 
-// checkRunnerRefusal returns the version of a runner that GitHub refused as too
-// old. A runner that was given a job was not refused: its output only looked
-// that way, so its exit code decides as usual.
-func checkRunnerRefusal(wk core.Worker, state *provider.WorkerState) (*provider.WorkerState, string) {
+// checkRunnerStartup discards startup messages printed by a job and returns
+// the version if GitHub refused the runner as too old.
+func checkRunnerStartup(wk core.Worker, state *provider.WorkerState) (*provider.WorkerState, string) {
 	version, refused := core.DeprecatedRunnerVersion(state.SafeDetail)
-	if state.State != core.WorkerFailed || !refused {
+	if state.State != core.WorkerFailed || (!refused && !provider.IsRunnerStartupFailure(state.SafeDetail)) {
 		return state, ""
 	}
-	if !wk.HasJobEvidence() && wk.State != core.WorkerBusy {
+	if !wk.HasJobEvidence() && wk.State != core.WorkerBusy && (refused || !wk.RegistrationObserved && wk.RegisteredAt.IsZero()) {
 		return state, version
 	}
 	exited := *state
@@ -318,7 +321,7 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 	}
 	if res.State != nil {
 		var refusedVersion string
-		res.State, refusedVersion = checkRunnerRefusal(*wk, res.State)
+		res.State, refusedVersion = checkRunnerStartup(*wk, res.State)
 		if res.State.State != core.WorkerDeleted {
 			wk.ProviderSeenAt = now
 		}
@@ -339,7 +342,7 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 			wk.FailedAt = now
 			if refusedVersion != "" {
 				wk.RefusedRunnerVersion = refusedVersion
-			} else if res.State.ExitCode != nil {
+			} else if res.State.ExitCode != nil && !provider.IsRunnerStartupFailure(wk.FailureReason) {
 				wk.FailureReason = truncate(fmt.Sprintf("%s (exit code %d)", wk.FailureReason, *res.State.ExitCode))
 			}
 			terminal = true
@@ -767,6 +770,7 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 	if err != nil {
 		return err
 	}
+	hosts = scheduler.HostsWithFreshCapacity(hosts, time.Now())
 	rec := cappedResourceRecommendation(p, workers, hosts)
 	if !rec.Ready {
 		return nil

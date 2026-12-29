@@ -1,11 +1,14 @@
 package machinebootstrap
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 func TestBootstrapScriptSupportsPasswordedSudo(t *testing.T) {
@@ -189,5 +192,31 @@ func TestSSHCommandExecutesWithIsolatedTrustConfiguration(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// ssh-keyscan reads an address that begins with a dash as an option, and has one
+// that opens a file.
+func TestHostKeyScanSaysWhatAnAddressMustLookLike(t *testing.T) {
+	const general = "Enter only a host name or IP address, with an optional port, such as nas.local or 192.0.2.10:22. The user name goes in its own field."
+	for address, want := range map[string]string{
+		"-f/etc/hostname:22": general, "-v:22": general, "-v": general, "[-v]:22": general,
+		"root@nas": general, "root@nas:22": general, "ssh://nas": general, "ssh://nas:22": general, "nas/24": general, "my nas": general, "nas:ssh": general, "nas:": general, "": general,
+		"nas:0":         "The port must be a number from 1 to 65535, such as nas.local:22.",
+		"nas:70000":     "The port must be a number from 1 to 65535, such as nas.local:22.",
+		"münchen.local": "RunnerHub cannot use a host name with letters such as ü. Enter the machine's IP address instead.",
+	} {
+		_, err := (SSH{}).ScanHostKey(t.Context(), address)
+		if !errors.Is(err, ErrInvalidAddress) || err.Error() != want || publicerr.Describe(err) != want {
+			t.Errorf("ScanHostKey(%q) = %v, want %s", address, err, want)
+		}
+	}
+	for address, want := range map[string]string{
+		"nas": "nas 22", "nas.example:2222": "nas.example 2222", " 192.0.2.1:22 ": "192.0.2.1 22", "2001:db8::1": "2001:db8::1 22",
+		"[2001:db8::1]:2222": "2001:db8::1 2222", "[2001:db8::1]": "2001:db8::1 22", "[fe80::1%eth0]:22": "fe80::1%eth0 22",
+	} {
+		if host, port, err := splitAddress(address); err != nil || host+" "+port != want {
+			t.Errorf("splitAddress(%q) = %q %q %v, want %q", address, host, port, err, want)
+		}
 	}
 }

@@ -142,6 +142,46 @@ func TestOverlappingPollsLeaseOneCommandAndFenceOldAttempts(t *testing.T) {
 	}
 }
 
+func TestReleasedCommandIsDeliveredAtOnceAndOnlyToItsHolder(t *testing.T) {
+	h, st := newTestHub(t)
+	defer st.Close()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return now }
+	if err := h.Enqueue("host", agent.Command{ID: "create", Type: agent.CommandCreate, WorkerID: "w"}); err != nil {
+		t.Fatal(err)
+	}
+	release := func(host string, attempt int) bool {
+		t.Helper()
+		ok, err := h.ReleaseCommandLease(t.Context(), host, "create", attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if got := h.Next("host"); len(got) != 1 || got[0].LeaseAttempt != 1 {
+		t.Fatalf("first poll: %+v", got)
+	}
+	if release("other", 1) || release("host", 2) || len(h.Next("host")) != 0 {
+		t.Fatal("a lease that somebody else holds was released")
+	}
+	if !release("host", 1) {
+		t.Fatal("the holder could not release its lease")
+	}
+	if got := h.Next("host"); len(got) != 1 || got[0].LeaseAttempt != 2 {
+		t.Fatalf("poll after the release: %+v", got)
+	}
+	// The stopped agent's request can arrive late or twice.
+	if release("host", 1) || len(h.Next("host")) != 0 {
+		t.Fatal("an old attempt released the new lease")
+	}
+	if err := h.HandleResult(t.Context(), "host", agent.CommandResult{CommandID: "create", WorkerID: "w", SafeError: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	if release("host", 2) || len(h.Next("host")) != 0 {
+		t.Fatal("a finished command was released")
+	}
+}
+
 func TestNextWithOptionsPrioritizesLifecycleAndBatchesInspects(t *testing.T) {
 	h, st := newTestHub(t)
 	defer st.Close()

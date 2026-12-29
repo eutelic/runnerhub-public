@@ -88,6 +88,10 @@
 {% endfor %}
 
 {# Docker-backed host agent. Catalog builds use the Docker provider only. #}
+{# It gives each worker's one-time credential to the runner user. A retry overwrites that file, and a host path may belong to another user. #}
+{% do agent.add_caps(["CHOWN", "DAC_OVERRIDE", "FOWNER"]) %}
+{# The Docker daemon mounts files from this directory into workers, so the container path must be the SAME as the host path. #}
+{% set agent_state_path = tpl.funcs.get_host_path(values.storage.agent_state) %}
 {% do agent.depends.add_dependency(values.consts.init_container_name, "service_completed_successfully") %}
 {% do agent.depends.add_dependency(values.consts.control_container_name, "service_healthy") %}
 {% do agent.healthcheck.set_custom_test(["CMD", "docker", "version"]) %}
@@ -99,14 +103,14 @@
 {% do agent.environment.add_env("RUNNERHUB_ALLOW_INSECURE_HTTP", "true") %}
 {% do agent.environment.add_env("RUNNERHUB_ENROLLMENT_TOKEN_FILE", "/run/runnerhub-secrets/enrollment-token") %}
 {% do agent.environment.add_env("RUNNERHUB_PROVIDER", "docker") %}
-{% do agent.environment.add_env("RUNNERHUB_STATE_DIR", "/state") %}
+{% do agent.environment.add_env("RUNNERHUB_STATE_DIR", agent_state_path) %}
 {% do agent.environment.add_env("RUNNERHUB_HOST_NAME", "truenas-docker") %}
 {% do agent.environment.add_env("RUNNERHUB_RUNNER_IMAGE", values.consts.runner_image) %}
 {% do agent.environment.add_env("RUNNERHUB_DOCKER_PULL_POLICY", "always") %}
 {% do agent.environment.add_env("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", "false") %}
 {% do agent.environment.add_env("RUNNERHUB_DIAGNOSTICS_ENABLED", values.runnerhub.diagnostics_enabled) %}
 {% do agent.add_docker_socket() %}
-{% do agent.add_storage("/state", values.storage.agent_state) %}
+{% do agent.add_storage(agent_state_path, values.storage.agent_state) %}
 {% do agent.add_storage("/run/runnerhub-secrets", dict(values.storage.secrets, **{"read_only": true})) %}
 
 {# Optional GitHub scale-set listener. #}

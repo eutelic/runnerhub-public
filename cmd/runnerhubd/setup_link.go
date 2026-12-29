@@ -12,6 +12,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/githubappsetup"
+	"github.com/eutelic/runnerhub/internal/ownerclaim"
 )
 
 // runSubcommand runs a command that is not the server and exits. Without one
@@ -61,6 +62,9 @@ func setupLink(args []string, getenv func(string) string, now time.Time) (string
 		if configured {
 			return "", fmt.Errorf("a GitHub App is already configured through %s; remove every GitHub App setting to create one from the dashboard", name)
 		}
+	}
+	if _, err := ownerclaim.ConfiguredOwner(getenv("RUNNERHUB_GITHUB_OWNER")); err != nil {
+		return "", err
 	}
 	dir, publicURL := get("RUNNERHUB_GITHUB_APP_DIR"), publicURLFrom(getenv)
 	if dir == "" {

@@ -65,6 +65,9 @@ type Config struct {
 	// explicit property of that configuration.
 	BindingDir     string
 	RequireBinding bool
+	// Owner is the only GitHub login that may become owner while none is
+	// recorded; see ownerclaim.ConfiguredOwner. Empty adds no restriction.
+	Owner string
 }
 
 type Manager struct {
@@ -80,6 +83,7 @@ type Manager struct {
 	ownershipMu    sync.Mutex // serializes owner, binding and claim file transactions
 	bindingDir     string
 	requireBinding bool
+	owner          string
 	authorizeAdmin func(string) bool
 	auditAccess    func(AccessEvent)
 
@@ -169,6 +173,7 @@ type oauthTokenResponse struct {
 }
 
 type Installation struct {
+	Suspended         bool   `json:"suspended,omitempty"`
 	ID                int64  `json:"id"`
 	Account           string `json:"account"`
 	AccountType       string `json:"accountType,omitempty"`
@@ -178,7 +183,7 @@ type Installation struct {
 	// For membershipProblem; not part of the API.
 	accountID         int64
 	membersPermission string
-	suspended         bool
+
 	// selected is true when the account picked repositories one by one, and
 	// false for "All repositories" or an answer that does not say.
 	selected bool
@@ -272,6 +277,7 @@ func New(c Config) (*Manager, error) {
 		queueTokens:          c.QueueTokens,
 		bindingDir:           strings.TrimSpace(c.BindingDir),
 		requireBinding:       c.RequireBinding,
+		owner:                c.Owner,
 		states:               map[string]loginState{},
 		confirms:             map[string]ownerConfirmation{},
 		sessions:             map[string]session{},
@@ -828,7 +834,7 @@ func (m *Manager) PickedRepositories(r *http.Request) (picked []ConnectedReposit
 	}
 	selected := map[int64]bool{}
 	for _, installation := range installations {
-		if installation.suspended {
+		if installation.Suspended {
 			continue
 		}
 		selected[installation.ID] = installation.selected
@@ -1197,7 +1203,7 @@ func (m *Manager) installations(ctx context.Context, token string) ([]Installati
 					PermissionsKnown:  item.Permissions != nil,
 					accountID:         item.Account.ID,
 					membersPermission: item.Permissions["members"],
-					suspended:         item.SuspendedAt != "",
+					Suspended:         item.SuspendedAt != "",
 					selected:          item.Selection == "selected",
 				})
 			}

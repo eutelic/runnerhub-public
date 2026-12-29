@@ -88,7 +88,10 @@ function fmtAge(value){
 // GitHub sends a job's name a few seconds after the job has started.
 function workerJobLabel(worker){
   const state=String(worker.state||'').toLowerCase();
-  return worker.jobName||({ready:'idle / waiting',busy:'name not received yet'}[state]||'startup');
+  if(worker.jobName)return worker.jobName;
+  const hadJob=worker.workflowRunId||(worker.jobResult&&worker.jobResult!=='idle-removed');
+  if(['failed','completed','deleted'].includes(state))return hadJob?'name not received':'no job';
+  return ({ready:'idle / waiting',busy:'name not received yet'}[state]||'startup');
 }
 function workerDisplayState(worker){
   if(worker.jobResult){
@@ -97,12 +100,14 @@ function workerDisplayState(worker){
     if(r==='failed'||r==='failure')return 'failed';
     return r;
   }
+  // Cleanup follows a failed start within seconds and must not hide it.
+  if(worker.failureReason&&String(worker.state||'').toLowerCase()==='deleted')return 'failed';
   return worker.state||'unknown';
 }
 // Every healthy job passes through these, so they get plain words and no warning
 // colour. The raw state stays in the tooltip.
 const ROUTINE_STATES=new Map([['requested','waiting to start'],['provisioning','starting'],['starting','starting'],
-  ['registering','connecting to GitHub'],['cleanup_pending','cleaning up'],['deleting','cleaning up']]);
+  ['registering','connecting to GitHub'],['cleanup_pending','cleaning up'],['deleting','cleaning up'],['deleted','cleaned up'],['idle-removed','removed while idle']]);
 // Colour-coded state for table cells. The state is always written out, so
 // colour is never the only signal (WCAG 1.4.1).
 function statePill(state){
@@ -137,14 +142,16 @@ function githubRunLink(worker,pool,progress){
 }
 // Free-text columns wrap, so one long name cannot push the others out of view.
 const WRAPPED_COLUMNS=new Set(['Repository','Job','Current step','Failure','Detail']);
-function tab(rows,cols){
+function tab(rows,cols,{stackOnPhone=false}={}){
   if(!Array.isArray(rows)||!rows.length)return '<span class="muted">None</span>';
   // Focusable so a keyboard can scroll a wide table.
   const names=cols.map(c=>c[0]).filter(Boolean).join(', ');
   return '<div class="table-wrap" tabindex="0" role="region" aria-label="'+esc('Table: '+names)+'" data-focus-key="'+esc('table:'+names)+'"><table><tr>'+cols.map(c=>'<th>'+esc(c[0])+'</th>').join('')+'</tr>'+
     rows.map(r=>'<tr>'+cols.map(c=>{
       const value=c[2]===true?c[1](r):esc(c[1](r));
-      return '<td>'+(WRAPPED_COLUMNS.has(c[0])?'<div class="cell-wrap">'+value+'</div>':value)+'</td>';
+      const cell=WRAPPED_COLUMNS.has(c[0])?'<div class="cell-wrap">'+value+'</div>':value;
+      // A stacked row is long already, so phones leave out fields without a value.
+      return stackOnPhone?'<td data-label="'+esc(c[0])+'"'+(value==='—'?' class="empty-cell"':'')+'><div>'+cell+'</div></td>':'<td>'+cell+'</td>';
     }).join('')+'</tr>').join('')+'</table></div>';
 }
 

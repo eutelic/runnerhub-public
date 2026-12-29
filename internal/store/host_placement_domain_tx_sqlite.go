@@ -36,14 +36,24 @@ func (s *SQLite) PlacementSnapshot(ctx context.Context) ([]core.Host, []core.Wor
 	return hosts, workers, tx.Commit()
 }
 
-// holdRefusedRunners reads the recent workers only if one of them was refused,
-// which is rare.
+// Read the longer history only for an explicit version refusal. Failed
+// starts need less, and only while the latest one can still delay a retry.
 func holdRefusedRunners(ctx context.Context, tx *sql.Tx, hosts []core.Host, now time.Time) error {
 	cutoff := windowCutoff(now.Add(-core.RunnerRefusalWindow))
 	var refused bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workers
-WHERE updated_at >= ? AND json_extract(data,'$.refusedRunnerVersion') IS NOT NULL)`, cutoff).Scan(&refused); err != nil || !refused {
+WHERE updated_at >= ? AND json_extract(data,'$.refusedRunnerVersion') IS NOT NULL)`, cutoff).Scan(&refused); err != nil {
 		return err
+	}
+	if !refused {
+		latest := windowCutoff(now.Add(-core.RunnerStartRetryDelay))
+		var failed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workers
+WHERE updated_at >= ? AND json_extract(data,'$.failedAt') > ?
+ AND (json_extract(data,'$.createFailed') = 1 OR json_extract(data,'$.providerExitCode') NOT IN (130,137,143)))`, latest, latest).Scan(&failed); err != nil || !failed {
+			return err
+		}
+		cutoff = windowCutoff(now.Add(-core.RunnerStartWindow))
 	}
 	rows, err := tx.QueryContext(ctx, recentWorkersWindowQuery, cutoff)
 	if err != nil {
@@ -53,7 +63,10 @@ WHERE updated_at >= ? AND json_extract(data,'$.refusedRunnerVersion') IS NOT NUL
 	if err != nil {
 		return err
 	}
-	core.HoldRefusedRunners(hosts, workers, now)
+	if refused {
+		core.HoldRefusedRunners(hosts, workers, now)
+	}
+	core.HoldFailedStarts(hosts, workers, now)
 	return nil
 }
 

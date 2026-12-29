@@ -21,15 +21,21 @@ function historyDatesAreOrdered(){
   const to=document.getElementById('history-to').value;
   if(from&&to&&from>to){
     message('History start date must not be after the end date (UTC).','error');
+    document.getElementById('history-more').open=true;
     return false;
   }
   return true;
 }
+const foldedFilterIDs=['history-pool','history-host','history-from','history-to'];
+function foldedFiltersUsed(){return foldedFilterIDs.some(id=>document.getElementById(id).value.trim())}
+function markFoldedFilters(){document.getElementById('history-more-used').hidden=!foldedFiltersUsed()}
 function restoreHistoryFiltersFromURL(){
   const params=new URLSearchParams(location.search||'');
   for(const [key,id] of historyQueryFields){
     document.getElementById(id).value=params.get('h_'+key)||'';
   }
+  // A shared search must show every filter it uses.
+  if(foldedFiltersUsed())document.getElementById('history-more').open=true;
   const raw=params.get('h_offset')||'0';
   const n=Number(raw);
   historyOffset=Number.isSafeInteger(n)&&n>=0&&n<=100000&&n%20===0?n:0;
@@ -55,7 +61,11 @@ async function loadHistory(){
   const count=document.getElementById('history-count');
   const container=document.getElementById('history-results');
   if(!container||!canUseAPI())return;
-  if(!historyDatesAreOrdered())return;
+  markFoldedFilters();
+  if(!historyDatesAreOrdered()){
+    if(!historyLastUpdated)container.innerHTML='<div class="empty">Correct the dates, then select Find workers.</div>';
+    return;
+  }
   const sequence=++historyRequestSequence;
   button.disabled=true;
   const priorPrev=previous.disabled,priorNext=next.disabled;
@@ -91,17 +101,18 @@ async function loadHistory(){
       container.innerHTML='<div class="empty">No workers matched these filters. Change the query or reset filters.</div>';
     }else{
       renderPreservingTableScroll(container,tab(workers,[
+        // Time, result and reason come first, so a phone shows them without scrolling far.
         ['Updated',x=>fmtTime(workerTimestamp(x))],
+        ['State',x=>x.jobResult||x.failureReason&&x.state==='deleted'?statePill(workerDisplayState(x)):workerStatePill(x),true],
+        ['Job',workerJobLabel],
+        ['Failure',x=>x.failureReason||'—'],
+        ['GitHub',x=>githubRunLink(x,byPool.get(x.poolId)),true],
         ['Repository',x=>x.repository||repoName(byPool.get(x.poolId))||'—'],
         ['Class',x=>runnerClass(byPool.get(x.poolId))],
-        ['Job',workerJobLabel],
-        ['State',x=>x.jobResult?statePill(workerDisplayState(x)):workerStatePill(x),true],
         ['Duration',x=>x.startedAt&&x.completedAt?
           (x.startedAtEstimated?'about ':'')+fmtAgeBetween(x.startedAt,x.completedAt):'—'],
         ['CPU peak',x=>x.usage?.samples?usageCPU(x.usage.peakCpuMillis):'—'],
-        ['RAM peak',x=>x.usage?.samples?usageRAM(x.usage.peakMemoryBytes):'—'],
-        ['GitHub',x=>githubRunLink(x,byPool.get(x.poolId)),true],
-        ['Failure',x=>x.failureReason||'—']
+        ['RAM peak',x=>x.usage?.samples?usageRAM(x.usage.peakMemoryBytes):'—']
       ]));
     }
     count.textContent=(total?String(historyOffset+1)+'–'+String(historyOffset+workers.length):'0')+

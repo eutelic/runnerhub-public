@@ -3,9 +3,11 @@ package githubqueue
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReadDeduplicatesRunsAndFiltersQueuedJobs(t *testing.T) {
@@ -97,5 +99,58 @@ func TestAllowsActionsRead(t *testing.T) {
 		if got := AllowsActionsRead(tc.permission); got != tc.want {
 			t.Errorf("AllowsActionsRead(%q)=%t, want %t", tc.permission, got, tc.want)
 		}
+	}
+}
+
+func TestDelayedRunNeedsExplicitEmptyJobsAndOriginalAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name, created, status, jobs string
+		attempt                     int
+		want                        bool
+	}{
+		{"delayed", time.Now().Add(-4 * time.Minute).UTC().Format(time.RFC3339), "queued", `{"total_count":0,"jobs":[]}`, 1, true},
+		{"normal delay", time.Now().UTC().Format(time.RFC3339), "queued", `{"total_count":0,"jobs":[]}`, 1, false},
+		{"retry", "2024-01-01T00:00:00Z", "queued", `{"total_count":0,"jobs":[]}`, 2, false},
+		{"unknown age", "", "queued", `{"total_count":0,"jobs":[]}`, 1, false},
+		{"waiting", "2024-01-01T00:00:00Z", "waiting", `{"total_count":0,"jobs":[]}`, 1, true},
+		{"finished jobs", "2024-01-01T00:00:00Z", "queued", `{"total_count":1,"jobs":[{"status":"completed"}]}`, 1, false},
+		{"missing count", "2024-01-01T00:00:00Z", "queued", `{"jobs":[]}`, 1, false},
+		{"missing list", "2024-01-01T00:00:00Z", "queued", `{"total_count":0}`, 1, false},
+		{"partial", "2024-01-01T00:00:00Z", "queued", `{"total_count":1,"jobs":[]}`, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			report, err := Read("acme/app", []string{tc.status}, func(path string, out any) error {
+				calls++
+				if strings.Contains(path, "/jobs?") {
+					return json.Unmarshal([]byte(tc.jobs), out)
+				}
+				return json.Unmarshal([]byte(fmt.Sprintf(`{"total_count":1,"workflow_runs":[{"id":9,"status":%q,"created_at":%q,"run_attempt":%d}]}`, tc.status, tc.created, tc.attempt)), out)
+			})
+			if err != nil || calls != 2 || len(report.Jobs) != 0 || (len(report.DelayedRuns) > 0) != tc.want {
+				t.Fatalf("calls=%d report=%+v err=%v", calls, report, err)
+			}
+			step := "Wait a few minutes"
+			if tc.status == "waiting" {
+				step = "approvals"
+			}
+			if tc.want && (report.DelayedRuns[0].RunID != 9 || !strings.Contains(report.DelayedRuns[0].Detail, step)) {
+				t.Fatal(report)
+			}
+		})
+	}
+}
+
+func TestQueueBoundsOversizedPages(t *testing.T) {
+	calls := 0
+	report, err := Read("acme/app", []string{"queued"}, func(path string, out any) error {
+		calls++
+		if strings.Contains(path, "/jobs?") {
+			return json.Unmarshal([]byte(`{"total_count":101,"jobs":[`+strings.Repeat(`{"status":"queued"},`, 100)+`{"status":"queued"}]}`), out)
+		}
+		return json.Unmarshal([]byte(`{"workflow_runs":[{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6}]}`), out)
+	})
+	if err != nil || !report.Truncated || calls != 6 || len(report.Jobs) != 500 {
+		t.Fatalf("err=%v calls=%d jobs=%d truncated=%v", err, calls, len(report.Jobs), report.Truncated)
 	}
 }

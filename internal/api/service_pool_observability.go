@@ -36,6 +36,7 @@ func (s *Service) poolHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if maintenance.Paused {
+		health.MaintenancePaused = true
 		health.Healthy = false
 		health.Reasons = append(health.Reasons,
 			"RunnerHub maintenance: new CI admissions paused for self-redeployment")
@@ -206,6 +207,7 @@ func summarizePoolLatenciesAt(poolID string, workers []core.Worker, metrics *tel
 	}
 }
 func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host, workers, sizing []core.Worker, now time.Time) map[string]any {
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	capacity := scheduler.SummarizeCapacity(p, hosts, workers)
 	util := 0.0
 	if capacity.ActiveWorkers > 0 {
@@ -374,6 +376,9 @@ func (s *Service) cachePut(w http.ResponseWriter, r *http.Request) {
 		problem(w, 503, errors.New("cache is not configured"))
 		return
 	}
+	// Entries can be gigabytes, so lift the server's ReadTimeout. The client is
+	// authenticated by now.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	key, n, err := s.Cache.Put(r.Body)
 	if errors.Is(err, cachepkg.ErrTooLarge) {
 		problem(w, http.StatusRequestEntityTooLarge, err)

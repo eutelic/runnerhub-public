@@ -249,6 +249,7 @@ func (s *Service) queuePoolEvidence(ctx context.Context, repos []string, pools m
 			if placementErr == nil && maintenanceErr == nil && refusalErr == nil {
 				health := fleet.PoolHealth(pool, hosts, workers, now)
 				if maintenance.Paused {
+					health.MaintenancePaused = true
 					health.Healthy = false
 					health.CapacityLimit = min(health.CapacityLimit, health.ActiveWorkers)
 					health.Reasons = append(health.Reasons, "RunnerHub maintenance is pausing new workers.")

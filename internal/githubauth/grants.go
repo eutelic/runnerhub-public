@@ -347,7 +347,7 @@ func membershipProblem(installations []Installation, id int64, org string) strin
 			continue
 		}
 		switch {
-		case i.suspended:
+		case i.Suspended:
 			return "The GitHub App's installation on " + org + " is suspended, so GitHub can't confirm who is a member."
 		case i.PermissionsKnown && i.membersPermission != "read" && i.membersPermission != "write":
 			return "The GitHub App has no permission to read the members of " + org + ", so GitHub can't confirm who is a member. " +

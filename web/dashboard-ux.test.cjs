@@ -1006,7 +1006,7 @@ test('fingerprint-linked hosts on separate domains show an explicit admin action
   ];
   vm.runInContext('renderHosts(hostSamples)',ctx);
   const html=element('hosts').innerHTML;
-  assert.match(html,/Likely same physical machine, separate placement domains/);
+  assert.match(html,/One machine may be counted twice/);
   assert.match(html,/agent-reported machine fingerprints/);
   assert.match(html,/data-host-shared-machine="sm-1" data-host-shared-machine-domain="machine-abc"/);
   assert.doesNotMatch(html,/advertises the same CPU, RAM/);
@@ -1031,7 +1031,7 @@ test('agents with matching capacity but separate domains name each other and the
   assert.match(html,/Possibly the same machine as builder-native/);
   assert.match(html,/Possibly the same machine as compute/);
   assert.match(html,/host:h1, host:h2/);
-  assert.match(html,/enter the same Placement domain under Capacity and scheduling settings/);
+  assert.match(html,/enter the same Machine group under Capacity and scheduling settings/);
   assert.doesNotMatch(render({capacity:{cpuMillis:32000,memoryBytes:5e10,diskBytes:5e11}}),/Possibly the same machine/);
   assert.doesNotMatch(render({provider:'docker'}),/Possibly the same machine/);
   assert.match(html,/Do not do this for separate machines: RunnerHub would then use only one machine's capacity/);
@@ -1254,6 +1254,7 @@ test('CI efficiency explains why checkouts are not compared',()=>{
     coverage:{validationExcludedJobs:3,validationExclusions:{'unverified-checkout-tree':2,'movable-checkout-ref':1}}}}];
   vm.runInContext('renderCIEfficiency(ciItems)',ctx);
   const html=element('ci-efficiency').innerHTML;
+  assert.match(html,/<th>Jobs with comparable inputs<\/th><th>Avoidable runner time<\/th>/);
   assert.match(html,/2 Cannot verify which code this event checked out · 1 Checks out a ref or repository that can move/);
   assert.doesNotMatch(html,/unverified-checkout-tree|movable-checkout-ref/);
 });
@@ -2193,6 +2194,8 @@ test('a running job whose name is not known yet does not look like it is startin
   const {ctx,element}=createDashboard();
   vm.runInContext("renderActiveRunners([{id:'a',state:'busy'},{id:'b',state:'registering'}],new Map(),new Map(),new Map())",ctx);
   const html=element('active-runners').innerHTML;
+  assert.match(html,/data-label="Repository"/);
+  assert.match(html,/data-label="Age"/);
   assert.match(html,/name not received yet/);
   assert.equal(html.match(/>startup</g).length,1);
 });
@@ -2331,7 +2334,7 @@ test('pool warm settings show idle age and suppression and submit an admin PATCH
   assert.doesNotMatch(markup(),/data-warm-pool/);
   ctx.recommendation.canEditWarmSettings=true;
   vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,recommendation]]))',ctx);
-  assert.match(element('pools').innerHTML,/data-warm-pool="pool\/id"/);
+  assert.match(element('pools').innerHTML,/class="secondary compact" data-warm-pool="pool\/id"/);
   vm.runInContext('refresh=async()=>{}',ctx);
   const answers=['0','0','2'];
   ctx.window.prompt=()=>answers.shift();
@@ -2356,6 +2359,11 @@ test('pools table explains the adaptive warm target and what the reserve did',()
   assert.match(html,/Adaptive target 1 of at most 2: 12 job arrivals &lt;b&gt;/);
   assert.match(html,/Last 24 h: 7 warm starts · 3 cold · 1 unknown · 62 idle runner-minutes · about 1\.5m of waiting saved/);
   assert.match(html,/1 ready idle · target 1 · 2 CPU/);
+  assert.match(html,/class="pool-warm"/);
+  for(const saved of [0,0.001,0.4,null]){
+    ctx.recommendation.warmUsage.estimatedSecondsSaved=saved;
+    assert.doesNotMatch(render(),/of waiting saved/);
+  }
   delete ctx.recommendation.warmStatus.adaptive;
   delete ctx.recommendation.warmUsage;
   assert.doesNotMatch(render(),/Adaptive target|Last 24 h/);
@@ -2382,8 +2390,8 @@ test('pool admission weight defaults to 1, says when it is unused and submits an
   ctx.recommendation={canEditWarmSettings:true,admissionFairness:true};
   assert.doesNotMatch(markup(),/fair scheduling is off/);
   vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,recommendation]]))',ctx);
-  assert.match(element('pools').innerHTML,/<th>Admission weight<\/th>/);
-  assert.match(element('pools').innerHTML,/data-weight-pool="pool\/id" data-weight="4" data-fairness="true"/);
+  assert.match(element('pools').innerHTML,/<th>Runners per turn<\/th>/);
+  assert.match(element('pools').innerHTML,/class="secondary compact" data-weight-pool="pool\/id" data-weight="4" data-fairness="true"/);
   vm.runInContext('refresh=async()=>{}',ctx);
   const edit=async answer=>{ctx.window.prompt=()=>answer;await vm.runInContext("editPoolAdmissionWeight({weightPool:pool.id,weight:'4',fairness:'true'})",ctx)};
   for(const answer of [null,'','0','11','1.5'])await edit(answer);
@@ -3225,7 +3233,9 @@ test('before setup the dashboard asks to finish it, not to sign in',()=>{
   vm.runInContext("auth={enabled:false,setupUrl:'/setup/github-app'};renderSignedOutDashboard()",ctx);
   assert.match(element('fleet-overview').innerHTML,/finish the setup.*Connect GitHub/);
   assert.equal(element('data-freshness').textContent,'Not set up yet');
+  for(const id of ['hosts','pools','history-results'])assert.match(element(id).innerHTML,/Connect GitHub to see this/,id);
   vm.runInContext('auth={enabled:true};renderSignedOutDashboard()',ctx);
+  for(const id of ['hosts','pools','history-results'])assert.match(element(id).innerHTML,/Sign in to view/,id);
   assert.match(element('fleet-overview').innerHTML,/Sign in to view your runner fleet.*Sign in with GitHub/);
   assert.equal(element('data-freshness').textContent,'Sign in required');
 });
@@ -4288,7 +4298,7 @@ test('lists that never loaded read as unavailable, not as an empty fleet',async(
     '/api/v1/fleet-alerts':down};
   const {ctx,element}=createDashboard(endpoints);
   await vm.runInContext('refresh()',ctx);
-  for(const id of ['fleet-overview','hosts','pools','active-runners','workers'])
+  for(const id of ['fleet-overview','hosts','pools','active-runners'])
     assert.match(element(id).innerHTML,/could not be loaded/,id);
   assert.equal(element('data-freshness').textContent,'Refresh failed');
   assert.equal(element('fleet-alerts').innerHTML,'');
@@ -4502,7 +4512,7 @@ test('host and repository cards are named and the workflow text is labelled',()=
 
 test('lists read as loading until the first answer',()=>{
   const page=fs.readFileSync(__dirname+'/index.html','utf8');
-  for(const [id,what] of [['hosts','hosts'],['pools','pools'],['active-runners','runners'],['workers','runner activity']])
+  for(const [id,what] of [['hosts','hosts'],['pools','pools'],['active-runners','runners']])
     assert.ok(page.includes('<div id="'+id+'"><div class="empty">Loading '+what+'…</div></div>'),id);
 });
 
@@ -4608,4 +4618,74 @@ test('a late action cannot turn an unknown sign-in into signed out',async()=>{
 test('a role change forgets when each list arrived',async()=>{
   const {ctx}=createDashboard();
   assert.equal(vm.runInContext('snapshotAt.hosts=1;apiTokenRejected=true;clearDashboardData();Object.keys(snapshotAt).length+Number(apiTokenRejected)',ctx),0);
+});
+
+test('a delayed GitHub run is visible even when the queue has no jobs',async()=>{
+  const path='/api/v1/github/repositories/acme/app/queued-jobs';
+  const {ctx,element,calls}=createDashboard({[path]:{checkedRuns:1,jobs:[],delayedRuns:[{runId:45,detail:'GitHub has no jobs yet. <Wait>'}]}});
+  vm.runInContext(`auth={authenticated:true};snapshot.repos=[{fullName:'acme/app',private:true}];
+    snapshot.pools=[{scope:{kind:'repository',owner:'acme',repository:'app'},githubInstallationId:1}]`,ctx);
+  await vm.runInContext('inspectGitHubQueues()',ctx);
+  const html=element('github-queue-summary').innerHTML;
+  assert.match(html,/github.com\/acme\/app\/actions\/runs\/45/);
+  assert.match(html,/GitHub has no jobs yet. &lt;Wait&gt;/);
+  assert.match(html,/0 observed queued RunnerHub jobs/);
+  assert.deepEqual(calls,[path]);
+});
+
+test('worker history opens the Activity page and keeps failed starts visible after cleanup',async()=>{
+  const page=fs.readFileSync(__dirname+'/index.html','utf8');
+  const first=page.slice(page.indexOf('data-page-view="activity"'));
+  assert.match(first.slice(0,400),/<h2>Worker history<\/h2>/);
+  const {ctx,element}=createDashboard({'/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=':{items:[
+    {id:'a',state:'deleted',failureReason:"the host's disk is full; free some space on it"},{id:'b',state:'deleted'},
+    {id:'c',state:'deleted',jobResult:'idle-removed'},{id:'d',state:'deleted',jobResult:'succeeded',workflowRunId:5}],total:4}});
+  await vm.runInContext('loadHistory()',ctx);
+  const html=element('history-results').innerHTML;
+  assert.match(html,/state-bad">failed<[^]*no job[^]*disk is full[^]*cleaned up[^]*removed while idle<[^]*no job[^]*succeeded<[^]*name not received/);
+  assert.doesNotMatch(html,/>deleted</);
+});
+
+test('a signed-out visitor gets a sign-in prompt in Worker history, and scripts find its section',()=>{
+  const {ctx,element}=createDashboard({});
+  vm.runInContext('renderSignedOutDashboard()',ctx);
+  assert.match(element('history-results').innerHTML,/Sign in to view/);
+  const page=fs.readFileSync(__dirname+'/index.html','utf8');
+  const tour=fs.readFileSync(__dirname+'/../scripts/render-dashboard-tour.cjs','utf8');
+  for(const [,id] of tour.matchAll(/querySelector\('#([\w-]+)'\)/g))assert.ok(page.includes('id="'+id+'"'),id);
+});
+
+test('a signed-out visitor is not told that TrueNAS apps are being looked up',async()=>{
+  for(const [status,text] of [
+    [{enabled:true,authenticated:false},'Sign in to manage TrueNAS apps.'],
+    [{enabled:false,authenticated:false,setupUrl:'/setup/github-app'},'Connect GitHub to manage TrueNAS apps.']]){
+    const {ctx,element}=createDashboard({'/auth/github/status':status});
+    element('apitoken').value='';
+    await vm.runInContext('refresh()',ctx);
+    assert.equal(element('deployer-apps-list').textContent,text);
+  }
+});
+
+test('Reset clears the mark on folded filters, also while signed out',()=>{
+  const {ctx,element}=createDashboard({});
+  element('apitoken').value='';
+  vm.runInContext('auth={enabled:true,authenticated:false}',ctx);
+  element('history-pool').value='p1';element('history-filter-form').handlers.input();
+  assert.equal(element('history-more-used').hidden,false);
+  element('history-reset').handlers.click();
+  assert.equal(element('history-more-used').hidden,true);
+});
+
+test('folded history filters say when they are in use and open for a wrong date order',async()=>{
+  const {ctx,element}=createDashboard({});
+  element('history-pool').value='p1';
+  await vm.runInContext('loadHistory()',ctx);
+  assert.equal(element('history-more-used').hidden,false);
+  assert.notEqual(element('history-more').open,true);
+  element('history-pool').value='';element('history-filter-form').handlers.input();
+  assert.equal(element('history-more-used').hidden,true);
+  element('history-from').value='2026-12-02';element('history-to').value='2026-12-01';
+  await vm.runInContext('historyLastUpdated=0;loadHistory()',ctx);
+  assert.equal(element('history-more').open,true);
+  assert.match(element('history-results').innerHTML,/Correct the dates/);
 });

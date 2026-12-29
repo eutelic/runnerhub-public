@@ -28,3 +28,15 @@ func ReadRunnerOutput(path string) string {
 	}
 	return string(raw)
 }
+
+// Startup failures are fixed text. No part of the runner's output travels
+// with them, even if the start script reported a successful exit.
+const (
+	RegistrationTokenExpired   = "The runner registration token expired. Check how long workers take to start if this happens again."
+	RunnerConfigurationInvalid = "The runner configuration was missing or invalid. Check that the pool's image supports GitHub's just-in-time registration."
+	DinDReadinessFailed        = "Docker-in-Docker was not ready when the runner tried to start. Check Docker on the host."
+)
+
+func IsRunnerStartupFailure(detail string) bool {
+	return detail == RegistrationTokenExpired || detail == RunnerConfigurationInvalid || detail == DinDReadinessFailed
+}

@@ -68,7 +68,7 @@ func NewAdmissionDiagnostics(pools []core.RunnerPool, hosts []core.Host, workers
 		counts[w.PoolID] = row
 	}
 	return AdmissionDiagnostics{
-		placementSnapshot: newPlacementSnapshot(hosts, workers).withFreshHosts(now),
+		placementSnapshot: freshPlacementSnapshot(hosts, workers, now),
 		pools:             pools, demand: demand, workers: counts, fairness: fairness, now: now,
 	}
 }
@@ -101,10 +101,7 @@ func (d AdmissionDiagnostics) waitReason(pool core.RunnerPool, row *PoolAdmissio
 	case pool.MaxConcurrency > 0 && d.active[pool.ID] >= pool.MaxConcurrency:
 		return "pool_concurrency"
 	case len(row.EligibleDomains) == 0:
-		if d.hasPausedCompatibleHost(pool) {
-			return "host_unavailable"
-		}
-		return "host_incompatible"
+		return d.closedHostReason(pool)
 	}
 	choices, err := d.rank(pool)
 	if err != nil {
@@ -121,22 +118,29 @@ func (d AdmissionDiagnostics) waitReason(pool core.RunnerPool, row *PoolAdmissio
 // A draining, disabled or scheduled-off host with a fresh heartbeat that would
 // otherwise accept the pool is a temporary operator pause, not a mismatch. So is
 // one whose runner GitHub refuses until it is updated.
+// A host that only waits to start runners again comes first, because it opens
+// by itself within a minute.
 // Paused hosts contribute no domain capacity, so test against their own.
-func (d AdmissionDiagnostics) hasPausedCompatibleHost(pool core.RunnerPool) bool {
+func (d AdmissionDiagnostics) closedHostReason(pool core.RunnerPool) string {
+	reason := "host_incompatible"
 	if validatePlacementRequest(pool) != nil {
-		return false
+		return reason
 	}
 	for _, h := range d.hosts {
 		paused := h.SchedulingDisabled || h.Unavailable != nil || h.State == core.HostDraining || heldRunnerReason(h, pool) != ""
 		if !paused || d.now.Sub(h.LastSeenAt) >= time.Minute {
 			continue
 		}
+		h.RunnerStartRetries = nil
+		if HostRejectionReasonWithCapacity(h, pool, core.Resources{}, h.Capacity) == "" {
+			return "runner_start_retry"
+		}
 		h.SchedulingDisabled, h.Unavailable, h.HeldRunners, h.State = false, nil, nil, core.HostOnline
 		if HostRejectionReasonWithCapacity(h, pool, core.Resources{}, h.Capacity) == "" {
-			return true
+			reason = "host_unavailable"
 		}
 	}
-	return false
+	return reason
 }
 
 // Test compatibility on an empty domain to distinguish permanent mismatches

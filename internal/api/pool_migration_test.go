@@ -571,7 +571,7 @@ func TestPoolMigrationReportsLoosenedLimits(t *testing.T) {
 			back: []string{"limits-raised", "settings-differ"}, backDetail: "GPUs 0 becomes 1",
 			forward: []string{"limits-raised", "settings-differ"}, forwardDetail: "disk 5120 MiB becomes not set"},
 		{name: "created pool copies the limits", shared: func(p *core.RunnerPool) { strict(p); p.AdmissionWeight = 4 }, back: nil,
-			backDetail: "its admission weight of 4"},
+			backDetail: "its runners per turn (4)"},
 		{name: "workflow list", shared: func(p *core.RunnerPool) { p.AllowedWorkflows = []string{releaseWorkflow} },
 			groupWorkflows: []string{releaseWorkflow}, back: []string{"workflow-allowlist-lost"}, backDetail: "limited to " + releaseWorkflow},
 		{name: "workflow list only on GitHub", shared: same, dedicated: same,
@@ -878,7 +878,7 @@ func TestPoolMigrationKeepsAdmissionWeight(t *testing.T) {
 	svc, db, catalog := migrationService(t, map[int64][]string{42: repos}, app, web)
 	in := poolMigrationRequest{Direction: migrateToShared, Pool: newSharedRequest(), Repositories: repos}
 	plan, raw := migrate(t, svc, in, 200)
-	if plan.SharedPool.AdmissionWeight != 3 || strings.Contains(raw, "admission weight") {
+	if plan.SharedPool.AdmissionWeight != 3 || strings.Contains(raw, "runners per turn") {
 		t.Fatalf("equal weights not taken over: %s", raw)
 	}
 	in.Apply, in.PreviewID, in.Acknowledge = true, plan.PreviewID, noticeIDs(plan.Confirmations)
@@ -902,7 +902,7 @@ func TestPoolMigrationKeepsAdmissionWeight(t *testing.T) {
 	idleListener(svc, shared.ID)
 	catalog.orgs["acme"].groups[42] = []string{repos[1]}
 	back := poolMigrationRequest{Direction: migrateToDedicated, PoolID: shared.ID, Repositories: repos[:1]}
-	if plan, raw := migrate(t, svc, back, 200); !strings.Contains(noticeDetail(plan.Confirmations, "settings-differ"), "admission weight 3 becomes 5") {
+	if plan, raw := migrate(t, svc, back, 200); !strings.Contains(noticeDetail(plan.Confirmations, "settings-differ"), "runners per turn 3 becomes 5") {
 		t.Fatalf("changed weight not reported: %s", raw)
 	}
 
@@ -910,7 +910,7 @@ func TestPoolMigrationKeepsAdmissionWeight(t *testing.T) {
 	web.AdmissionWeight = 0
 	svc, _, _ = migrationService(t, map[int64][]string{42: repos}, app, web)
 	in = poolMigrationRequest{Direction: migrateToShared, Pool: newSharedRequest(), Repositories: repos}
-	if plan, raw := migrate(t, svc, in, 200); plan.SharedPool.AdmissionWeight != 0 || !strings.Contains(raw, "admission weight 3 becomes 1") {
+	if plan, raw := migrate(t, svc, in, 200); plan.SharedPool.AdmissionWeight != 0 || !strings.Contains(raw, "runners per turn 3 becomes 1") {
 		t.Fatalf("dropped weight not reported: %s", raw)
 	}
 }

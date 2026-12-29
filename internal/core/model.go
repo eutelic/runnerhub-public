@@ -138,6 +138,8 @@ type Host struct {
 	// isolation mode; see HoldRefusedRunners. The store derives it on the reads
 	// that feed placement.
 	HeldRunners map[IsolationMode]string `json:"-"`
+	// RunnerStartRetries is derived from recent exits on this host during placement.
+	RunnerStartRetries map[RunnerStartKey]time.Time `json:"-"`
 	// MachineFingerprints is agent-reported evidence of the underlying
 	// machine; see MachineFingerprint. It is never serialized in API
 	// responses: the store persists it through its own host record, and
@@ -296,6 +298,12 @@ type Worker struct {
 	FailedAt             time.Time   `json:"failedAt,omitempty"`
 	State                WorkerState `json:"state"`
 	FailureReason        string      `json:"failureReason,omitempty"`
+	// CreateFailed is set when the host could not create the worker, for
+	// example because its disk is full.
+	CreateFailed bool `json:"createFailed,omitempty"`
+	// ImagePullTimedOut says that the create failed because an image download
+	// did not finish in time.
+	ImagePullTimedOut bool `json:"imagePullTimedOut,omitempty"`
 	// RefusedRunnerVersion is set when GitHub refused the worker's runner
 	// because that version is no longer supported.
 	RefusedRunnerVersion string `json:"refusedRunnerVersion,omitempty"`

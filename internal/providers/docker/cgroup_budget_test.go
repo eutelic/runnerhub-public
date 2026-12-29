@@ -72,6 +72,8 @@ func (b *budgetDocker) Run(_ context.Context, _ string, a ...string) (string, er
 	switch a[0] {
 	case "context":
 		return "tcp://fake", nil
+	case "image", "pull":
+		return "", nil
 	case "version":
 		return "28.0.0", nil
 	case "info":

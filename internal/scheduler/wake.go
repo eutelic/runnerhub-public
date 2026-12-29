@@ -73,7 +73,7 @@ func WithoutDormant(hosts []core.Host, workers []core.Worker) []core.Worker {
 }
 
 func NewWakePlanner(hosts []core.Host, workers []core.Worker, options map[string]WakeOption, now time.Time) WakePlanner {
-	p := WakePlanner{awake: newPlacementSnapshot(hosts, workers).withFreshHosts(now), options: map[string]WakeOption{}, dormant: map[dormantKey]int{}}
+	p := WakePlanner{awake: freshPlacementSnapshot(hosts, workers, now), options: map[string]WakeOption{}, dormant: map[dormantKey]int{}}
 	offline := offlineHosts(hosts)
 	for _, w := range workers {
 		if offline[w.HostID] && dormantRunner(w) {

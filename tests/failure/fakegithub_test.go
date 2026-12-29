@@ -79,9 +79,18 @@ type fakeGitHub struct {
 	session    string
 	used       time.Time     // the session's last request
 	expiry     time.Duration // how long an unused session blocks a new one; 0 is until expireSession
+	pollHold   time.Duration
 	capacity   int
 	redelivers int // messages delivered more than once
 	duplicate  bool
+
+	// Faults in the message stream, independent of the scale set's live counts.
+	silentAssignment  bool
+	omitAssignedStats bool
+	statsReads        int
+	// Fail the next matching requests before acting, by method and path.
+	failures  map[string][]int
+	refreshes int
 
 	// drop decides, unlocked, whether the reply to a listener's request is lost
 	// although GitHub acted on it.
@@ -109,6 +118,12 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			"RunnerSetting": map[string]bool{"disableUpdate": true},
 		}}})
 	})
+	mux.HandleFunc("GET "+sets+"/1", func(w http.ResponseWriter, _ *http.Request) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.statsReads++
+		reply(w, http.StatusOK, map[string]any{"id": 1, "name": scaleSet, "runnerGroupId": 1, "statistics": g.statsLocked()})
+	})
 	mux.HandleFunc("POST "+sets+"/1/sessions", g.openSession)
 	mux.HandleFunc("PATCH "+sets+"/1/sessions/{id}", g.refreshSession)
 	mux.HandleFunc("DELETE "+sets+"/1/sessions/{id}", g.closeSession)
@@ -124,6 +139,13 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("GET /rest/repos/{owner}/{repo}/actions/runs/{run}/jobs", g.listJobs)
 	g.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
+		key := r.Method + " " + r.URL.Path
+		if codes := g.failures[key]; len(codes) > 0 {
+			g.failures[key] = codes[1:]
+			g.mu.Unlock()
+			w.WriteHeader(codes[0])
+			return
+		}
 		drop := g.drop
 		g.mu.Unlock()
 		if drop == nil || !strings.HasPrefix(r.URL.Path, "/svc/") || !drop(r.URL.Path) {
@@ -155,6 +177,10 @@ func unsignedJWT() string {
 func (g *fakeGitHub) enqueue(n int) []*fakeJob {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.enqueueLocked(n)
+}
+
+func (g *fakeGitHub) enqueueLocked(n int) []*fakeJob {
 	out := make([]*fakeJob, 0, n)
 	for range n {
 		g.nextID++
@@ -293,6 +319,7 @@ func (g *fakeGitHub) refreshSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.used = time.Now()
+	g.refreshes++
 	reply(w, http.StatusOK, g.sessionLocked())
 }
 
@@ -316,7 +343,9 @@ func (g *fakeGitHub) authorizedLocked(r *http.Request) bool {
 // poll offers work up to the capacity the listener advertises, then returns the
 // oldest undeleted message. A short long-poll keeps the tests quick.
 func (g *fakeGitHub) poll(w http.ResponseWriter, r *http.Request) {
-	deadline := time.Now().Add(300 * time.Millisecond)
+	g.mu.Lock()
+	deadline := time.Now().Add(max(g.pollHold, 300*time.Millisecond))
+	g.mu.Unlock()
 	capacity, _ := strconv.Atoi(r.Header.Get("X-ScaleSetMaxCapacity"))
 	for {
 		g.mu.Lock()
@@ -335,6 +364,9 @@ func (g *fakeGitHub) poll(w http.ResponseWriter, r *http.Request) {
 			m.seen = true
 			raw, _ := json.Marshal(m.body)
 			body := map[string]any{"messageId": m.id, "messageType": "RunnerScaleSetJobMessages", "body": string(raw), "statistics": g.statsLocked()}
+			if g.omitAssignedStats && len(m.body) > 0 && m.body[0]["messageType"] == "JobAssigned" {
+				delete(body, "statistics")
+			}
 			g.mu.Unlock()
 			reply(w, http.StatusOK, body)
 			return
@@ -419,7 +451,9 @@ func (g *fakeGitHub) acquire(w http.ResponseWriter, r *http.Request) {
 			if j.id == id && j.state == jobOffered {
 				j.state = jobAssigned
 				acquired = append(acquired, id)
-				g.sendLocked(g.message("JobAssigned", j, nil))
+				if !g.silentAssignment {
+					g.sendLocked(g.message("JobAssigned", j, nil))
+				}
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/actions/scaleset"
 )
 
 type capacityUpdates struct {
@@ -195,5 +198,77 @@ func TestCapacityRefreshReplacesStaleCeilingsAcrossPartialSnapshots(t *testing.T
 	}
 	if want := []int{2, 0, 4, 0, 1, 0, 4}; !slices.Equal(updates.values, want) {
 		t.Fatalf("capacity updates = %v, want %v", updates.values, want)
+	}
+}
+
+func TestCapacityChangeDuringBrokerPoll(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		assigned int
+	}{{"repoll", 0}, {"repoll", 1}, {"delivery", 0}, {"failure", 1}, {"shutdown", 0}} {
+		kind, assigned := tc.kind, tc.assigned
+		t.Run(fmt.Sprintf("%s with %d assigned", kind, assigned), func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			next := &scaleset.RunnerScaleSetMessage{MessageID: 23}
+			failure := errors.New("broker error")
+			calls := 0
+			p := &capacityPoller{assigned: func() int { return assigned }, capacity: assigned}
+			p.Client = testPoll{get: func(poll context.Context, id, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
+				calls++
+				if id != 22 || calls > 2 || capacity != assigned+calls-1 {
+					t.Fatalf("poll %d: cursor=%d capacity=%d", calls, id, capacity)
+				}
+				if calls == 2 {
+					return next, nil
+				}
+				p.SetMaxRunners(assigned)
+				if poll.Err() != nil {
+					t.Fatal("unchanged capacity interrupted poll")
+				}
+				p.SetMaxRunners(assigned + 1)
+				if poll.Err() == nil {
+					t.Fatal("old poll still active")
+				}
+				switch kind {
+				case "delivery":
+					return next, nil
+				case "failure":
+					return nil, failure
+				case "shutdown":
+					stop()
+				}
+				return nil, poll.Err()
+			}}
+			msg, err := p.GetMessage(ctx, 22, 3)
+			switch kind {
+			case "failure":
+				if err != failure || calls != 1 {
+					t.Fatalf("polls=%d error=%v", calls, err)
+				}
+			case "shutdown":
+				if !errors.Is(err, context.Canceled) || calls != 1 {
+					t.Fatalf("polls=%d error=%v", calls, err)
+				}
+			default:
+				if msg != next || err != nil || (calls == 2) != (kind == "repoll") {
+					t.Fatalf("polls=%d delivery=%v error=%v", calls, msg, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCapacityRiseLeavesPollWithFreeSlotOpen(t *testing.T) {
+	p := &capacityPoller{assigned: func() int { return 1 }, capacity: 2}
+	p.Client = testPoll{get: func(poll context.Context, _, capacity int) (*scaleset.RunnerScaleSetMessage, error) {
+		p.SetMaxRunners(3)
+		if capacity != 2 || poll.Err() != nil {
+			t.Errorf("capacity=%d poll error=%v", capacity, poll.Err())
+		}
+		return nil, nil
+	}}
+	if _, err := p.GetMessage(t.Context(), 22, 3); err != nil {
+		t.Fatal(err)
 	}
 }

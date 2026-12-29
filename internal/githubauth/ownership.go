@@ -444,8 +444,12 @@ func (m *Manager) ownershipForLocked(login string, id int64, claimToken string) 
 // fails closed. A dashboard-created App's binding (kept with its credentials,
 // so it survives loss of the auth state) names the only account, or requires
 // the claim token, that can become owner. An operator-configured App has no
-// binding and keeps first-sign-in ownership.
+// binding and keeps first-sign-in ownership, unless the operator also named the
+// owner. That name restricts every App and every claim.
 func (m *Manager) mayClaim(login, claimToken string, now time.Time) error {
+	if m.owner != "" && !strings.EqualFold(m.owner, login) {
+		return publicerr.New("You signed in as @"+login+", but this RunnerHub is reserved for another GitHub account. Sign in with that account. If you run this server, correct RUNNERHUB_GITHUB_OWNER in its settings and restart RunnerHub.", nil)
+	}
 	var b ownerclaim.Binding
 	bound := false
 	if m.bindingDir != "" {
@@ -553,7 +557,16 @@ func pageHeaders(w http.ResponseWriter, nonce string) {
 func ownershipPage(w http.ResponseWriter, nonce, title, body string) {
 	pageHeaders(w, nonce)
 	fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title>
-<body style="font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem"><h1>%s</h1>%s</body></html>`,
+<style>
+:root{color-scheme:dark;background:#0b0f14;color:#e8edf3;font:16px/1.5 system-ui,sans-serif}
+body{max-width:34rem;margin:3rem auto;padding:0 1rem}
+main{background:#141a21;border:1px solid #2a323d;border-radius:12px;padding:1.25rem;overflow-wrap:anywhere}
+h1{font-size:1.4rem;line-height:1.25;margin:0}
+p:last-child{margin-bottom:0}
+a{color:#58a6ff}
+button{margin-top:.75rem}
+:focus-visible{outline:2px solid #58a6ff;outline-offset:3px}
+</style><body><main><h1>%s</h1>%s</main></body></html>`,
 		html.EscapeString(title), html.EscapeString(title), body)
 }
 

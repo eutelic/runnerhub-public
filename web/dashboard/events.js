@@ -130,6 +130,7 @@ els.deployerStatus?.addEventListener('click',event=>{
 });
 bind('message-dismiss','click',()=>message(''));
 bind('github-queue-refresh','click',()=>{void inspectGitHubQueues()});
+bind('history-filter-form','input',markFoldedFilters);
 bind('history-filter-form','submit',event=>{
   event.preventDefault();
   historyOffset=0;
@@ -138,6 +139,7 @@ bind('history-filter-form','submit',event=>{
 });
 bind('history-reset','click',()=>{
   for(const [,id] of historyQueryFields)document.getElementById(id).value='';
+  markFoldedFilters();
   historyOffset=0;writeHistoryFiltersToURL();loadHistory();
 });
 bind('history-prev','click',()=>{historyOffset=Math.max(0,historyOffset-20);writeHistoryFiltersToURL();loadHistory()});

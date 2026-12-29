@@ -95,14 +95,14 @@ func TestAssignedDemandRecoversBeforeLongPollReturns(t *testing.T) {
 		}
 		p := demandPoller{Client: client, scaler: s}
 		got, err := p.GetMessage(t.Context(), 42, 1)
-		if err != nil || got != next || polls != 1 || reads != 3 || creates != 1 || gh.generateCalls != 1 || s.count() != 1 {
+		if err != nil || got != next || polls != 1 || reads != 6 || creates != 1 || gh.generateCalls != 1 || s.count() != 1 {
 			t.Fatalf("result %v %v polls=%d reads=%d creates=%d jit=%d active=%d", got, err, polls, reads, creates, gh.generateCalls, s.count())
 		}
 		// The delivery repeats the demand already met during the poll.
 		if err := s.Scale(t.Context(), got); err != nil {
 			t.Fatal(err)
 		}
-		if reads != 4 || creates != 1 || gh.generateCalls != 1 || s.count() != 1 {
+		if reads != 7 || creates != 1 || gh.generateCalls != 1 || s.count() != 1 {
 			t.Fatalf("repeated demand: reads=%d creates=%d jit=%d active=%d", reads, creates, gh.generateCalls, s.count())
 		}
 	})
@@ -213,7 +213,7 @@ func TestBrokerWithdrawalDuringAdmissionFinishesOnlyCurrentRegistration(t *testi
 	})
 }
 
-func TestDemandPollerSkipsRetriesWithoutAssignedDeficit(t *testing.T) {
+func TestDemandPollerSkipsRetriesWithoutWaitingJobs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := testPoll{get: func(context.Context, int, int) (*scaleset.RunnerScaleSetMessage, error) {
 			time.Sleep(time.Minute)
@@ -222,7 +222,7 @@ func TestDemandPollerSkipsRetriesWithoutAssignedDeficit(t *testing.T) {
 		for _, s := range []*scaler{
 			{max: 2, min: 1, hasAssignedStats: true},
 			{max: 2, lastAssignedJobs: 1},
-			{max: 1, hasAssignedStats: true, lastAssignedJobs: 3, names: map[string]string{"runner": "worker"}},
+			{max: 1, hasAssignedStats: true, lastAssignedJobs: 3, lastRunningJobs: 3, names: map[string]string{"runner": "worker"}},
 		} {
 			p := demandPoller{Client: client, scaler: s}
 			if msg, err := p.GetMessage(t.Context(), 1, 1); err != nil || msg != nil {

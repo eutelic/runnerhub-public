@@ -34,7 +34,8 @@ const {chromium}=require('playwright');
     '/api/v1/workers/history':{items:[worker],total:1,limit:20,offset:0},
     '/api/v1/runtime-health':[{poolId:'p',state:'active',activeWorkers:1}],
     '/api/v1/scalesets/status':[{poolId:'p',state:'ready'}],
-    '/api/v1/pools/recommendations':{p:{capacity:{activeWorkers:1,busyWorkers:1,additionalWorkers:3,bottleneck:'pool_concurrency',capacity:host.capacity,reserved:pool.resources}}},
+    '/api/v1/pools/recommendations':{p:{capacity:{activeWorkers:1,busyWorkers:1,additionalWorkers:3,bottleneck:'no_compatible_host',reason:'No compatible host has enough free memory for one more runner',capacity:host.capacity,reserved:pool.resources},
+     canEditWarmSettings:true,warmUsage:{servedWarm:12,servedCold:34,servedUnknown:0,idleRunnerMinutes:567,estimatedSecondsSaved:89}}},
     '/api/v1/deployer/status':{available:false},'/api/v1/maintenance':{paused:false},
     '/api/v1/github/connected-repositories':[{fullName:'example/private',private:true,installationId:42}],
     '/api/v1/github/installations':[{id:42,account:'example'}],
@@ -71,8 +72,16 @@ const {chromium}=require('playwright');
   await page.locator('[data-host-availability-action="save-schedule"]').click();
   await page.locator('[data-host-availability-action="clear-schedule"]').waitFor();
   assert.deepEqual(host.availabilitySchedule,{timeZone:'UTC',windows:[{days:['mon','tue'],start:'22:00',end:'06:00'}]});
+  assert.match(await page.locator('.pool-status-table .pool-warm').innerText(),/12 warm starts/);
+  if(viewport.width===1440)assert.deepEqual(await page.locator('.pool-status-table').evaluate(el=>[el.clientWidth>0,el.scrollWidth-el.clientWidth]),
+   [true,0],'the last pool column, Host diagnosis, must fit on a laptop screen');
   await page.locator('.page-nav [data-page="active"]').click();
   assert.match(await page.locator('#active-runners').innerText(),/Browser job/);
+  if(viewport.width===390){
+   assert.ok(await page.locator('#active-runners .table-wrap').evaluate(el=>
+    el.scrollWidth===el.clientWidth&&document.documentElement.scrollWidth<=innerWidth));
+   assert.equal(await page.locator('#active-runners td').first().evaluate(el=>getComputedStyle(el,'::before').content),'"Repository"');
+  }
   await page.locator('#github-queue-refresh').click();
   await page.waitForFunction(()=>!document.getElementById('github-queue-refresh').disabled);
   assert.equal(requests.filter(x=>x.includes('/queued-jobs')).length,1);

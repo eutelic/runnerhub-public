@@ -418,6 +418,41 @@ func TestEmergencyStopCancelsCreatesInProgress(t *testing.T) {
 	}
 }
 
+// Isolation is lost while the create looks for a container that an earlier one
+// left behind. The second docker run must not happen.
+func TestEmergencyStopBeforeReplacingUnstartedContainer(t *testing.T) {
+	p, d := newEgressTest(t)
+	left := strings.Repeat("9", 64)
+	runs, removed, lost := 0, false, false
+	p.run = runnerFunc(func(ctx context.Context, a ...string) (string, error) {
+		call := strings.Join(a, " ")
+		switch {
+		case strings.HasPrefix(call, "run -d"):
+			if runs++; runs == 1 {
+				return "", errors.New(`Conflict. The container name "/runnerhub-w1" is already in use by container "` + left + `"`)
+			}
+		case strings.HasPrefix(call, "inspect "+left):
+			return "created\n", nil
+		case strings.HasPrefix(call, "inspect runnerhub-w1 ") && !removed:
+			if !lost {
+				lost = true
+				failRestores(t, p, d)
+			}
+			return left + "|runner|w1", nil
+		case call == "rm -v "+left:
+			removed = true
+			return "", nil
+		}
+		return d.Run(ctx, "", a...)
+	})
+	if _, err := p.Create(t.Context(), egressSpec(core.IsolationContainerTrusted, core.EgressInternetOnly)); !errors.Is(err, errEgressStartCanceled) {
+		t.Fatal(err)
+	}
+	if !lost || !removed || runs != 1 {
+		t.Fatalf("lost=%t removed=%t runs=%d", lost, removed, runs)
+	}
+}
+
 func TestUnidentifiedWorkerOutranksStoppedOnes(t *testing.T) {
 	p, d := newEgressTest(t)
 	known := restrictedWorker(t, p, "w1")

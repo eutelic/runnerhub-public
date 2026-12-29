@@ -114,7 +114,7 @@ func TestAdmissionSharedDomainDinD(t *testing.T) {
 	}{
 		{"both aliases share capacity", false, true, false, "eligible_compute_exhausted"},
 		{"unverified alias still charges cleanup", false, false, false, "eligible_compute_exhausted"},
-		{"stale alias still charges cleanup", false, true, true, "eligible_compute_exhausted"},
+		{"stale alias still charges cleanup", false, true, true, "none"},
 		{"aggregate cgroup fits", true, true, false, "none"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,10 +150,16 @@ func TestAdmissionSharedDomainDinD(t *testing.T) {
 				wantIDs = []string{"alias", "docker"}
 			}
 			wantFree := core.Resources{CPUMillis: 2000, MemoryBytes: 6 << 30, DiskBytes: 11 << 30, GPUs: 1}
+			wantCapacity := a.Capacity
+			if tc.stale {
+				// The live agent reports 5 CPUs. Cleanup on the silent agent
+				// still costs 2 CPUs, leaving exactly 3 for this worker.
+				wantCapacity, wantFree.CPUMillis = h.Capacity, 3000
+			}
 			if tc.aggregate {
 				wantFree.CPUMillis, wantFree.MemoryBytes = 3000, 7<<30
 			}
-			if d.Domain != "domain:shared" || !slices.Equal(d.HostIDs, wantIDs) || d.Residual != wantFree || d.Capacity != a.Capacity {
+			if d.Domain != "domain:shared" || !slices.Equal(d.HostIDs, wantIDs) || d.Residual != wantFree || d.Capacity != wantCapacity {
 				t.Fatalf("domain = %+v, want hosts %v and free %+v", d, wantIDs, wantFree)
 			}
 		})

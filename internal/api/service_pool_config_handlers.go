@@ -755,7 +755,13 @@ func (s *Service) checkRunnerProfileHosts(w http.ResponseWriter, r *http.Request
 			closed[host.ID] = host.Unavailable.Reason
 		}
 	}
-	for _, decision := range scheduler.EvaluateHosts(core.IgnoreAvailability(hosts), workers, p) {
+	hosts = core.IgnoreAvailability(hosts)
+	for i := range hosts {
+		// The wait after failed starts ends by itself and says nothing about
+		// the settings that are being saved.
+		hosts[i].RunnerStartRetries = nil
+	}
+	for _, decision := range scheduler.EvaluateHosts(hosts, workers, p) {
 		host := decision.Host
 		if decision.Reason == "" {
 			eligibleHosts = append(eligibleHosts, host.Name)

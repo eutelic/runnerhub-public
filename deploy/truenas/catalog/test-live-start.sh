@@ -113,6 +113,8 @@ import json, sys
 services = json.load(sys.stdin)["services"]
 for name, service in services.items():
     want = ["CHOWN", "SETGID", "SETUID"] if name in ("runnerhub-control", "runnerhub-scaleset") else []
+    if name == "runnerhub-agent":
+        want = ["CHOWN", "DAC_OVERRIDE", "FOWNER"]
     if service.get("cap_drop") != ["ALL"] or sorted(service.get("cap_add") or []) != want or service.get("privileged"):
         sys.exit(f"[fail] unexpected privileges for {name}")
     if not {"no-new-privileges=true", "no-new-privileges:true"} & set(service.get("security_opt") or []):
@@ -147,6 +149,26 @@ wait_healthy
 before="$(secret_hash)"
 first_ids="$(container_ids)"
 echo "[ ok ] $scenario: clean install is healthy"
+
+# A healthy agent can still be unable to start workers. Repeat what it does with
+# each worker's credential: give it to the runner user, have the Docker daemon
+# mount it from the same path, and overwrite it as a retried start would.
+compose exec -T -e PROBE_IMAGE="$prefix-control" runnerhub-agent sh -ec '
+  dir="$RUNNERHUB_STATE_DIR/workers/catalog-probe"
+  trap "rm -rf \"$dir\"" EXIT
+  mkdir -p "$dir"
+  chmod 0700 "$dir"
+  (umask 077 && echo probe > "$dir/jitconfig")
+  chown 1001:1001 "$dir/jitconfig"
+  chmod 0400 "$dir/jitconfig"
+  test "$(docker run --rm --pull never --user 1001:1001 --entrypoint cat \
+    --mount "type=bind,src=$dir/jitconfig,dst=/jitconfig,readonly" "$PROBE_IMAGE" /jitconfig)" = probe
+  echo retry > "$dir/jitconfig"
+' || {
+  echo "[fail] $scenario: the agent cannot hand a credential to a worker" >&2
+  exit 1
+}
+echo "[ ok ] $scenario: the agent can hand a credential to a worker"
 
 if [ "$scenario" = github-dashboard ]; then
   # The install notes tell the user to print a setup link in the control container.

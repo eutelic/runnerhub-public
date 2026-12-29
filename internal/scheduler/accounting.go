@@ -31,6 +31,8 @@ type HostAccounting struct {
 	CPUOvercommitState   CPUOvercommitState `json:"cpuOvercommitState"`
 	// machineCPUMillis caps a single job. Fairness claims never reduce it.
 	machineCPUMillis int64
+	// The part of Reserved that won't be freed by finishing current work.
+	quarantined core.Resources
 }
 
 func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]core.Host, map[string]HostAccounting) {
@@ -65,7 +67,12 @@ func placementAccounting(hosts []core.Host, workers []core.Worker) (map[string]c
 		row := domains[key]
 		row.Domain = key
 		if OccupiesHostResources(worker) {
-			row.Reserved = addReservationsSaturating(row.Reserved, EffectiveWorkerResources(worker))
+			cost := EffectiveWorkerResources(worker)
+			row.Reserved = addReservationsSaturating(row.Reserved, cost)
+			if !worker.HostLostAt.IsZero() {
+				// A full quarantine leaves its overflow on the worker.
+				row.quarantined = addReservationsSaturating(row.quarantined, cost)
+			}
 		}
 		if CountsTowardPoolConcurrency(worker.State) {
 			row.ActiveWorkers++
@@ -108,11 +115,14 @@ func reserveLostCleanup(domains map[string]HostAccounting, h core.Host) {
 	row.Domain = key
 	for _, item := range h.PendingLostCleanup {
 		row.Reserved = addReservationsSaturating(row.Reserved, EffectiveWorkerResources(core.Worker{
+			ProviderID:         item.ProviderID,
 			Resources:          item.Resources,
 			Isolation:          item.Isolation,
 			AggregateResources: item.AggregateResources,
 		}))
 	}
+	// All host quarantines are counted before any worker reservations.
+	row.quarantined = row.Reserved
 	domains[key] = row
 }
 

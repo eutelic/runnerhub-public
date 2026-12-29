@@ -318,6 +318,11 @@ const (
 	secretValue = `(?:\[REDACTED[A-Z-]*\]|\\+"[^"]*(?:"|$)|"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s,;&"']+)`
 )
 
+// SignedLink matches the secret parts of a signed download link. Registries
+// redirect to such links, and errors quote them, also escaped for JSON, HTML
+// or another link.
+var SignedLink = regexp.MustCompile(`(?i)((?:[?&](?:amp;|#0*38;|#x0*26;)*|\\u0026|%(?:25)*(?:3f|26))(?:x-(?:amz|goog)-(?:signature|credential|security-token)|sig|signature|policy|key-pair-id|verify|cf_sign)(?:=|%(?:25)*3d))[^&\s'"\\]+`)
+
 var secrets = []struct {
 	pattern *regexp.Regexp
 	repl    string
@@ -331,6 +336,7 @@ var secrets = []struct {
 	{regexp.MustCompile(`\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:glpat-|dckr_pat_|npm_|xox[abprs]-|vcp_)[A-Za-z0-9_-]{12,}|\d+-[A-Za-z0-9]{64})\b`), "[REDACTED]"},
 	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`), "[REDACTED-JWT]"},
 	{regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^\s/'"@]*@`), "${1}[REDACTED]@"},
+	{SignedLink, "${1}[REDACTED]"},
 	{regexp.MustCompile(`(?i)((?:^|\s)--?` + secretName + `[a-z0-9_-]*\s+)` + secretValue), "${1}[REDACTED]"},
 }
 

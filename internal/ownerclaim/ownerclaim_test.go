@@ -306,3 +306,16 @@ func TestLockContextStopsWaitingWhenTheContextEnds(t *testing.T) {
 		t.Fatalf("waited %s after the context ended", waited)
 	}
 }
+
+func TestConfiguredOwner(t *testing.T) {
+	for raw, want := range map[string]string{"": "", " @Alice ": "Alice", "alice_corp": "alice_corp"} {
+		if got, err := ConfiguredOwner(raw); got != want || err != nil {
+			t.Errorf("ConfiguredOwner(%q) = %q, %v", raw, got, err)
+		}
+	}
+	for _, raw := range []string{"me@example.com", "two words", "https://github.com/alice"} {
+		if _, err := ConfiguredOwner(raw); err == nil || !strings.Contains(err.Error(), raw) || !strings.Contains(err.Error(), "such as octocat") {
+			t.Errorf("ConfiguredOwner(%q) = %v", raw, err)
+		}
+	}
+}

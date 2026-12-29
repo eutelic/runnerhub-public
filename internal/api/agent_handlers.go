@@ -172,6 +172,23 @@ func (s *Service) renewCommandLease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, renewed)
 }
 
+// releaseCommandLease takes back a command from an agent that is stopping.
+func (s *Service) releaseCommandLease(w http.ResponseWriter, r *http.Request) {
+	var in agent.CommandLeaseRenewal
+	if !decode(w, r, &in) {
+		return
+	}
+	if !s.authenticateAgent(w, r, in.HostID) {
+		return
+	}
+	released, err := s.Hub.ReleaseCommandLease(r.Context(), in.HostID, in.CommandID, in.Attempt)
+	if err != nil {
+		problem(w, http.StatusInternalServerError, errors.New("could not release command lease"))
+		return
+	}
+	writeJSON(w, http.StatusOK, released)
+}
+
 func (s *Service) results(w http.ResponseWriter, r *http.Request) {
 	var in agent.CommandResult
 	if !decode(w, r, &in) {

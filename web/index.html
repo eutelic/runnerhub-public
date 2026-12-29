@@ -385,50 +385,15 @@
       <div id="access-hosts" aria-live="off"></div>
     </section>
 
-    <section id="ci-efficiency-section" class="card" data-page-view="activity">
+    <section id="activity-section" class="card" data-page-view="activity">
       <div class="card-head">
         <div>
-          <div class="section-kicker">Deterministic analysis</div>
-          <h2>CI efficiency</h2>
-          <div class="muted small">30-day execution, queue, provable waste, potential savings, and evidence-backed fixes by connected repository.</div>
-        </div>
-      </div>
-      <div id="ci-efficiency"></div>
-    </section>
-
-    <section id="queue-latency-section" class="card" data-page-view="activity">
-      <div class="card-head">
-        <div>
-          <div class="section-kicker">Persisted lifecycle evidence</div>
-          <h2>Queue-to-start latency</h2>
-          <div class="muted small">30-day p50/p90/p95/p99 from GitHub queueing to job start by pool, with evidence coverage and the slowest stage.</div>
-        </div>
-      </div>
-      <div id="queue-latency"></div>
-    </section>
-
-    <section id="activity-section" class="card workers-card" data-page-view="activity">
-      <div class="card-head">
-        <div>
-          <div class="section-kicker">Recent history</div>
-          <h2>Runner activity</h2>
-          <div class="muted small">Active runners and the most recent jobs. Search all jobs under Worker history below.</div>
-        </div>
-        <div id="worker-summary" class="summary-pill subtle"></div>
-      </div>
-      <div id="workers"><div class="empty">Loading runner activity…</div></div>
-    </section>
-
-    <section id="worker-history-section" class="card" data-page-view="activity">
-      <div class="card-head">
-        <div>
-          <div class="section-kicker">Investigations</div>
+          <div class="section-kicker">Jobs and runners</div>
           <h2>Worker history</h2>
-          <div class="muted small">Find historical jobs by repository, state, host, pool, date, run ID or error. UTC date bounds filter last worker activity. Filters stay in the address bar for sharing; this is not the GitHub job queue.</div>
+          <div class="muted small">Every job and runner, newest first, with its result and the reason if it failed. Jobs still waiting on GitHub are under Active runners. To share a search, copy its link.</div>
         </div>
         <a href="/diagnostics.html" class="button secondary compact">Investigate run</a>
       </div>
-      <p id="history-retention" class="muted small">Finished records are kept until an admin sets RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane. The TrueNAS catalog app has no field for it. Deleting them can't be undone, so make a backup first.</p>
       <form id="history-filter-form" class="history-filters">
         <label>Repository <input id="history-repo" placeholder="owner/repository" autocomplete="off"></label>
         <label>Status <select id="history-state">
@@ -443,15 +408,17 @@
           <option value="cleanup_pending">Cleaning up</option>
         </select></label>
         <label>Run / job / error <input id="history-search" type="search" autocomplete="off" placeholder="run ID, job, failure"></label>
+        <button type="submit" id="history-apply">Find workers</button>
+        <button type="button" id="history-reset" class="secondary">Reset</button>
+        <button type="button" id="history-copy-link" class="secondary">Copy investigation link</button>
+        <details id="history-more"><summary>More filters: pool, host and dates<span id="history-more-used" hidden> (in use)</span></summary><div class="history-filters">
         <label>Pool <input id="history-pool" list="history-pool-options" autocomplete="off" placeholder="Select or enter pool ID"><datalist id="history-pool-options"></datalist></label>
         <label>Host <input id="history-host" list="history-host-options" autocomplete="off" placeholder="Select or enter host ID"><datalist id="history-host-options"></datalist></label>
         <label>From (UTC) <input id="history-from" type="date" aria-label="Worker activity from date in UTC"></label>
         <label>Through (UTC) <input id="history-to" type="date" aria-label="Worker activity through date in UTC"></label>
-        <button type="submit" id="history-apply">Find workers</button>
-        <button type="button" id="history-reset" class="secondary">Reset</button>
-        <button type="button" id="history-copy-link" class="secondary">Copy investigation link</button>
+        </div></details>
       </form>
-      <div id="history-results" aria-live="polite"><div class="empty">Open Activity to load worker history.</div></div>
+      <div id="history-results" aria-live="polite"><div class="empty">Loading worker history…</div></div>
       <div class="history-pager">
         <span id="history-count" class="muted small"></span>
         <div class="actions">
@@ -459,6 +426,29 @@
           <button type="button" id="history-next" class="secondary compact" disabled>Next</button>
         </div>
       </div>
+      <p id="history-retention" class="muted small">Finished records are kept until an admin sets RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane. The TrueNAS catalog app has no field for it. Deleting them can't be undone, so make a backup first.</p>
+    </section>
+
+    <section id="ci-efficiency-section" class="card" data-page-view="activity">
+      <div class="card-head">
+        <div>
+          <div class="section-kicker">Last 30 days</div>
+          <h2>CI efficiency</h2>
+          <div class="muted small">30-day execution, queue, provable waste, potential savings, and evidence-backed fixes by connected repository.</div>
+        </div>
+      </div>
+      <div id="ci-efficiency"></div>
+    </section>
+
+    <section id="queue-latency-section" class="card" data-page-view="activity">
+      <div class="card-head">
+        <div>
+          <div class="section-kicker">Last 30 days</div>
+          <h2>How long jobs wait to start</h2>
+          <div class="muted small">Time from entering the GitHub queue to the start of the job, by pool, and the step that takes longest. p50 means half of the jobs started within that time.</div>
+        </div>
+      </div>
+      <div id="queue-latency"></div>
     </section>
 
     <section class="card advanced-card" data-page-view="compute">

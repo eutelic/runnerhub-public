@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -98,6 +101,23 @@ func TestDeploymentRejectsBadToken(t *testing.T) {
 	svc.Handler().ServeHTTP(res, deployRequest("wrong"))
 	if res.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d", res.Code)
+	}
+}
+
+func TestDeploymentRequestThatArrivesTooSlowly(t *testing.T) {
+	srv := httptest.NewUnstartedServer((&Service{Policy: testPolicy(t, "token", "")}).Handler())
+	srv.Config.ReadTimeout = 200 * time.Millisecond // runnerhub-deployer sets one minute.
+	srv.Start()
+	defer srv.Close()
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = io.WriteString(c, "POST /api/v1/deployments/sample-app HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer token\r\nContent-Length: 10\r\n\r\n{")
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if answer, err := io.ReadAll(c); err != nil || !strings.HasPrefix(string(answer), "HTTP/1.1 408 ") || !strings.Contains(string(answer), "try again") {
+		t.Fatalf("answer %q, %v", answer, err)
 	}
 }
 

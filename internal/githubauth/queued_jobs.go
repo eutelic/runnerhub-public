@@ -90,7 +90,7 @@ func missingInstallationActionsRead(installationID int64) *QueueInspectionError 
 }
 
 // QueuedJobs is called on explicit diagnostics refresh only, never on the
-// dashboard's periodic polling loop. Limit GitHub calls to at most 10 runs and
+// dashboard's periodic polling loop. Limit GitHub calls to five runs per state and
 // 100 jobs per run to avoid amplifying existing rate-limit incidents.
 func (m *Manager) QueuedJobs(r *http.Request, fullName string) (QueuedJobsReport, error) {
 	s, ok := m.sessionFor(r, false)
@@ -141,7 +141,12 @@ func (m *Manager) QueuedJobs(r *http.Request, fullName string) (QueuedJobsReport
 		return QueuedJobsReport{}, queueTokenFailure(matched.InstallationID, err)
 	}
 
-	report, err := githubqueue.Read(matched.FullName, []string{"queued", "in_progress"}, func(path string, out any) error {
+	statuses := []string{"queued", "in_progress"}
+	// Only the single-repository inspection includes workflow holds.
+	if r.URL.Query().Get("includeWaiting") == "true" {
+		statuses = append(statuses, "waiting", "pending")
+	}
+	report, err := githubqueue.Read(matched.FullName, statuses, func(path string, out any) error {
 		return m.apiGET(r, token, path, out)
 	})
 	if err != nil {

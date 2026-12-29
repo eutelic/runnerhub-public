@@ -553,6 +553,8 @@ func (s *Service) maintenanceHold(ctx context.Context, h core.Host) string {
 // its schedule keeps new work off it.
 func (s *Service) demandHold(h core.Host, view sleepView) string {
 	h.Unavailable = nil
+	// Queued work still needs this host when the short retry delay ends.
+	h.RunnerStartRetries = nil
 	// A host that is closed only because it was asked to sleep still counts for
 	// the adaptive policy, or the checks after that would always pass.
 	view.hosts = slices.Clone(view.hosts)

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-5.5 -13 68 68" role="img" aria-label="RunnerHub">
+  <defs>
+    <linearGradient id="brand" x2=".65" y2="1">
+      <stop stop-color="#65ffc7"/><stop offset="1" stop-color="#14db93"/>
+    </linearGradient>
+    <linearGradient id="trail">
+      <stop stop-color="#20e29b" stop-opacity="0"/><stop offset="1" stop-color="#26eeac"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#brand)">
+    <path d="M13 0H42Q56 0 56 13Q56 21 45 25L57 43H46L29 18H41Q47 18 47 13Q47 9 41 9H19Z"/>
+    <circle cx="3" cy="12" r="3"/><circle cx="7" cy="21" r="3"/><circle cx="3" cy="29" r="3"/>
+  </g>
+  <path d="M8 9H25L29 15H10Z" fill="url(#trail)"/>
+  <path d="M8 26H20L24 32H10Z" fill="url(#trail)"/>
+  <path d="M12 18H25L42 43H33L20 24H12Z" fill="url(#trail)"/>
+</svg>

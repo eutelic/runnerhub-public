@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/eutelic/runnerhub/internal/provider"
@@ -56,4 +57,26 @@ func (p *Provider) runnerOutput(ctx context.Context, id string) string {
 		return ""
 	}
 	return out
+}
+
+var registrationExpired = regexp.MustCompile(`(?i)\b(?:registration|jit|just-in-time) (?:token|credentials?) (?:(?:has|have|is|are) )?expired\b`)
+
+// Only an entire log from before the runner began listening can identify a
+// registration failure. A job can print any of these lines.
+func runnerStartupFailure(output string) string {
+	lower := strings.ToLower(output)
+	if strings.Contains(lower, "listening for jobs") || strings.Contains(lower, "running job:") ||
+		strings.Contains(lower, "runner.worker") || strings.Contains(lower, "job execution started") {
+		return ""
+	}
+	switch {
+	case registrationExpired.MatchString(lower):
+		return provider.RegistrationTokenExpired
+	case strings.Contains(lower, "invalid jit configuration"), strings.Contains(lower, "invalid jitconfig"),
+		strings.Contains(lower, "not configured. run config.sh to configure the runner"):
+		return provider.RunnerConfigurationInvalid
+	case strings.Contains(lower, "runnerhub dind readiness failed in runner process"):
+		return provider.DinDReadinessFailed
+	}
+	return ""
 }

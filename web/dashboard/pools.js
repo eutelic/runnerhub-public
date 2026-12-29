@@ -86,7 +86,7 @@ function poolWarmSettings(pool,recommendation){
     recommendation?.warmStatus?.warmBlockedReason;
   const usage=poolWarmUsageText(recommendation?.warmUsage);
   const edit=recommendation?.canEditWarmSettings?
-    '<button type="button" data-warm-pool="'+esc(pool.id)+'" data-min-idle="'+esc(minIdle)+
+    '<button type="button" class="secondary compact" data-warm-pool="'+esc(pool.id)+'" data-min-idle="'+esc(minIdle)+
     '" data-max-idle-age="'+esc(age)+'" data-adaptive-max="'+esc(adaptiveMax)+'" data-max-concurrency="'+esc(pool.maxConcurrency)+
     '" aria-label="Edit warm runners for '+esc(repoName(pool))+'">Edit</button>':'';
   return esc(summary)+(reason?'<div class="muted">'+esc(reason)+'</div>':'')+(usage?'<div class="muted">'+esc(usage)+'</div>':'')+(edit?' '+edit:'');
@@ -96,7 +96,7 @@ function poolWarmUsageText(usage){
   if(!usage)return '';
   return 'Last 24 h: '+usage.servedWarm+' warm starts · '+usage.servedCold+' cold'+
     (usage.servedUnknown?' · '+usage.servedUnknown+' unknown':'')+' · '+Math.round(usage.idleRunnerMinutes)+' idle runner-minutes'+
-    (usage.estimatedSecondsSaved==null?'':' · about '+efficiencySeconds(usage.estimatedSecondsSaved)+' of waiting saved');
+    (usage.estimatedSecondsSaved>=1?' · about '+efficiencySeconds(usage.estimatedSecondsSaved)+' of waiting saved':'');
 }
 
 async function editPoolWarmSettings({warmPool,minIdle,maxIdleAge,adaptiveMax,maxConcurrency}){
@@ -133,22 +133,22 @@ function poolAdmissionWeight(pool,recommendation){
   const weight=pool?.admissionWeight||1;
   const unused=weight>1&&recommendation?.admissionFairness===false;
   const edit=recommendation?.canEditWarmSettings?
-    ' <button type="button" data-weight-pool="'+esc(pool.id)+'" data-weight="'+esc(weight)+'" data-fairness="'+esc(recommendation.admissionFairness===true)+
-    '" aria-label="Edit admission weight for '+esc(repoName(pool))+'">Edit</button>':'';
+    ' <button type="button" class="secondary compact" data-weight-pool="'+esc(pool.id)+'" data-weight="'+esc(weight)+'" data-fairness="'+esc(recommendation.admissionFairness===true)+
+    '" aria-label="Edit runners per turn for '+esc(repoName(pool))+'">Edit</button>':'';
   return esc(weight)+(unused?'<div class="muted">Not used: fair scheduling is off</div>':'')+edit;
 }
 
 async function editPoolAdmissionWeight({weightPool,weight,fairness}){
-  const input=window.prompt('Admission weight (1–10). Runners this pool may start per turn when pools compete for the same machines. 1 is the default.'+
+  const input=window.prompt('How many runners can this pool start per turn when pools compete for the same machines? Enter 1–10. The default is 1.'+
     (fairness==='true'?'':' It has no effect until fair scheduling is turned on (RUNNERHUB_ADMISSION_FAIRNESS=true).'),weight);
   if(input===null)return;
   const next=Number(input);
-  if(!input.trim()||!Number.isInteger(next)||next<1||next>10)return message('Admission weight must be a whole number from 1 to 10.','error');
+  if(!input.trim()||!Number.isInteger(next)||next<1||next>10)return message('Runners per turn must be a whole number from 1 to 10.','error');
   try{
     await j('/api/v1/pools/'+encodeURIComponent(weightPool)+'/resources',{
       method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({admissionWeight:next})
     });
-    message('Admission weight saved.','success');
+    message('Runners per turn saved.','success');
     await refresh(true);
   }catch(e){message(e.message,'error')}
 }
@@ -194,21 +194,21 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
         '<div class="muted">'+esc(poolWorkerCounts(capacity))+'</div></td>'+
       '<td>'+esc(cpuCores(p.resources?.cpuMillis))+' CPU · '+esc(gib(p.resources?.memoryBytes))+' GiB</td>'+
       '<td>'+esc(poolEgressText(p))+(outdated?'<div class="runner-conflict">'+outdated+' idle '+(outdated===1?'runner still has':'runners still have')+' the previous, less strict network access. The listener replaces them. If this stays, update the runnerhub-scaleset image.</div>':'')+'</td>'+
-      '<td>'+poolWarmSettings(p,r)+'</td>'+
+      '<td class="pool-warm">'+poolWarmSettings(p,r)+'</td>'+
       '<td>'+poolAdmissionWeight(p,r)+'</td>'+
       '<td>'+esc(poolRecentQueueText(r?.latencies?.recentQueue))+'</td>'+
       '<td>'+esc(bottleneckLabel(r?.capacity?.bottleneck))+'</td>'+
       '<td class="pool-diagnosis'+(blocker?' has-blocker':'')+'">'+diagnosis+routing+forkText+'</td></tr>';
   }).join('');
   const summary=(pools||[]).length
-    ? '<div class="table-wrap pool-status-table" tabindex="0" role="region" aria-label="Pool status table" data-focus-key="table:pool-status"><table><thead><tr><th>Repository</th><th>Runner label</th><th>Listener</th><th>Runtime</th><th>Active / limit</th><th>Configured budget</th><th>Network</th><th>Warm runners</th><th>Admission weight</th><th>Queue p95 (7d) · samples</th><th>Bottleneck</th><th>Host diagnosis</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
+    ? '<div class="table-wrap pool-status-table" tabindex="0" role="region" aria-label="Pool status table" data-focus-key="table:pool-status"><table><thead><tr><th>Repository</th><th>Runner label</th><th>Listener</th><th>Runtime</th><th>Active / limit</th><th>Configured budget</th><th>Network</th><th>Warm runners</th><th>Runners per turn</th><th>Queue p95 (7d) · samples</th><th>Bottleneck</th><th>Host diagnosis</th></tr></thead><tbody>'+rows+'</tbody></table></div>'
     : '<div class="empty">No runner pools configured. Connect a repository to create one.</div>';
   const advanced='<details class="pool-advanced"><summary data-focus-key="pools-advanced-summary">Advanced pool metrics and resource learning</summary>'+tab(pools,[
     ['Repository',x=>repoName(x)],['Class',x=>runnerClass(x)],
     ['CPU / container',x=>cpuCores(x.resources?.cpuMillis)+' cores'],
     ['RAM / container',x=>gib(x.resources?.memoryBytes)+' GiB'],
     ['Eligible agents',x=>recommendationByPool.get(x.id)?.capacity?.compatibleHosts??'—'],
-    ['Placement domains',x=>recommendationByPool.get(x.id)?.capacity?.placementDomains??'—'],
+    ['Machine groups',x=>recommendationByPool.get(x.id)?.capacity?.placementDomains??'—'],
     ['Idle runners and host reserve',x=>poolIdleReservationText(x,recommendationByPool.get(x.id)?.capacity,recommendationByPool.get(x.id)?.warmStatus)],
     ['7d queue p50',x=>efficiencySeconds(recommendationByPool.get(x.id)?.latencies?.recentQueue?.p50Seconds)],
     ['7d queue coverage',x=>{const q=recommendationByPool.get(x.id)?.latencies?.recentQueue;return q?efficiencyCoverage(q.samples,q.startedJobs):'—'}],

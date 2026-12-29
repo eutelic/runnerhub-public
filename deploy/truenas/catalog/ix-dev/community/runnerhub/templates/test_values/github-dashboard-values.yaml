@@ -17,7 +17,7 @@ github:
   app_slug: disabled-for-catalog-ci
   client_secret: disabled-for-catalog-ci
   private_key: disabled-for-catalog-ci
-  public_url: http://127.0.0.1:30694
+  public_url: http://127.0.0.1:30757
 
 alerts:
   enabled: false
@@ -26,7 +26,7 @@ network:
   networks: []
   web_port:
     bind_mode: published
-    port_number: 30694
+    port_number: 30757
     host_ips:
       - 127.0.0.1
 

@@ -541,8 +541,8 @@ func TestJobRunsBeforeCreateIsReported(t *testing.T) {
 }
 
 // The agent stops after it created the container and before it reported that,
-// and the job finishes meanwhile. The returning agent must remove the container.
-// This waits for the one-minute lease on the create command to end.
+// and the job finishes meanwhile. The returning agent must remove the container,
+// without waiting for the one-minute lease of the stopped agent.
 func TestAgentLostBeforeCreateIsReported(t *testing.T) {
 	f := newFleet(t, 1)
 	host := f.machines[0]
@@ -557,9 +557,13 @@ func TestAgentLostBeforeCreateIsReported(t *testing.T) {
 	host.mu.Lock()
 	host.holdCreates = nil
 	host.mu.Unlock()
+	restarted := time.Now()
 	host.startAgent()
 	f.wantResults(jobs, "succeeded")
 	f.idle()
+	if d := time.Since(restarted); d > 40*time.Second {
+		t.Errorf("cleaned up %v after the agent returned", d)
+	}
 	if n := host.creates(); n != 1 {
 		t.Errorf("created %d containers for 1 job", n)
 	}

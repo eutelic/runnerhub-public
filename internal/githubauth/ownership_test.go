@@ -227,6 +227,50 @@ func TestPersonalBindingRestoresOnlyTheBoundAccount(t *testing.T) {
 	}
 }
 
+func TestConfiguredOwnerIsTheOnlyAccountThatCanBecomeOwner(t *testing.T) {
+	signIn := func(m *Manager) *httptest.ResponseRecorder {
+		state, binding := beginLogin(t, m)
+		return callbackFrom(m, state, binding)
+	}
+	// The fixture signs in as "operator".
+	m, dir := newOwnershipManager(t, Config{Owner: "someone-else"})
+	refused := signIn(m)
+	confirmed := confirmFrom(m, "fixture", testOrigin, pendingConfirmation(t, m, "operator"))
+	for step, rec := range map[string]*httptest.ResponseRecorder{"sign-in": refused, "confirmation": confirmed} {
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "You signed in as @operator, but this RunnerHub is reserved for another GitHub account.") || !strings.Contains(rec.Body.String(), "correct RUNNERHUB_GITHUB_OWNER") {
+			t.Errorf("%s = %d %s", step, rec.Code, rec.Body)
+		}
+	}
+	// Not even with a claim that an admin key issued.
+	m.SetAdminAuthorizer(func(key string) bool { return key == "admin-key" })
+	claim := cookieNamed(claimPost(m, "admin-key", testOrigin), ownerclaim.CookieName)
+	if claim == nil {
+		t.Fatal("no claim issued")
+	}
+	if err := m.claimOwner("operator", 0, claim.Value); err == nil {
+		t.Error("a claim bypassed the configured owner")
+	}
+	if ownerRecorded(t, dir) {
+		t.Fatal("another account became owner")
+	}
+	if err := m.claimOwner("Someone-Else", 0, claim.Value); err != nil {
+		t.Fatalf("configured owner refused: %v", err)
+	}
+
+	m, dir = newOwnershipManager(t, Config{Owner: "Operator"})
+	if rec := signIn(m); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "@operator") {
+		t.Fatalf("configured owner's sign-in = %d %s", rec.Code, rec.Body)
+	}
+	if err := m.claimOwner("operator", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The setting does not touch an owner that is already recorded.
+	m, _ = newOwnershipManager(t, Config{StateDir: dir, Owner: "someone-else"})
+	if grant, err := m.ownershipFor("operator", 0, ""); grant || err != nil {
+		t.Fatalf("recorded owner = %v, %v", grant, err)
+	}
+}
+
 func TestClaimIsConsumedOnlyAfterOwnerIsPersisted(t *testing.T) {
 	appDir := t.TempDir()
 	m, dir := newOwnershipManager(t, Config{BindingDir: appDir, RequireBinding: true})

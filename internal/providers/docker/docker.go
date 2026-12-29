@@ -13,12 +13,15 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/eutelic/runnerhub/internal/core"
 	"github.com/eutelic/runnerhub/internal/hostinfo"
 	"github.com/eutelic/runnerhub/internal/images"
 	"github.com/eutelic/runnerhub/internal/provider"
+	"github.com/eutelic/runnerhub/internal/publicerr"
 )
 
 const (
@@ -41,6 +44,7 @@ type secretPattern struct {
 }
 
 var diagnosticSecretPatterns = []secretPattern{
+	{publicerr.SignedLink, "${1}[REDACTED]"},
 	{regexp.MustCompile(`(?i)(authorization\s*:\s*(?:bearer|token|basic)\s+)\S+`), "$1[REDACTED]"},
 	{regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+`), "$1[REDACTED]"},
 	{regexp.MustCompile(`(?i)(github_pat_|gh[pousr]_)[A-Za-z0-9_]{12,}`), "$1[REDACTED]"},
@@ -90,6 +94,7 @@ type Config struct {
 }
 
 type Provider struct {
+	pulls         sync.Map // pinned image reference to *imagePull
 	cfg           Config
 	run           CommandRunner
 	allowed       map[string]struct{}
@@ -387,7 +392,7 @@ func (p *Provider) create(ctx context.Context, s provider.WorkerSpec) (provider.
 		}
 	}
 	if err != nil {
-		if s.Isolation == core.IsolationContainerTrusted && id != "" {
+		if id != "" {
 			cleanup = provider.WorkerHandle{ProviderID: id, HostID: p.cfg.HostID}
 		}
 		if cleanup.ProviderID == "" && s.Isolation == core.IsolationContainerDinD && s.AggregateResources {
@@ -408,6 +413,13 @@ func (p *Provider) createWorker(ctx context.Context, s provider.WorkerSpec, secr
 	// A control plane that hasn't been updated yet still asks for the old image.
 	s.Image = images.ReplaceRetired(s.Image)
 	if err := p.Validate(ctx, s); err != nil {
+		return "", err
+	}
+	if err := p.prepareWorkerImages(ctx, s); err != nil {
+		// A redelivery may already own containers from a lost create reply.
+		if _, statErr := os.Stat(secretDir); !os.IsNotExist(statErr) {
+			return workerCleanupPrefix + s.WorkerID, err
+		}
 		return "", err
 	}
 	if err := os.MkdirAll(secretDir, 0o700); err != nil {
@@ -489,6 +501,11 @@ func (p *Provider) createTrustedWorker(ctx context.Context, s provider.WorkerSpe
 	var out string
 	if err = p.egress.startAllowed(s.WorkerID); err == nil {
 		out, err = p.run.Run(ctx, p.cfg.DockerBinary, args...)
+		if isContainerNameConflict(err) && p.removeUnstartedContainer(ctx, name, s.WorkerID, "runner") {
+			if err = p.egress.startAllowed(s.WorkerID); err == nil {
+				out, err = p.run.Run(ctx, p.cfg.DockerBinary, args...)
+			}
+		}
 	}
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), dindCleanupTimeout)
 	defer cancel()
@@ -604,7 +621,7 @@ exit 1`
 	dindName := name + "-dind"
 	dindArgs := []string{
 		"run", "-d",
-		"--pull", p.cfg.PullPolicy,
+		"--pull", p.workerPullPolicy(p.cfg.DinDImage),
 		"--name", dindName,
 		"--label", "io.runnerhub.worker=" + s.WorkerID,
 		"--label", "io.runnerhub.pool=" + s.PoolID,
@@ -674,7 +691,7 @@ chown "$uid:$gid" /home/runner/_work
 cp -a /home/runner/externals/. /runnerhub-externals/
 printf '%s:%s:%s' "$uid" "$gid" "$docker_gid"`
 	identityOut, err := p.run.Run(ctx, p.cfg.DockerBinary,
-		"run", "--rm", "--pull", p.cfg.PullPolicy, "--user", "0", "--entrypoint", "/bin/bash",
+		"run", "--rm", "--pull", p.workerPullPolicy(image), "--user", "0", "--entrypoint", "/bin/bash",
 		"--mount", "type=bind,src="+workDir+",dst=/home/runner/_work",
 		"--mount", "type=bind,src="+externalsDir+",dst=/runnerhub-externals",
 		image, "-lc", initScript,
@@ -714,7 +731,7 @@ printf '%s:%s:%s' "$uid" "$gid" "$docker_gid"`
 	// starting the long-lived worker. This catches host ACL/user-namespace and
 	// mount-shadowing problems without ever putting the JIT payload in argv.
 	if _, err := p.run.Run(ctx, p.cfg.DockerBinary,
-		"run", "--rm", "--pull", p.cfg.PullPolicy,
+		"run", "--rm", "--pull", p.workerPullPolicy(image),
 		"--group-add", runnerDockerGroup,
 		"--mount", "type=bind,src="+jitPath+",dst=/run/runnerhub/jitconfig,readonly",
 		"--mount", "type=bind,src="+runDir+",dst="+dindSocketDir,
@@ -729,7 +746,7 @@ printf '%s:%s:%s' "$uid" "$gid" "$docker_gid"`
 func (p *Provider) runnerArgs(s provider.WorkerSpec, name, jitPath string) []string {
 	args := []string{
 		"run", "-d",
-		"--pull", p.cfg.PullPolicy,
+		"--pull", p.workerPullPolicy(s.Image),
 		"--name", name,
 		"--label", "io.runnerhub.worker=" + s.WorkerID,
 		"--label", "io.runnerhub.pool=" + s.PoolID,
@@ -838,11 +855,20 @@ func (p *Provider) Inspect(ctx context.Context, h provider.WorkerHandle) (provid
 		usage, _ := p.containerUsage(ctx, h.ProviderID, sidecar)
 		return provider.WorkerState{State: core.WorkerReady, SafeDetail: "container running", Usage: usage}, nil
 	}
+	return p.inspectExited(ctx, h, state, aggregateUsage, aggregateOOM), nil
+}
+
+// inspectExited says how a runner container that no longer runs has ended.
+func (p *Provider) inspectExited(ctx context.Context, h provider.WorkerHandle, state containerState, aggregateUsage *provider.WorkerUsage, aggregateOOM bool) provider.WorkerState {
 	code := state.ExitCode
 	// The start script exits 0 after GitHub refused the runner's version, so only
 	// the runner's own output shows it. That text is not kept.
-	if version, refused := core.DetectDeprecatedRunner(p.runnerOutput(ctx, h.ProviderID)); refused {
-		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: core.DeprecatedRunnerDetail(version), Usage: aggregateUsage}, nil
+	output := p.runnerOutput(ctx, h.ProviderID)
+	if version, refused := core.DetectDeprecatedRunner(output); refused {
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: core.DeprecatedRunnerDetail(version), Usage: aggregateUsage}
+	}
+	if reason := runnerStartupFailure(output); reason != "" && !state.OOMKilled && !aggregateOOM {
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: reason, Usage: aggregateUsage}
 	}
 	detail := "container exited"
 	if state.OOMKilled || aggregateOOM {
@@ -852,10 +878,10 @@ func (p *Provider) Inspect(ctx context.Context, h provider.WorkerHandle) (provid
 		detail += "; docker error: " + msg
 	}
 	if state.Status == "exited" && state.ExitCode == 0 && !aggregateOOM {
-		return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, OOMKilled: false, SafeDetail: "container exited successfully", Usage: aggregateUsage}, nil
+		return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, OOMKilled: false, SafeDetail: "container exited successfully", Usage: aggregateUsage}
 	}
 	diagnostics := p.collectDiagnostics(ctx, h.ProviderID)
-	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: detail, Diagnostics: diagnostics, Usage: aggregateUsage}, nil
+	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: detail, Diagnostics: diagnostics, Usage: aggregateUsage}
 }
 
 type containerState struct {
@@ -1162,6 +1188,42 @@ func (p *Provider) findOwnedWorkerContainer(ctx context.Context, name, workerID,
 		return "", nil
 	}
 	return fields[0], nil
+}
+
+func isContainerNameConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	detail := strings.ToLower(err.Error())
+	return strings.Contains(detail, "container name") && strings.Contains(detail, "already in use")
+}
+
+// removeUnstartedContainer removes what is left of an earlier create of the
+// same worker that stopped between creating the container and starting it.
+// Nothing would ever start that container. Docker reserves the name before it
+// shows the container, so look for a few seconds.
+func (p *Provider) removeUnstartedContainer(ctx context.Context, name, workerID, role string) bool {
+	for range 10 {
+		id, err := p.findOwnedWorkerContainer(ctx, name, workerID, role)
+		if err != nil {
+			return false
+		}
+		if id != "" {
+			status, err := p.run.Run(ctx, p.cfg.DockerBinary, "inspect", id, "--format", "{{.State.Status}}")
+			if err != nil || strings.TrimSpace(status) != "created" {
+				return false
+			}
+			// Without -f, Docker refuses if the container has started since.
+			_, err = p.run.Run(ctx, p.cfg.DockerBinary, "rm", "-v", id)
+			return err == nil || isNoSuchContainer(err)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	return false
 }
 
 func (p *Provider) removeWorkerContainer(ctx context.Context, id string) error {
