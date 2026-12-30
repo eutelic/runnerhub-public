@@ -2,6 +2,8 @@
 
 For a first install, follow the [self-hosting guide](../SELF_HOSTING.md). The Docker agent needs the host Docker socket, so only run jobs from trusted private repositories. Use `runs-on: runnerhub` for ordinary jobs. For Docker builds, service containers or container actions, [enable a publisher runner](../SELF_HOSTING.md#jobs-that-need-docker).
 
+If Docker reports that a process in the runner container ran out of memory, RunnerHub records that, even if the runner itself finished normally. A job that GitHub reports as passed still counts as passed. If the job failed, check its memory use or raise the pool's memory limit.
+
 ## `container-trusted` — default
 
 This is the default and preferred mode when workflows do not require Docker container actions, service containers, or `container:` jobs.

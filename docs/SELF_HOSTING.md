@@ -21,10 +21,10 @@ RunnerHub does not need any inbound connection from GitHub. No webhooks or publi
 
 ## 1. Download the release bundle
 
-Download the bundle and `runnerhub-selfhost-SHA256SUMS` from the [same release](https://github.com/eutelic/runnerhub-public/releases). In the download folder, replace `v0.1.2` below with your version. Check that the bundle says `OK` before unpacking it:
+Download the bundle and `runnerhub-selfhost-SHA256SUMS` from the [same release](https://github.com/eutelic/runnerhub-public/releases). In the download folder, replace `v0.1.3` below with your version. Check that the bundle says `OK` before unpacking it:
 
 ```bash
-version=v0.1.2
+version=v0.1.3
 sha256sum -c runnerhub-selfhost-SHA256SUMS &&
   tar -xzf "runnerhub-selfhost-$version.tar.gz" &&
   cd "runnerhub-selfhost-$version"
@@ -141,7 +141,7 @@ RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=/etc/runnerhub/github-app.pem
 RUNNERHUB_GITHUB_CLIENT_SECRET_FILE=/etc/runnerhub/github-client-secret
 ```
 
-Use your personal GitHub login for `RUNNERHUB_GITHUB_OWNER`. Check that your release's `compose.yaml` passes this setting to `control` before relying on it. With v0.1.1, the first account to sign in can become owner, so keep the dashboard private until you sign in.
+Use your personal GitHub login for `RUNNERHUB_GITHUB_OWNER`. Only that account can become RunnerHub's owner; without the setting, RunnerHub refuses the first sign-in. In v0.1.2 and earlier, the first account to sign in becomes owner if it is missing, and v0.1.1 ignores it. Check that your `compose.yaml` contains `RUNNERHUB_GITHUB_OWNER`; the file from v0.1.1 does not.
 
 Then start the stack:
 
@@ -241,6 +241,10 @@ Use your control plane machine's address, and update the GitHub App's URLs to ma
 Then add the machine in one of two ways.
 
 **From the dashboard, over SSH.** As an admin, open **Hosts → Add machine**, enter the address, SSH user and name, check the host key, and give a password or private key. The control plane must be able to reach the machine's SSH port. RunnerHub installs Docker if it's missing and starts the agent, pointed at `RUNNERHUB_PUBLIC_URL`. It installs the agent of the version in `RUNNERHUB_IMAGE_TAG`; `RUNNERHUB_MACHINE_AGENT_IMAGE` in `.env` overrides the image.
+
+For IPv6 with a port, use brackets, for example `[2001:db8::1]:2222`. If the scan fails, RunnerHub may try one more connection to that port without sending credentials. Follow the advice in **Add machine**. If the host key has changed, setup stops. Verify the fingerprint on the machine's own console before you retry.
+
+The SSH user must be able to run `docker info` directly or with sudo. If sudo needs a password, enter it in **Sudo password**. A private key must not need a passphrase. We checked these failure messages with a temporary OpenSSH container. We tested IPv6 parsing without a live IPv6 host.
 
 **By hand.** On the new machine, with the version from `RUNNERHUB_IMAGE_TAG` and the `RUNNERHUB_ENROLLMENT_TOKEN` value from `.env`:
 
@@ -501,7 +505,7 @@ Each destination has its own queue, retries and record of what it was sent, kept
 | `listener_error`, `listener_heartbeat_stale` | One pool's listener fails or stopped reporting. |
 | `listener_outage`, `no_ready_listeners` | Several listeners fail together, or none is ready. |
 | `runtime_degraded` | Workers of a pool failed since its last successful job. |
-| `runner_startup_failures` | Runners of a pool repeatedly fail before a job starts. |
+| `runner_startup_failures` | Runners of a pool repeatedly fail before a job starts. This includes [repeated pauses on one host](DIAGNOSTICS.md#runners-keep-failing-to-start) for about ten minutes. |
 | `worker_cleanup_backlog` | Workers of a pool are stuck in cleanup. |
 | `shared_machine_placement_domain` | Two hosts may be the same machine, counted twice. |
 | `egress_isolation_lost` | A host cannot restore the firewall rules of its internet-only workers, or stopped them for that reason. |

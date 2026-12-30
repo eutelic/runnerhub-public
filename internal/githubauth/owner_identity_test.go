@@ -324,7 +324,7 @@ func TestOwnerSignInCorrectsTheBinding(t *testing.T) {
 func TestClaimDropsAnEarlierOwnersPin(t *testing.T) {
 	// Without a user ID no new pin is written, so the old one must be gone.
 	for id, wantPin := range map[int64]string{0: "", 9: "9 operator\n"} {
-		m, dir := newOwnershipManager(t, Config{})
+		m, dir := newOwnershipManager(t, Config{Owner: "operator"})
 		putState(t, dir, OwnerIDFileName, "5 operator\n")
 		if err := m.claimOwner("operator", id, ""); err != nil {
 			t.Fatal(err)

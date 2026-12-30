@@ -100,9 +100,44 @@ const {chromium}=require('playwright');
   console.log(JSON.stringify({viewport,initialRenderMs,initialAPIReads,initialHostReads:1,manualRefreshHostReads:1,queueReads:1,timers:1,errors}));
   await context.close();
  }
- await Promise.all([signingOutClearsThePage(browser,{host,pool,worker}),goingBackHidesThePage(host)]);
+ await Promise.all([signingOutClearsThePage(browser,{host,pool,worker}),goingBackHidesThePage(host),releaseDialogOnAPhone(browser,host)]);
  await browser.close();
 })().catch(error=>{console.error(error);process.exit(1)});
+
+// Browser Back must not leave an invisible modal over the page, and the result
+// of a release must be on screen.
+async function releaseDialogOnAPhone(browser,fixture){
+ const host={...fixture,pendingLostCleanup:['one','two'].map(workerId=>({workerId,providerId:'docker',providerHandle:'c-'+workerId}))};
+ const context=await browser.newContext({viewport:{width:390,height:844},bypassCSP:true});
+ const page=await context.newPage();
+ page.setDefaultTimeout(10000);
+ await page.route('**/auth/github/status',route=>route.fulfill({json:{enabled:false,access:{via:'proxy',user:'a',role:'admin',owner:true}}}));
+ await page.route('**/api/**',route=>{
+  const path=new URL(route.request().url()).pathname;
+  if(path.endsWith('/lost-cleanup/one/resolve')){
+   const [resolved]=host.pendingLostCleanup.splice(0,1);
+   return route.fulfill({json:{resolved}});
+  }
+  return route.fulfill({json:{'/api/v1/hosts':[host],'/api/v1/deployer/status':{available:false},'/api/v1/maintenance':{paused:false},
+   '/api/v1/pools/recommendations':{},'/api/v1/latency':{pools:[]}}[path]??[]});
+ });
+ await page.goto(process.env.RUNNERHUB_BROWSER_URL);
+ await page.locator('.page-nav [data-page="compute"]').click();
+ await page.locator('[data-host-release][data-worker-id="one"]').click();
+ await page.goBack();
+ assert.equal(await page.locator('#lost-release').evaluate(el=>el.open),false);
+ await page.locator('.page-nav [data-page="compute"]').click();
+ await page.locator('[data-host-release][data-worker-id="one"]').click();
+ await page.locator('#lost-release-note').fill('Container removed');
+ await page.locator('#lost-release-verified').check();
+ await page.locator('#lost-release-submit').click();
+ await page.locator('[data-host-release][data-worker-id="one"]').waitFor({state:'detached'});
+ assert.deepEqual(await page.locator('#msg').evaluate(el=>{
+  const {top,bottom}=el.getBoundingClientRect();
+  return [el.textContent.startsWith('Released'),top>=0&&bottom<=innerHeight,document.activeElement===el];
+ }),[true,true,true]);
+ await context.close();
+}
 
 // Fills every element of the page, not a list of known areas, so that a new area
 // cannot be forgotten. Then ends the sign-in in each possible way.

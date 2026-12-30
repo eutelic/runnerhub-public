@@ -25,6 +25,7 @@ type windowedSpyStore struct {
 	store.Store
 	listWorkersCalls          int
 	listWorkersForWindowCalls int
+	cutoff                    time.Time
 }
 
 func (s *windowedSpyStore) ListWorkers(ctx context.Context) ([]core.Worker, error) {
@@ -41,6 +42,7 @@ func (s *windowedSpyStore) ListNonDeletedWorkers(ctx context.Context) ([]core.Wo
 
 func (s *windowedSpyStore) ListWorkersForWindow(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
 	s.listWorkersForWindowCalls++
+	s.cutoff = cutoff
 	all, err := s.Store.ListWorkers(ctx)
 	if err != nil {
 		return nil, err
@@ -219,6 +221,21 @@ func TestWindowedEndpointsMatchFullHistoryListWorkers(t *testing.T) {
 			t.Fatalf("latency mismatch:\ngot:  %#v\nwant: %#v", got, want)
 		}
 	})
+
+	for _, window := range latencyWindows {
+		t.Run("latency/"+window.Name, func(t *testing.T) {
+			start := time.Now()
+			path := "/api/v1/latency?window=" + window.Name
+			got := stripTimeKeys(doJSONGet(t, windowedSvc.Handler(), path))
+			readFrom := spy.cutoff.Add(window.Duration + workerWindowSkewMargin)
+			if readFrom.Before(start) || readFrom.After(time.Now()) {
+				t.Fatalf("wrong cutoff for %s: %v", window.Name, spy.cutoff)
+			}
+			if want := stripTimeKeys(doJSONGet(t, fullSvc.Handler(), path)); !reflect.DeepEqual(got, want) {
+				t.Fatalf("latency mismatch for %s", window.Name)
+			}
+		})
+	}
 
 	t.Run("ci-efficiency", func(t *testing.T) {
 		spy.listWorkersCalls = 0

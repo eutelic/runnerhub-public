@@ -74,6 +74,7 @@
   {% do control.environment.add_env("RUNNERHUB_GITHUB_APP_CLIENT_ID", values.github.client_id) %}
   {% do control.environment.add_env("RUNNERHUB_GITHUB_CLIENT_SECRET_FILE", "/run/runnerhub-secrets/github-client-secret") %}
   {% do control.environment.add_env("RUNNERHUB_GITHUB_APP_SLUG", values.github.app_slug) %}
+  {% do control.environment.add_env("RUNNERHUB_GITHUB_OWNER", values.github.owner) %}
   {% do control.environment.add_env("RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE", "/run/runnerhub-secrets/github-app.pem") %}
 {% endif %}
 {% do control.environment.add_env("RUNNERHUB_ALLOWED_IMAGES", values.consts.runner_image) %}

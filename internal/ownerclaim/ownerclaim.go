@@ -61,8 +61,10 @@ func ConfiguredOwner(raw string) (string, error) {
 // ErrOwnerMismatch means the App is bound to a specific GitHub account.
 var ErrOwnerMismatch = errors.New("this RunnerHub is bound to a different github account")
 
-// ErrPending means an ownership claim exists but the caller did not prove it.
-var ErrPending = errors.New("runnerhub ownership is reserved for the browser that completed GitHub App setup; sign in from that browser within the claim window")
+// ErrPending means an ownership claim exists but the caller did not prove it: it
+// is open in another browser, or it expired. Setup and the admin key both open
+// one. It is a fixed reason because its text names a route.
+var ErrPending error = publicerr.New("runnerhub ownership is reserved for the browser that completed setup or used the admin key, for one hour; sign in from that browser, or if the hour is over, use the admin key at /auth/github/claim", nil)
 
 // Record is the stored claim: only the token's digest and an expiry.
 type Record struct {

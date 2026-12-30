@@ -2,16 +2,16 @@ images:
   # The control plane. TrueNAS takes the catalog app_version from this tag.
   image:
     repository: ghcr.io/eutelic/runnerhub-control
-    tag: "v0.1.1@sha256:a9fef601c50b6b158fbfd015d86c4e9910d93fff41ed5c4fc0759f40336946a4"
+    tag: "v0.1.2@sha256:cbee6d3d82e979a1fbd1c5a36328b8aac6a2235ce1d0767baa50a8d20479a610"
   agent_image:
     repository: ghcr.io/eutelic/runnerhub-agent
-    tag: "v0.1.1@sha256:a81b44a8956af4a498e414e52e15281073da09204060327b83801ce5dff127c1"
+    tag: "v0.1.2@sha256:2604558990a79b81e11817061b6e23003302b63011e47b7402f33c199739b8f6"
   bootstrap_image:
     repository: ghcr.io/eutelic/runnerhub-bootstrap
-    tag: "v0.1.1@sha256:f949254bd0cf511ae9e67469cb8e5ea5bd3defb334912b5b0206691880ccfb62"
+    tag: "v0.1.2@sha256:3557a72ba97441801e03fb81fd42d6809c23b7bcaa610ee5daeba9c8a54de406"
   scaleset_image:
     repository: ghcr.io/eutelic/runnerhub-scaleset
-    tag: "v0.1.1@sha256:b240c4f07c8e70c5f8ba6e84c9e475c43bd2ab98cf5edc6ea45b8f030647fdd9"
+    tag: "v0.1.2@sha256:69dbcc04a8dcda5b5a2056f77da40ebf83738a4381480a6a0ce3149abf251144"
 
 consts:
   init_container_name: runnerhub-init

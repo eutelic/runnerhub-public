@@ -66,6 +66,7 @@ bash deploy/truenas/prepare-compose.sh \
   --github-app-id 123456789 \
   --github-client-id Iv1.EXAMPLE \
   --github-app-slug runnerhub-self-hosted-ci \
+  --github-owner YOUR_GITHUB_LOGIN \
   --public-url http://100.64.0.10:8787 \
   --output runnerhub-truenas.yaml
 ```

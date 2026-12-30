@@ -1,12 +1,9 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"regexp"
 	"time"
@@ -50,7 +47,7 @@ func (s *Service) updateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	in, err := readUpdateAgentRequest(r)
 	if err != nil {
-		problem(w, http.StatusBadRequest, err)
+		bodyProblem(w, err)
 		return
 	}
 	h, err := s.Store.GetHost(r.Context(), r.PathValue("id"))
@@ -152,17 +149,8 @@ func readUpdateAgentRequest(r *http.Request) (updateAgentRequest, error) {
 		return in, nil
 	}
 	defer r.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4096))
-	if err != nil {
-		return in, errors.New("cannot read update request")
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return in, nil
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&in); err != nil {
-		return in, errors.New("invalid update request body")
+	if err := decodeObject(http.MaxBytesReader(nil, r.Body, maxUpdateBytes), &in, true); err != nil {
+		return in, err
 	}
 	if in.Force && (in.ConfirmActiveWorkers == nil || *in.ConfirmActiveWorkers < 0) {
 		return in, errors.New("force requires confirmActiveWorkers: the active worker count shown to the admin")

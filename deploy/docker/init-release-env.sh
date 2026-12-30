@@ -73,8 +73,8 @@ RUNNERHUB_HTTP_PORT=${RUNNERHUB_HTTP_PORT:-8080}
 # RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE=/absolute/path/to/github-app.pem
 # RUNNERHUB_GITHUB_CLIENT_SECRET_FILE=/absolute/path/to/github-client-secret
 
-# Your personal GitHub account name, however you create the App. Nobody else can
-# then become the owner of this RunnerHub.
+# Your personal GitHub account name. Nobody else can then become the owner of
+# this RunnerHub. Needed for the first sign-in if you created the App by hand.
 # RUNNERHUB_GITHUB_OWNER=
 
 # Host directory for the Docker agent's state. Create it before first start.

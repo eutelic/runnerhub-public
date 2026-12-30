@@ -15,6 +15,7 @@ github:
   app_id: 1
   client_id: disabled-for-catalog-ci
   app_slug: disabled-for-catalog-ci
+  owner: disabled-for-catalog-ci
   client_secret: disabled-for-catalog-ci
   private_key: disabled-for-catalog-ci
   public_url: http://127.0.0.1:30757

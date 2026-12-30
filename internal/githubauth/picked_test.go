@@ -1,12 +1,14 @@
 package githubauth
 
 import (
+	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 )
 
 func TestPickedRepositoriesArePrivateAndChosenOneByOne(t *testing.T) {
-	const repos = `{"repositories":[{"id":1,"full_name":"acme/app","private":true},{"id":2,"full_name":"acme/site","private":false}]}`
+	const repos = `{"repositories":[{"id":1,"full_name":"acme/app","private":true},{"id":2,"full_name":"acme/site","private":false},{"id":4,"full_name":"acme/old","private":true,"archived":true}]}`
 	for name, tc := range map[string]struct {
 		installations string
 		picked        int
@@ -29,6 +31,20 @@ func TestPickedRepositoriesArePrivateAndChosenOneByOne(t *testing.T) {
 				t.Fatalf("picked=%+v all=%v err=%v", picked, all, err)
 			}
 		})
+	}
+}
+
+// The dashboard reads this name to explain why a repository cannot connect.
+func TestArchivedRepositoriesAreReported(t *testing.T) {
+	m, gh, _ := grantManager(t)
+	gh.set("/user/installations", `{"installations":[{"id":7,"account":{"login":"acme"}}]}`)
+	gh.set("/user/installations/7/repositories", `{"repositories":[{"id":1,"full_name":"acme/old","private":true,"archived":true}]}`)
+	repos, err := m.ConnectedRepositories(ownerRequest(m, http.MethodPost, "c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := json.Marshal(repos); !strings.Contains(string(body), `"archived":true`) {
+		t.Fatalf("archived is missing: %s", body)
 	}
 }
 

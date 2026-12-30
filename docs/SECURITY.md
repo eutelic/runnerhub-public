@@ -172,6 +172,8 @@ If you go back to a RunnerHub version from before `github-owner-id` existed, it 
 
 ## Unfinished requests
 
+The control plane's standard JSON endpoints accept one object up to 1 MiB, including whitespace. For an agent update, send an object up to 4 KiB or leave the body empty for a graceful update. A request over the limit can receive `413`. Remove extra data before retrying. These limits were tested locally without GitHub or a live agent.
+
 A client has one minute to send a request to the control plane or the TrueNAS deployer. After that RunnerHub ends the request. Over HTTP/1.1 it also closes the connection, so a client that never finishes cannot keep it open. This includes requests without a credential. If RunnerHub was still reading a JSON request, it answers with status `408` and asks to try again. An authenticated upload to the cache API may take longer.
 
 ## Docker privilege boundary

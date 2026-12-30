@@ -147,6 +147,7 @@ const drainAndroidHostFirst = "To run setup again on a host, drain it first: cli
 // a known reason, or "". Other errors can contain remote output.
 func bootstrapRefusal(err error) string {
 	var rejoin *agenthub.RejoinRefusal
+	var setup *machinebootstrap.SSHSetupError
 	switch {
 	case errors.As(err, &rejoin):
 		return rejoin.Detail
@@ -158,6 +159,8 @@ func bootstrapRefusal(err error) string {
 		return "The Android agent is still running on this machine, so setup did not replace it. " + drainAndroidHostFirst
 	case errors.Is(err, machinebootstrap.ErrSetupRunning):
 		return "Another setup is still running on this machine. Wait until it has ended, then run setup again."
+	case errors.As(err, &setup):
+		return setup.PublicReason()
 	case errors.Is(err, machinebootstrap.ErrInvalidAddress):
 		return publicerr.Describe(err)
 	}

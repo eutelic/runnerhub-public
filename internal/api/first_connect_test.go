@@ -87,6 +87,14 @@ func TestFirstConnectReturnsPickedPrivateRepositoriesOnce(t *testing.T) {
 	}
 }
 
+func TestFirstConnectSkipsArchivedRepositories(t *testing.T) {
+	const repos = `{"repositories":[{"id":1,"full_name":"acme/old","private":true,"archived":true},{"id":2,"full_name":"acme/live","private":true}]}`
+	h, _ := firstConnectFixture(t, installationsJSON("selected"), map[int]string{7: repos})
+	if out := askFirstConnect(t, h); !slices.Equal(out.Repositories, []string{"acme/live"}) {
+		t.Fatalf("got %+v", out)
+	}
+}
+
 func TestFirstConnectLeavesTheChoiceToTheOwner(t *testing.T) {
 	var many []string
 	for i := range maxFirstConnect + 1 {

@@ -11,6 +11,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/ciaudit"
 	"github.com/eutelic/runnerhub/internal/cireconcile"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 	"github.com/eutelic/runnerhub/internal/telemetry"
 )
@@ -199,7 +200,7 @@ func (s *Service) ciEfficiency(w http.ResponseWriter, r *http.Request) {
 	if history < telemetry.ResourceHistoryMaxAge {
 		history = telemetry.ResourceHistoryMaxAge
 	}
-	workers, err := s.listWorkersForWindow(r.Context(), now.Add(-history-workerWindowSkewMargin))
+	workers, err := s.listWorkersForReport(r.Context(), now.Add(-history-workerWindowSkewMargin))
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return
@@ -241,9 +242,10 @@ func (s *Service) ciEfficiency(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusInternalServerError, err)
 		return
 	}
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	repoJobs := repositoryJobsInWindow(response.Repository, response.WindowStart, now, workers)
 	response.Rightsizing = summarizeRightsizing(repoJobs, pools, func(pool core.RunnerPool) telemetry.ResourceRecommendation {
-		return cappedResourceRecommendation(pool, workers, hosts)
+		return sizingForDisplay(pool, workers, hosts, scheduler.PoolHostsNotReporting(hosts, pool, now))
 	})
 	writeJSON(w, http.StatusOK, response)
 }

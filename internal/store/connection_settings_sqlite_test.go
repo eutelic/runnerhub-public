@@ -145,3 +145,62 @@ func TestListRecentPoolWorkers(t *testing.T) {
 		t.Errorf("with an unreadable time: visited %v, %v", seen, err)
 	}
 }
+
+func TestWorkerReportsReadCommittedHistoryDuringWrite(t *testing.T) {
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "runnerhub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := st.UpsertWorker(ctx, core.Worker{ID: "worker", JobID: "123", State: core.WorkerDeleted}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := st.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM workers"); err != nil {
+		t.Fatal(err)
+	}
+	page, err := st.QueryWorkerHistory(ctx, WorkerHistoryQuery{JobID: "123", Limit: 10})
+	if err != nil || page.Total != 1 {
+		t.Fatalf("history during write: total=%d err=%v", page.Total, err)
+	}
+	workers, err := st.ListWorkersForReport(ctx, time.Time{})
+	if err != nil || len(workers) != 1 {
+		t.Fatalf("report during write: count=%d err=%v", len(workers), err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	page, err = st.QueryWorkerHistory(ctx, WorkerHistoryQuery{Limit: 10})
+	if err != nil || page.Total != 0 {
+		t.Fatalf("history after commit: total=%d err=%v", page.Total, err)
+	}
+}
+
+// Admission reads the recent workers before each new job.
+func TestLongReportHoldsUpNeitherDecisionsNorWrites(t *testing.T) {
+	st, err := OpenSQLite(filepath.Join(t.TempDir(), "runnerhub.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	report, err := st.reports.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer report.Rollback()
+	if err := st.UpsertWorker(ctx, core.Worker{ID: "worker", State: core.WorkerDeleted, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	workers, err := st.ListWorkersForWindow(ctx, time.Time{})
+	if err != nil || len(workers) != 1 {
+		t.Fatalf("a decision during a report: count=%d err=%v", len(workers), err)
+	}
+}

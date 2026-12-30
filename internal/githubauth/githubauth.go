@@ -61,8 +61,8 @@ type Config struct {
 	// BindingDir holds the owner binding written with a dashboard-created
 	// App's credentials (see package ownerclaim). RequireBinding makes a
 	// missing binding fail closed: set it only for such Apps. Operator-
-	// configured Apps leave it false, which keeps first-sign-in ownership an
-	// explicit property of that configuration.
+	// configured Apps leave it false; there Owner or a claim issued with an
+	// admin key decides who becomes owner.
 	BindingDir     string
 	RequireBinding bool
 	// Owner is the only GitHub login that may become owner while none is
@@ -193,6 +193,7 @@ type ConnectedRepository struct {
 	ID                int64  `json:"id"`
 	FullName          string `json:"fullName"`
 	Private           bool   `json:"private"`
+	Archived          bool   `json:"archived,omitempty"`
 	DefaultBranch     string `json:"defaultBranch"`
 	InstallationID    int64  `json:"installationId"`
 	Account           string `json:"account"`
@@ -413,6 +414,11 @@ func (m *Manager) Callback(w http.ResponseWriter, r *http.Request) bool {
 			}
 			return false
 		}
+	}
+	var unnamed *ownerUnnamedError
+	if errors.As(err, &unnamed) {
+		problemPage(w, http.StatusForbidden, "Choose who owns this RunnerHub", unnamed.PublicReason(), `<a href="`+ClaimPath+`">Use the admin key</a> or <a href="/">open the dashboard</a>.`)
+		return false
 	}
 	if err != nil {
 		signInProblem(w, http.StatusForbidden, "You can't sign in with this account", ownershipRefusal(err), pending)
@@ -825,7 +831,7 @@ func (m *Manager) IsOwnerRequest(r *http.Request) bool {
 }
 
 // PickedRepositories returns the private repositories that were picked one by
-// one when the App was installed. all reports that some installation covers all
+// one when the App was installed, except archived ones, which run no jobs. all reports that some installation covers all
 // repositories instead; nobody picked those, so none of them are returned.
 func (m *Manager) PickedRepositories(r *http.Request) (picked []ConnectedRepository, all bool, err error) {
 	installations, err := m.AccessibleInstallations(r)
@@ -845,7 +851,7 @@ func (m *Manager) PickedRepositories(r *http.Request) (picked []ConnectedReposit
 		return nil, false, err
 	}
 	for _, repo := range repos {
-		if repo.Private && selected[repo.InstallationID] {
+		if repo.Private && !repo.Archived && selected[repo.InstallationID] {
 			picked = append(picked, repo)
 		}
 	}
@@ -1226,6 +1232,7 @@ func (m *Manager) repositoriesForInstallation(ctx context.Context, token string,
 				ID            int64  `json:"id"`
 				FullName      string `json:"full_name"`
 				Private       bool   `json:"private"`
+				Archived      bool   `json:"archived"`
 				DefaultBranch string `json:"default_branch"`
 			} `json:"repositories"`
 		}
@@ -1238,6 +1245,7 @@ func (m *Manager) repositoriesForInstallation(ctx context.Context, token string,
 				ID:                repo.ID,
 				FullName:          repo.FullName,
 				Private:           repo.Private,
+				Archived:          repo.Archived,
 				DefaultBranch:     repo.DefaultBranch,
 				InstallationID:    installation.ID,
 				Account:           installation.Account,

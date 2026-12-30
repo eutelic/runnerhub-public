@@ -299,6 +299,7 @@ type sourceStatus struct {
 func (s *Server) getMany(ctx context.Context, paths map[string]string) (map[string]any, error) {
 	result := make(map[string]any, len(paths)+1)
 	sources := make(map[string]sourceStatus, len(paths))
+	var failure error
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for key, path := range paths {
@@ -311,6 +312,9 @@ func (s *Server) getMany(ctx context.Context, paths map[string]string) (map[stri
 			if err != nil {
 				status.Status = "unavailable"
 				status.Error = err.Error()
+				if failure == nil || key == "runtimeHealth" {
+					failure = err
+				}
 			} else {
 				result[key] = value
 			}
@@ -318,8 +322,8 @@ func (s *Server) getMany(ctx context.Context, paths map[string]string) (map[stri
 		})
 	}
 	wg.Wait()
-	if len(result) == 0 && s.pair && sources["runtimeHealth"].Error == accessRequiredMessage {
-		return nil, errors.New(accessRequiredMessage)
+	if len(result) == 0 {
+		return nil, failure
 	}
 	result["sources"] = sources
 	return result, nil
@@ -330,7 +334,14 @@ const accessRequiredMessage = "RunnerHub device access is pending or revoked. Ru
 type apiError int
 
 func (e apiError) Error() string {
-	if int(e) == http.StatusTooManyRequests {
+	switch int(e) {
+	case http.StatusUnauthorized:
+		return "RunnerHub could not verify your access. Check RUNNERHUB_API_TOKEN (HTTP 401)"
+	case http.StatusForbidden:
+		return "You do not have permission for this request. Ask the RunnerHub administrator to check your role (HTTP 403)"
+	case http.StatusServiceUnavailable:
+		return "This RunnerHub service is unavailable. Please try again later (HTTP 503)"
+	case http.StatusTooManyRequests:
 		return "RunnerHub returned HTTP 429: the request is rate limited or at its pending limit; retry shortly"
 	}
 	return fmt.Sprintf("RunnerHub returned HTTP %d", int(e))

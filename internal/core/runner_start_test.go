@@ -70,3 +70,30 @@ func TestHoldFailedStartsRequiresThreeRecentUnexplainedExits(t *testing.T) {
 		t.Fatal("a successful registration did not clear earlier exits")
 	}
 }
+
+func TestRunnerStartLoopsFollowRetriesAcrossSlowCreates(t *testing.T) {
+	now := time.Now().UTC()
+	var workers []Worker
+	for i := range 3 {
+		at := now.Add(-time.Minute - time.Duration(i)*9*time.Minute)
+		workers = append(workers, Worker{HostID: "host", PoolID: "pool", CreatedAt: at.Add(-8 * time.Minute),
+			FailedAt: at, CreateFailed: true, ImagePullTimedOut: true})
+	}
+	loops := RunnerStartLoops(workers, now)
+	if len(loops) != 1 || !loops[0].Since.Equal(workers[2].FailedAt) || loops[0].Latest != &workers[0] {
+		t.Fatalf("lost a slow retry between pauses: %+v", loops)
+	}
+	// A successful registration should clear the warning. Waiting for a
+	// replacement image to download must not resolve and reopen it each time.
+	retry := Worker{HostID: "host", PoolID: "pool", CreatedAt: now, State: WorkerProvisioning}
+	if len(RunnerStartLoops(append(workers, retry), now.Add(7*time.Minute))) != 1 {
+		t.Fatal("lost an ongoing retry while its image was still downloading")
+	}
+	retry.HostID = "other"
+	if len(RunnerStartLoops(append(workers, retry), now.Add(7*time.Minute))) != 0 {
+		t.Fatal("an unrelated download extended the alert")
+	}
+	if len(RunnerStartLoops(workers[:1], now)) != 0 || len(RunnerStartLoops(workers, now.Add(10*time.Minute))) != 0 {
+		t.Fatal("one pause or an old loop is not ongoing trouble")
+	}
+}

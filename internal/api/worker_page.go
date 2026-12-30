@@ -53,7 +53,7 @@ func (s *Service) readWorkers(r *http.Request, page workerPage) ([]core.Worker, 
 		if windowErr != nil {
 			return nil, http.StatusBadRequest, windowErr
 		}
-		workers, err = s.listWorkersForWindow(ctx, time.Now().Add(-window))
+		workers, err = s.listWorkersForReport(ctx, time.Now().Add(-window))
 	} else if paged, ok := s.Store.(store.WorkerPageReader); ok && page.limit > 0 {
 		workers, err = paged.ListWorkersPage(ctx, pool, page.after, page.limit+1)
 	} else {

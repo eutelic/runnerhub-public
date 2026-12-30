@@ -356,6 +356,16 @@ func buildLatencyGroups(groups map[string]*latencyGroupAccumulator, now time.Tim
 	return out, truncated
 }
 
+func latencyWindowStart(now time.Time, windows []string) time.Time {
+	oldest := now
+	for _, window := range latencyWindows {
+		if start := now.Add(-window.Duration); start.Before(oldest) && slices.Contains(windows, window.Name) {
+			oldest = start
+		}
+	}
+	return oldest
+}
+
 func summarizeLatency(workers []core.Worker, pools []core.RunnerPool, now time.Time, poolFilter, repositoryFilter string, windows []string) latencyResponse {
 	now = now.UTC()
 	poolNames := make(map[string]string, len(pools))
@@ -364,12 +374,7 @@ func summarizeLatency(workers []core.Worker, pools []core.RunnerPool, now time.T
 	}
 	repositoryFilter = strings.ToLower(strings.TrimSpace(repositoryFilter))
 	// Rank and cap groups only after excluding starts outside every requested window.
-	oldest := now
-	for _, window := range latencyWindows {
-		if start := now.Add(-window.Duration); start.Before(oldest) && slices.Contains(windows, window.Name) {
-			oldest = start
-		}
-	}
+	oldest := latencyWindowStart(now, windows)
 	all := []latencyJob{}
 	byPool := map[string]*latencyGroupAccumulator{}
 	byRepository := map[string]*latencyGroupAccumulator{}
@@ -430,10 +435,10 @@ func (s *Service) latency(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	now := time.Now().UTC()
-	// Read a superset of every supported window. The effective start can
+	// Read a superset of the requested windows. The effective start can
 	// precede StartedAt, and summarizeLatency applies the requested cutoff.
-	cutoff := now.Add(-latencyWindows[len(latencyWindows)-1].Duration - workerWindowSkewMargin)
-	workers, err := s.listWorkersForWindow(r.Context(), cutoff)
+	cutoff := latencyWindowStart(now, windows).Add(-workerWindowSkewMargin)
+	workers, err := s.listWorkersForReport(r.Context(), cutoff)
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return

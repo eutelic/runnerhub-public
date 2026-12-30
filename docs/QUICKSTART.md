@@ -176,11 +176,11 @@ Complete sign-in in the browser where you started it. RunnerHub checks an HttpOn
 
 An existing owner keeps ownership. For a new installation, the rules depend on how you configured the App.
 
-- **Environment variables.** The first GitHub account to complete confirmation becomes owner. GitHub also limits who can sign in: only members of the organization that owns the App can authorize a private App, and any GitHub user can authorize a public one.
+- **Environment variables.** Set `RUNNERHUB_GITHUB_OWNER` to your GitHub account name. Only that account can become owner. Without it, RunnerHub refuses the first sign-in, because other people may be able to sign in to your App too. After changing it in `.env`, run `docker compose --env-file .env -f compose.yaml up -d`: `docker compose restart` keeps the old settings. If you can't change the settings, [use the admin key](#recover-an-expired-or-lost-claim) instead. In v0.1.2 and earlier, the first account to confirm becomes owner if the setting is missing.
 - **Personal App created at `/setup/github-app`.** GitHub reports which account owns the new App. Setup checks that it is a personal account, asks you to confirm it and records it as owner. If `github-owner` is lost, sign in as that account and confirm to restore ownership.
 - **Organization App created at `/setup/github-app`.** Setup verifies the organization. GitHub does not identify the member who created the App, so setup gives the browser a single-use HttpOnly claim cookie valid for one hour. Only its digest and expiry are stored in `github-owner-claim`. Sign in and confirm from that browser before the hour ends.
 
-To reserve ownership for your account, set `RUNNERHUB_GITHUB_OWNER` to your GitHub account name before the first start. Use a personal account name, not an organization. This works for every way of creating the App: RunnerHub then refuses a personal App of another account, and every other account that tries to become owner. It does not change an owner that is already recorded.
+Use a personal account name for `RUNNERHUB_GITHUB_OWNER`, not an organization. The setting is optional if you create the App at `/setup/github-app`, but works there too: RunnerHub then refuses a personal App of another account, and every other account that tries to become owner. It does not change an owner that is already recorded.
 
 Dashboard setup saves `github-owner-binding` alongside the App credentials in `RUNNERHUB_GITHUB_APP_DIR`. For a new organization App this initially requires a claim. After confirmation, the binding names the verified owner. Losing the auth state directory does not reopen first-come ownership.
 
@@ -189,12 +189,14 @@ Dashboard setup saves `github-owner-binding` alongside the App credentials in `R
 Keep the claim and binding files in place. If a claim is required and no valid claim is available, sign-in cannot grant ownership.
 
 1. In the browser you will use to sign in, open `https://<your RunnerHub>/auth/github/claim` with JavaScript enabled.
-2. Enter a RunnerHub admin API key and choose **Issue claim to this browser**. The page sends the key only in the `Authorization: Bearer` header of a same-origin POST. Keep it out of URLs and form bodies.
+2. Enter a RunnerHub admin API key and choose **Issue claim to this browser**. The key is `RUNNERHUB_ADMIN_KEY` in `.env`, or the file `secrets/admin-key` in the RunnerHub folder on TrueNAS. The page sends the key only in the `Authorization: Bearer` header of a same-origin POST. Keep it out of URLs and form bodies.
 3. Choose **Sign in with GitHub** and confirm the account within one hour. A new claim invalidates the previous one.
 
 Recovery refuses to replace an existing owner. If the binding names a GitHub account, only that account can use the new claim, including after loss of `github-owner`. If you lose the binding as well, restore it from backup to retain the account restriction. With no binding or owner record, an admin can issue a new claim and must verify the account before confirming.
 
 **Personal App with an expired claim.** A personal App's binding names the only login that can become owner. If you reissue a claim and it expires (one hour) before you confirm, that bound login is refused until you reissue again. Repeat the steps above; the binding keeps it restricted to the same account.
+
+**App created by hand with an expired claim.** While an unused claim exists, even the account in `RUNNERHUB_GITHUB_OWNER` is refused in other browsers. Repeat the steps above for a new claim.
 
 ### Recover an empty `github-owner` file
 

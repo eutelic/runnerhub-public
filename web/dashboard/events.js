@@ -217,7 +217,14 @@ els.activeRunners.addEventListener('click',event=>{
   const button=event.target.closest('button[data-worker-reconcile]');
   if(button)reconcileFinishedGitHubWorker(button);
 });
+bind('lost-release-form','submit',releaseLostWorker);
+bind('lost-release-cancel','click',()=>document.getElementById('lost-release').close());
+bind('lost-release','cancel',event=>{
+  if(document.getElementById('lost-release-submit').disabled)event.preventDefault();
+});
 els.hosts.addEventListener('click',e=>{
+  const release=e.target.closest('button[data-host-release]');
+  if(release){reviewLostWorker(release);return}
   const scheduling=e.target.closest('button[data-host-scheduling-toggle]');
   if(scheduling){toggleHostScheduling(scheduling);return}
   const inspectUpdate=e.target.closest('button[data-host-update-status]');
@@ -292,6 +299,8 @@ els.repos.addEventListener('click',e=>{
   if(profile){saveRunnerProfile(profile);return}
   const publisher=e.target.closest('button[data-publisher-action]');
   if(publisher){savePublisher(publisher);return}
+  const enable=e.target.closest('button[data-enable-runner]');
+  if(enable){enableRepositoryRunner(enable);return}
   const button=e.target.closest('button[data-resource-action]');
   if(button)saveRepositoryResources(button);
 });

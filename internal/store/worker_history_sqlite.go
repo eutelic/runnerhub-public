@@ -30,10 +30,9 @@ func (s *SQLite) QueryWorkerHistory(ctx context.Context, f WorkerHistoryQuery) (
 	const failure = `COALESCE(json_extract(` + record + `,'$.failureReason'),'')`
 	// Match the timestamp operators see in the worker UI, not SQLite's
 	// unrelated row-write time. date() normalizes RFC3339 offsets to UTC.
-	const activityDate = `date(CASE
-       WHEN COALESCE(json_extract(data,'$.updatedAt'),'') NOT IN ('','0001-01-01T00:00:00Z')
-       THEN json_extract(data,'$.updatedAt')
-       ELSE NULLIF(json_extract(data,'$.createdAt'),'') END)`
+	const activityDate = `date(COALESCE(
+       NULLIF(NULLIF(json_extract(` + record + `,'$.updatedAt'),''),'0001-01-01T00:00:00Z'),
+       NULLIF(json_extract(` + record + `,'$.createdAt'),'')))`
 	conditions := []string{}
 	args := []any{}
 	if v := strings.ToLower(strings.TrimSpace(f.Repository)); v != "" {
@@ -45,7 +44,7 @@ func (s *SQLite) QueryWorkerHistory(ctx context.Context, f WorkerHistoryQuery) (
 		args = append(args, v)
 	}
 	if v := strings.TrimSpace(f.JobID); v != "" {
-		conditions = append(conditions, "(CAST(json_extract(data,'$.jobId') AS TEXT)=? OR json_extract(data,'$.githubJobId')=?)")
+		conditions = append(conditions, workerJobIDMatch)
 		args = append(args, v, v)
 	}
 	if v := strings.TrimSpace(f.Host); v != "" {
@@ -109,7 +108,7 @@ func (s *SQLite) QueryWorkerHistory(ctx context.Context, f WorkerHistoryQuery) (
 	if len(conditions) > 0 {
 		where = " WHERE " + strings.Join(conditions, " AND ")
 	}
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.reports.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return WorkerHistoryPage{}, err
 	}

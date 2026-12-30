@@ -60,6 +60,14 @@ func (s *Service) listWorkersForWindow(ctx context.Context, cutoff time.Time) ([
 	return s.Store.ListWorkers(ctx)
 }
 
+// listWorkersForReport is listWorkersForWindow for answers that only people read.
+func (s *Service) listWorkersForReport(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
+	if reports, ok := s.Store.(store.WorkerReportReader); ok {
+		return reports.ListWorkersForReport(ctx, cutoff)
+	}
+	return s.listWorkersForWindow(ctx, cutoff)
+}
+
 // poolHistoryWorkers is how many of a pool's workers a summary reads at least.
 const poolHistoryWorkers = store.KeptPoolWorkers
 
@@ -961,7 +969,7 @@ func (s *Service) recordScaleCompletionAfterProviderExit(r *http.Request, wk *co
 	if wk.State == core.WorkerFailed {
 		wk.State = core.WorkerCompleted
 	}
-	if providerAbsenceFailure(wk.FailureReason) {
+	if providerAbsenceFailure(wk.FailureReason) || wk.FailureReason == memoryKillBeforeRunnerFinished && core.ExplicitSuccess(wk.JobResult) {
 		wk.FailureReason, wk.FailedAt = "", time.Time{}
 	}
 	wk.RefusedRunnerVersion = "" // It ran a job after all.
@@ -1148,8 +1156,9 @@ func providerAbsenceOutcomeRecoverable(wk core.Worker, in scaleEventRequest) boo
 	if wk.JobID == "" && wk.WorkflowRunID == 0 {
 		return true
 	}
-	// A clean exit after registration leaves no failure reason.
-	return (wk.FailureReason == "" || wk.FailureReason == providerExitedBeforeRunnable) && !wk.ProviderGoneBeforeCleanup
+	// A clean exit after registration leaves no failure reason, or only says
+	// that another process ran out of memory.
+	return (wk.FailureReason == "" || wk.FailureReason == providerExitedBeforeRunnable || wk.FailureReason == memoryKillBeforeRunnerFinished) && !wk.ProviderGoneBeforeCleanup
 }
 
 // createNeverDispatched reports whether no host was ever given the worker's

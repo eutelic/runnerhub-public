@@ -62,6 +62,13 @@ type RecentWorkerReader interface {
 	ListWorkersForWindow(context.Context, time.Time) ([]core.Worker, error)
 }
 
+// WorkerReportReader is an optional ListWorkersForWindow for long reports that
+// only people read. It does not hold up jobs and heartbeats, but waits for other
+// reports, so nothing that decides about jobs may use it.
+type WorkerReportReader interface {
+	ListWorkersForReport(context.Context, time.Time) ([]core.Worker, error)
+}
+
 // PoolHistoryReader is an optional indexed read of a pool's most recently
 // updated workers, deleted ones included, newest first.
 type PoolHistoryReader interface {

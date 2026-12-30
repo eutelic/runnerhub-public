@@ -244,3 +244,43 @@ func TestLatencyToolIsReadOnlyAndForwardsFilters(t *testing.T) {
 		t.Fatal("malformed repository must be rejected")
 	}
 }
+
+func TestDiagnosticSourceFailures(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/available":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/unauthorized":
+			http.Error(w, "private detail", http.StatusUnauthorized)
+		case "/forbidden":
+			http.Error(w, "private detail", http.StatusForbidden)
+		default:
+			http.Error(w, "private detail", http.StatusServiceUnavailable)
+		}
+	}))
+	defer api.Close()
+	s, err := New(Config{BaseURL: api.URL, Token: "test-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for path, hint := range map[string]string{
+		"/unauthorized": "RUNNERHUB_API_TOKEN",
+		"/forbidden":    "permission",
+		"/unavailable":  "try again",
+	} {
+		_, err := s.getMany(t.Context(), map[string]string{"runtimeHealth": path, "hosts": path})
+		if err == nil || !strings.Contains(err.Error(), hint) || strings.Contains(err.Error(), "private detail") {
+			t.Errorf("all sources failed at %s, got %v, want safe guidance about %s", path, err, hint)
+		}
+	}
+
+	result, err := s.getMany(t.Context(), map[string]string{"runtimeHealth": "/unavailable", "hosts": "/available"})
+	if err != nil || result["hosts"] == nil {
+		t.Fatalf("lost partial evidence: %v, %v", result, err)
+	}
+	failure := result["sources"].(map[string]sourceStatus)["runtimeHealth"]
+	if failure.Status != "unavailable" || !strings.Contains(failure.Error, "try again") || strings.Contains(failure.Error, "private detail") {
+		t.Errorf("failed source = %+v", failure)
+	}
+}

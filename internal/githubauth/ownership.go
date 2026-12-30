@@ -444,11 +444,12 @@ func (m *Manager) ownershipForLocked(login string, id int64, claimToken string) 
 // fails closed. A dashboard-created App's binding (kept with its credentials,
 // so it survives loss of the auth state) names the only account, or requires
 // the claim token, that can become owner. An operator-configured App has no
-// binding and keeps first-sign-in ownership, unless the operator also named the
-// owner. That name restricts every App and every claim.
+// binding, and GitHub lets other people sign in to it too, so there the operator
+// must have named the owner or have issued a claim with an admin key. The name
+// restricts every App and every claim.
 func (m *Manager) mayClaim(login, claimToken string, now time.Time) error {
 	if m.owner != "" && !strings.EqualFold(m.owner, login) {
-		return publicerr.New("You signed in as @"+login+", but this RunnerHub is reserved for another GitHub account. Sign in with that account. If you run this server, correct RUNNERHUB_GITHUB_OWNER in its settings and restart RunnerHub.", nil)
+		return publicerr.New("You signed in as @"+login+", but this RunnerHub is reserved for another GitHub account. Sign in with that account. If you run this server, correct RUNNERHUB_GITHUB_OWNER in its settings and start RunnerHub again with them.", nil)
 	}
 	var b ownerclaim.Binding
 	bound := false
@@ -477,7 +478,20 @@ func (m *Manager) mayClaim(login, claimToken string, now time.Time) error {
 	if bound && b.Claim {
 		return ownerclaim.ErrClaimMissing
 	}
+	if !bound && m.owner == "" {
+		return &ownerUnnamedError{login: login}
+	}
 	return nil
+}
+
+// ownerUnnamedError refuses the first sign-in to an operator-configured App
+// while nothing says who may become owner.
+type ownerUnnamedError struct{ login string }
+
+func (e *ownerUnnamedError) Error() string { return e.PublicReason() }
+
+func (e *ownerUnnamedError) PublicReason() string {
+	return "You signed in as @" + e.login + ", but this RunnerHub has no owner yet and its settings don't say who it should be. If you run this server, set RUNNERHUB_GITHUB_OWNER to your GitHub account name in its settings and start RunnerHub again with them, or use the admin key at " + ClaimPath + "."
 }
 
 // claimOwner durably records login as owner. An existing owner is final. The
@@ -783,8 +797,8 @@ func claimForm(w http.ResponseWriter) {
 		http.Error(w, "Could not load ownership recovery.", http.StatusServiceUnavailable)
 		return
 	}
-	ownershipPage(w, nonce, "Reissue the ownership claim", `
-<p>Use this when the setup claim expired or was lost. If the App is bound to a GitHub account, only that account can become owner.</p>
+	ownershipPage(w, nonce, "Claim ownership with the admin key", `
+<p>Use this when RunnerHub has no owner yet: you created the GitHub App by hand without setting <code>RUNNERHUB_GITHUB_OWNER</code>, or the setup claim expired or was lost. If the App is bound to a GitHub account, only that account can become owner.</p>
 <form method="post" action="`+ClaimPath+`">
   <label>Admin key <input id="key" type="password" autocomplete="off" required></label>
   <button type="submit" disabled>Issue claim to this browser</button>

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -116,9 +118,115 @@ func TestAutoTuneCannotOutgrowFreshHosts(t *testing.T) {
 		}
 	}
 	check("large host stale", 4<<30)
+	small.LastSeenAt = big.LastSeenAt
+	if err := db.UpsertHost(ctx, small); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.maybeAutoTunePool(ctx, pool.ID); err != nil {
+		t.Fatal(err)
+	}
+	events, err := db.ListAudit(ctx, 1)
+	if err != nil || len(events) != 1 || events[0].Result != "skipped" || events[0].SafeDetail != hostsNotReporting {
+		t.Fatalf("missing reason: %+v %v", events, err)
+	}
 	big.LastSeenAt = now
 	if err := db.UpsertHost(ctx, big); err != nil {
 		t.Fatal(err)
 	}
 	check("large host returns", 5<<30)
+}
+
+func TestFreshCapacityAcrossHostReports(t *testing.T) {
+	s := prometheusFixture(t)
+	ctx, now := t.Context(), time.Now().UTC()
+	live := core.Host{ID: "live", Name: "live", Provider: "docker", State: core.HostOnline, PlacementDomainID: "shared", LastSeenAt: now, Capacity: core.Resources{CPUMillis: 6000}}
+	old := live
+	old.ID, old.Name, old.LastSeenAt, old.Capacity.CPUMillis = "old", "silent", now.Add(-time.Minute), 1000
+	for _, h := range []core.Host{live, old} {
+		if err := s.Store.UpsertHost(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(path string, v any) {
+		t.Helper()
+		r := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/api/v1/"+path, nil)
+		req.Header.Set("Authorization", "Bearer viewer")
+		s.Handler().ServeHTTP(r, req)
+		if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), v) != nil {
+			t.Fatalf("%s: %d %s", path, r.Code, r.Body)
+		}
+	}
+	var cards []struct {
+		core.Host
+		Accounting     scheduler.HostAccounting
+		HeartbeatStale bool
+	}
+	get("hosts", &cards)
+	found := false
+	for _, h := range cards {
+		if h.ID == old.ID {
+			found = true
+			if h.State != core.HostOffline || !h.HeartbeatStale || h.Accounting.Capacity.CPUMillis != 6000 {
+				t.Fatalf("silent agent: %+v", h)
+			}
+		}
+	}
+	if !found {
+		t.Error("missing silent agent")
+	}
+	var diag mcpHostDiagnosticsResponse
+	get("mcp/hosts/live/diagnostics", &diag)
+	if diag.Accounting.Capacity.CPUMillis != 6000 {
+		t.Errorf("host diagnostics: %+v", diag.Accounting)
+	}
+	get("mcp/hosts/old/diagnostics", &diag)
+	if diag.Host.State != core.HostOffline || diag.Accounting.Capacity.CPUMillis != 6000 {
+		t.Errorf("silent host diagnostics: %+v", diag)
+	}
+	var pool mcpPoolValidationResponse
+	get("mcp/pools/p1/validation", &pool)
+	found = false
+	for _, h := range pool.HostCompatibility {
+		if h.HostID == old.ID {
+			found = true
+			if h.State != core.HostOffline || h.Capacity.CPUMillis != 6000 || h.Eligible {
+				t.Errorf("pool validation: %+v", h)
+			}
+		}
+	}
+	if !found {
+		t.Error("missing silent agent in validation")
+	}
+	body, err := s.prometheusBody(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := parsePrometheus(t, body)
+	if metrics[`runnerhub_host_state{host_id="old",host="silent",state="offline"}`] != 1 || metrics[`runnerhub_host_capacity_cpu_cores{host_id="old",host="silent",domain="domain:shared"}`] != 6 {
+		t.Error("metrics missed offline agent or shared capacity")
+	}
+}
+
+func TestPoolKeepsSettingsWhileHostsAreSilent(t *testing.T) {
+	now := time.Now()
+	p := core.RunnerPool{ID: "p", Isolation: core.IsolationContainerTrusted, HostSelector: map[string]string{"lane": "ci"}, MaxConcurrency: 4, Resources: core.Resources{CPUMillis: 2000}}
+	silent := core.Host{ID: "silent", State: core.HostOnline, Provider: "docker", LastSeenAt: now.Add(-time.Minute), Tags: p.HostSelector}
+	other := core.Host{ID: "other", State: core.HostOnline, Provider: "docker", LastSeenAt: now}
+	rec := (&Service{}).computePoolRecommendation(p, []core.Host{silent, other}, nil, nil, now)
+	if rec["recommended"] != 4 || rec["hostsNotReporting"] != true || rec["capacity"].(scheduler.CapacitySummary).Reason != hostsNotReporting {
+		t.Errorf("unexpected recommendation: %+v", rec)
+	}
+	for _, hosts := range [][]core.Host{
+		nil,
+		{other},
+		{{State: core.HostArchived, Provider: "docker", Tags: p.HostSelector}},
+		{{State: core.HostOffline, Provider: "docker", Tags: p.HostSelector, SchedulingDisabled: true}},
+		{{State: core.HostOffline, Provider: "docker", Tags: p.HostSelector, Sleep: &core.SleepRequest{AcceptedAt: now}}},
+		{silent, {State: core.HostOnline, Provider: "docker", Tags: p.HostSelector, LastSeenAt: now}},
+	} {
+		if scheduler.PoolHostsNotReporting(scheduler.HostsWithFreshCapacity(hosts, now), p, now) {
+			t.Errorf("incorrect silence warning: %+v", hosts)
+		}
+	}
 }

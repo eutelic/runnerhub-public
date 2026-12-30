@@ -89,7 +89,9 @@ Captures are cleared after 14 days, and only the newest 500 are kept. After a br
 
 RunnerHub waits **one minute after the last failed start** before trying that host again. You don't need to restart anything. Another eligible host can take the job during the pause.
 
-If the pause keeps coming back, check **Activity → Worker history → Failure**. Check the host for a full disk or a Docker error, or [check the runner image](providers/docker.md#runner-image-refresh). If the reason is missing, check the control plane log.
+After about ten minutes of repeated pauses on the same host and pool, a fleet alert names both, shows the latest known cause and says whether another host can take jobs. A successful registration starts the usual five-minute recovery check.
+
+Choose **Investigate** on the alert or go to **Activity → Worker history → Failure**. Check the host for a full disk or a Docker error, or [check the runner image](providers/docker.md#runner-image-refresh). If the reason is missing, check the control plane log.
 
 **What triggers a pause?**
 
@@ -100,7 +102,7 @@ A failed start means the host couldn't create the worker, or the Docker runner e
 
 The pause affects only that host, pool, image and isolation mode. A successful registration clears earlier failures. The pool health API lists the host under `hostNotes` if another host can take work, or `reasons` if none can.
 
-The retry delay was tested with simulated failures, without a live GitHub job.
+The retry delay and alert were tested with simulated failures, without a live GitHub job.
 
 ## Workers exit at once because the runner version is too old
 
@@ -304,14 +306,15 @@ RunnerHub does not treat these states as proof of a runner shortage.
   **Active runners**. They start at GitHub job creation and cannot tell
   you the order in which jobs will start.
 - If a runner cannot fit even on an empty host, check the pool's resource
-  request. If a lost worker holds the needed space, have an administrator
-  [check the machine before releasing it](HOST_HISTORY_MERGE.md#find-quarantined-workers).
+  request.
 - If every matching host is offline, asleep, draining, disabled or outside its
   schedule, the message names that cause, even if the pool still lists runners
   there. Fix it under **Compute → Hosts**. Maintenance pauses new runners until
   it ends.
-- If the matching host has too many lost workers waiting for cleanup, an
-  administrator must [find and release them](HOST_HISTORY_MERGE.md#find-quarantined-workers).
+- If lost workers hold the space a job needs or the host has too many waiting
+  for cleanup, open **Compute → Hosts**. Find **Capacity held** on the host
+  card. An administrator must [check the machine](HOST_HISTORY_MERGE.md#find-quarantined-workers)
+  before choosing **Release** for a worker that is gone.
 - A job that asks only for a label such as `ubuntu-latest` runs on a
   GitHub-hosted runner. RunnerHub is not involved. Together with one of your
   own labels, no runner matches, so remove one of them from `runs-on`.

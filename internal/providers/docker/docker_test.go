@@ -706,6 +706,26 @@ func TestJITBindMountFileIsReadableByNonRootRunner(t *testing.T) {
 	}
 }
 
+func TestInspectReportsOOMWhenRunnerExitsZero(t *testing.T) {
+	f := &fakeRunner{fn: func(_ string, args ...string) (string, error) {
+		if strings.HasPrefix(strings.Join(args, " "), "inspect runner123 --format") {
+			return exitedState(0, true), nil
+		}
+		return "", nil
+	}}
+	p, err := newWithRunner(Config{StateDir: t.TempDir(), AllowedImages: []string{"img"}}, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := p.Inspect(t.Context(), provider.WorkerHandle{ProviderID: "runner123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != core.WorkerFailed || !st.OOMKilled || st.ExitCode == nil || *st.ExitCode != 0 || st.SafeDetail != "container exited; OOM killed" {
+		t.Fatalf("state=%+v", st)
+	}
+}
+
 func TestInspectFailedContainerCapturesRedactedDiagnostics(t *testing.T) {
 	const secret = "github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	f := &fakeRunner{fn: func(_ string, a ...string) (string, error) {

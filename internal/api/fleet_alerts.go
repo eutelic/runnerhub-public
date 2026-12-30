@@ -123,7 +123,7 @@ func (s *Service) reconcileFleetAlertsAt(ctx context.Context, now time.Time) err
 		statuses = append(statuses, status)
 	}
 	s.scaleSetStatusMu.RUnlock()
-	candidates := detectServerFleetAlerts(hosts, pools, withoutRefusals(workers), statuses, false, now)
+	candidates := detectServerFleetAlerts(hosts, pools, workers, statuses, false, now)
 	known := s.RunnerVersionWatch.snapshot()
 	candidates = append(candidates, runnerVersionAlerts(pools, hosts, workers, known, now)...)
 	exposures := s.Exposure.Pools()
@@ -383,6 +383,8 @@ func detectServerFleetAlerts(hosts []core.Host, pools []core.RunnerPool, workers
 	out := detectHostAlerts(hosts, now)
 	out = append(out, detectSharedMachineAlerts(hosts)...)
 	out = append(out, detectListenerFleetAlerts(pools, statuses, now)...)
+	out = append(out, detectRunnerStartAlerts(hosts, pools, workers, now)...)
+	workers = withoutRefusals(workers)
 	out = append(out, detectRuntimeFleetAlerts(pools, workers, now)...)
 	out = append(out, detectWorkerFleetAlerts(workers, now)...)
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })

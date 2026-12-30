@@ -268,7 +268,7 @@ func TestWorkerApprovalAfterGitHubLoginUsesBrowserCSRF(t *testing.T) {
 	const origin = "https://runnerhub.test"
 	oauth, err := githubauth.New(githubauth.Config{
 		ClientID: "Iv1.test", ClientSecret: "test", AppSlug: "runnerhub-test",
-		PublicURL: origin, StateDir: dir, HTTPClient: &http.Client{Transport: mcpOAuthTransport(func(r *http.Request) (*http.Response, error) {
+		PublicURL: origin, StateDir: dir, Owner: "owner", HTTPClient: &http.Client{Transport: mcpOAuthTransport(func(r *http.Request) (*http.Response, error) {
 			payload := ""
 			switch r.URL.Path {
 			case "/login/oauth/access_token":

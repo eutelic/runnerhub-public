@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Match ASCII letters only, whatever the locale.
+export LC_ALL=C
 
 usage() {
   cat <<'EOF'
@@ -9,6 +11,7 @@ Usage:
     --github-app-id 123456789 \
     --github-client-id Iv1.EXAMPLE \
     --github-app-slug runnerhub-self-hosted-ci \
+    --github-owner YOUR_GITHUB_LOGIN \
     --public-url http://TRUENAS_HOST:8787 \
     [--github-app-key-path /mnt/POOL/runnerhub/secrets/github-app.pem] \
     [--github-client-secret-path /mnt/POOL/runnerhub/secrets/github-client-secret] \
@@ -21,7 +24,8 @@ Usage:
     [--output FILE]
 
 The GitHub App key and OAuth client secret are referenced as file-backed
-Compose secrets. Repository access is selected later in the RunnerHub web UI.
+Compose secrets. Only the --github-owner account can become RunnerHub's owner;
+leave it out only if RunnerHub already has one. Repository access is selected later in the RunnerHub web UI.
 EOF
 }
 
@@ -41,6 +45,7 @@ root=""
 github_app_id=""
 github_client_id=""
 github_app_slug=""
+github_owner=""
 public_url=""
 github_app_key_path=""
 github_client_secret_path=""
@@ -58,6 +63,7 @@ while (($#)); do
     --github-app-id) (($# >= 2)) || fail '--github-app-id requires a value'; github_app_id="$2"; shift 2 ;;
     --github-client-id) (($# >= 2)) || fail '--github-client-id requires a value'; github_client_id="$2"; shift 2 ;;
     --github-app-slug) (($# >= 2)) || fail '--github-app-slug requires a value'; github_app_slug="$2"; shift 2 ;;
+    --github-owner) (($# >= 2)) || fail '--github-owner requires a value'; github_owner="${2#@}"; shift 2 ;;
     --public-url) (($# >= 2)) || fail '--public-url requires a value'; public_url="$2"; shift 2 ;;
     --github-app-key-path) (($# >= 2)) || fail '--github-app-key-path requires a value'; github_app_key_path="$2"; shift 2 ;;
     --github-client-secret-path) (($# >= 2)) || fail '--github-client-secret-path requires a value'; github_client_secret_path="$2"; shift 2 ;;
@@ -96,6 +102,7 @@ fi
 [[ "$github_app_id" =~ ^[1-9][0-9]*$ ]] || fail 'GitHub App ID must be a positive integer'
 [[ "$github_client_id" =~ ^[A-Za-z0-9._-]+$ ]] || fail 'GitHub App client ID contains unsupported characters'
 [[ "$github_app_slug" =~ ^[A-Za-z0-9-]+$ ]] || fail 'GitHub App slug contains unsupported characters'
+[[ -z "$github_owner" || "$github_owner" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$ ]] || fail '--github-owner must be a GitHub account name, such as octocat for github.com/octocat'
 case "$public_url" in
   http://*|https://*) ;;
   *) fail '--public-url must be an http(s) URL' ;;
@@ -132,7 +139,8 @@ for marker in \
   'github-app-id: &github-app-id 123456789' \
   'Iv1.CHANGE_ME' \
   'CHANGE_ME_APP_SLUG' \
-  'http://TRUENAS_HOST:8787'
+  'http://TRUENAS_HOST:8787' \
+  'RUNNERHUB_GITHUB_OWNER: ${RUNNERHUB_GITHUB_OWNER:-}'
 do
   grep -Fq "$marker" "$template" || fail "template marker missing: $marker"
 done
@@ -150,6 +158,9 @@ allow_privileged_esc="$(escape_sed_replacement "$allow_privileged")"
 tag_esc="$(escape_sed_replacement "$runnerhub_tag")"
 runner_image_esc="$(escape_sed_replacement "$runner_image")"
 dind_image_esc="$(escape_sed_replacement "$dind_image")"
+
+owner_value='${RUNNERHUB_GITHUB_OWNER:-}'
+if [[ -n "$github_owner" ]]; then owner_value="\"$github_owner\""; fi
 
 work="$(mktemp -d)"
 tmp="$work/compose.yaml"
@@ -172,6 +183,7 @@ sed \
   -e "s|ghcr.io/eutelic/runnerhub-agent:latest|ghcr.io/eutelic/runnerhub-agent:$tag_esc|" \
   -e "s|ghcr.io/eutelic/runnerhub-bootstrap:latest|ghcr.io/eutelic/runnerhub-bootstrap:$tag_esc|" \
   -e "s|ghcr.io/eutelic/runnerhub-scaleset:latest|ghcr.io/eutelic/runnerhub-scaleset:$tag_esc|" \
+  -e "s|RUNNERHUB_GITHUB_OWNER: \${RUNNERHUB_GITHUB_OWNER:-}|RUNNERHUB_GITHUB_OWNER: $owner_value|" \
   "$template" > "$tmp"
 
 if grep -Eq 'CHANGE_ME|TRUENAS_HOST|/mnt/POOL/runnerhub' "$tmp"; then
@@ -186,6 +198,7 @@ grep -Fq "github-client-secret-path: &github-client-secret-path $github_client_s
 grep -Fq "github-app-id: &github-app-id $github_app_id" "$tmp" || fail 'GitHub App ID rewrite did not apply'
 grep -Fq "github-client-id: &github-client-id $github_client_id" "$tmp" || fail 'GitHub client ID rewrite did not apply'
 grep -Fq "github-app-slug: &github-app-slug $github_app_slug" "$tmp" || fail 'GitHub App slug rewrite did not apply'
+grep -Fq "RUNNERHUB_GITHUB_OWNER: $owner_value" "$tmp" || fail 'GitHub owner rewrite did not apply'
 grep -Fq "public-url: &public-url $public_url" "$tmp" || fail 'public URL rewrite did not apply'
 grep -Fq "published: \"$port\"" "$tmp" || fail 'dashboard port rewrite did not apply'
 grep -Fq "pool-isolation: &pool-isolation $isolation" "$tmp" || fail 'pool isolation rewrite did not apply'
@@ -220,4 +233,7 @@ if [[ -n "$output" ]]; then
   printf 'Prepared TrueNAS Compose: %s\n' "$output" >&2
 else
   cat "$tmp"
+fi
+if [[ -z "$github_owner" ]]; then
+  printf 'Note: no --github-owner given. If this RunnerHub has no owner yet, run this again with --github-owner YOUR_GITHUB_LOGIN; otherwise the first sign-in needs the admin key.\n' >&2
 fi

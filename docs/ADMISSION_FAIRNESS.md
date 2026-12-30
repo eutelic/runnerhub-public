@@ -36,6 +36,7 @@ demand. They do not earn a turn until upgraded.
   domains or resources outside that claim. The time threshold starts
   protecting the headroom. The worker can run once earlier claims and live
   reservations, including cleanup, release enough resources.
+  With CPU overcommit, load from outside RunnerHub can keep room held for a job that cannot start.
 - [Quarantined resources](HOST_HISTORY_MERGE.md) stay reserved even after
   other jobs finish. If that leaves too little room for an older job, it
   won't block smaller jobs on that machine. Once the quarantine clears,

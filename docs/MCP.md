@@ -65,6 +65,11 @@ client calls the API.
 | `runnerhub_deployer_status` | Read the standalone TrueNAS deployer URL, bootstrap status, outdated reasons, locally inferred capabilities, and recent deployment results when available. |
 | `runnerhub_live_queue` | Sample live GitHub Actions jobs, requested labels, matching pool candidates, and observed listener or capacity blockers. |
 
+If some sources fail, `runnerhub_overview` and `runnerhub_diagnose` still return
+the available data. Check `sources` for each failed check and when it ran.
+If every source fails, the tool returns an error with the runtime health
+check’s failure.
+
 By default the live queue covers all repository pools and the repositories
 allowed by shared organization pools. Pass `repository` to narrow it to one
 configured `owner/repo`. Follow `nextCursor` to cover the remaining repositories

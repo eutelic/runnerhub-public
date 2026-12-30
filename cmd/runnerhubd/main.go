@@ -739,8 +739,8 @@ func newGitHubBrowserAuth(clientID, clientSecret, slug, publicURL, dbPath, appDi
 		log.Fatal("GitHub browser auth requires RUNNERHUB_GITHUB_APP_CLIENT_ID (or legacy RUNNERHUB_GITHUB_APP_ISSUER), RUNNERHUB_GITHUB_CLIENT_SECRET, RUNNERHUB_GITHUB_APP_SLUG, and RUNNERHUB_PUBLIC_URL")
 	}
 	// A dashboard-created App's owner binding lives with its credentials, and
-	// its absence fails ownership closed; operator-configured Apps keep
-	// explicit first-sign-in ownership.
+	// its absence fails ownership closed; operator-configured Apps need the
+	// configured owner or an admin key instead.
 	bindingDir := ""
 	if dashboardApp {
 		bindingDir = appDir

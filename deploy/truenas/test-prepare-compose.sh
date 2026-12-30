@@ -29,8 +29,12 @@ bash "$prepare" \
   --github-app-id 42424242 \
   --github-client-id Iv1.test \
   --github-app-slug runnerhub-test \
+  --github-owner @octocat \
   --public-url http://truenas.local:8787 \
-  --output "$trusted"
+  --output "$trusted" 2>"$tmp/trusted.log"
+
+grep -Fxq '      RUNNERHUB_GITHUB_OWNER: "octocat"' "$trusted"
+if grep -Fq -- '--github-owner' "$tmp/trusted.log"; then exit 1; fi
 
 grep -Fq '/mnt/tank/runnerhub/data' "$trusted"
 grep -Fq '/mnt/tank/runnerhub/agent' "$trusted"
@@ -64,7 +68,11 @@ bash "$prepare" \
   --public-url http://truenas.local:8787 \
   --isolation container-trusted \
   --allow-privileged-workers true \
-  --output "$publisher"
+  --output "$publisher" 2>"$tmp/publisher.log"
+
+# Without the owner the YAML stays as it was, and the note says what to do.
+grep -Fxq '      RUNNERHUB_GITHUB_OWNER: ${RUNNERHUB_GITHUB_OWNER:-}' "$publisher"
+grep -Fq 'run this again with --github-owner YOUR_GITHUB_LOGIN' "$tmp/publisher.log"
 
 grep -Fq 'pool-isolation: &pool-isolation container-trusted' "$publisher"
 grep -Fq 'allow-privileged-workers: &allow-privileged-workers "true"' "$publisher"
@@ -151,6 +159,17 @@ if bash "$prepare" \
   --github-app-slug runnerhub-test \
   --public-url http://localhost:8787 >/dev/null 2>&1; then
   echo 'invalid GitHub App ID unexpectedly succeeded' >&2
+  exit 1
+fi
+
+if bash "$prepare" \
+  --root /mnt/tank/runnerhub \
+  --github-app-id 42424242 \
+  --github-client-id Iv1.test \
+  --github-app-slug runnerhub-test \
+  --github-owner me@example.com \
+  --public-url http://localhost:8787 >/dev/null 2>&1; then
+  echo 'invalid GitHub owner unexpectedly succeeded' >&2
   exit 1
 fi
 

@@ -29,7 +29,7 @@ function hostCPUOvercommitText(host){
   const accounting=host?.accounting;
   const percent=Number(accounting?.cpuOvercommitPercent||100);
   const own=Number(host?.cpuOvercommitPercent||100);
-  const busy=Number.isFinite(host?.cpuBusyPercent)?' · Machine CPU use: '+host.cpuBusyPercent+'%':'';
+  const busy=host?.state!=='offline'&&Number.isFinite(host?.cpuBusyPercent)?' · Machine CPU use: '+host.cpuBusyPercent+'%':'';
   if(percent<=100)return (own>100?' · CPU overcommit '+own/100+'× has no effect: another agent in this machine group is set to 1×':'')+busy;
   const state={
     active:'active',
@@ -352,10 +352,119 @@ async function inspectHostAgentUpdateOperation(button){
   }catch(e){message('Could not inspect host agent update: '+e.message,'error')}
   finally{button.disabled=false}
 }
+function canReleaseLostWorker(){
+  return auth.access?auth.access.role==='admin':auth.authenticated&&auth.role==='admin'&&!apiKey();
+}
+function lostWorkerCapacity(entries){
+  // Match scheduler.EffectiveWorkerResources for these entries only. The
+  // host accounting totals also include live workers and other agents.
+  let cpu=0,ram=0,disk=0,gpus=0;
+  for(const {providerId,isolation,aggregateResources,resources:r={}} of entries){
+    const copies=providerId==='docker'&&isolation==='container-dind'&&!aggregateResources?2:1;
+    const tmpfs=isolation==='container-trusted'&&['docker','truenas'].includes(providerId);
+    cpu+=copies*(r.cpuMillis||0);
+    ram+=copies*(r.memoryBytes||0);
+    if(!tmpfs)disk+=r.diskBytes||0;
+    gpus+=r.gpus||0;
+  }
+  return [cpu&&cpuCores(cpu)+(cpu===1000?' core':' cores'),ram&&gib(ram)+' GiB RAM',
+    disk&&gib(disk)+' GiB disk',gpus&&gpus+(gpus===1?' GPU':' GPUs')].filter(Boolean).join(' · ');
+}
+function lostWorkerNote(host){
+  const entries=host.pendingLostCleanup;
+  if(!entries?.length)return '';
+  const archived=String(host.state).toLowerCase()==='archived';
+  const admin=!archived&&canReleaseLostWorker();
+  const title=archived?'Lost worker history · No capacity held':
+    'Capacity held for '+entries.length+' lost worker'+(entries.length===1?'':'s');
+  const next=admin?'A worker may still be running its job. Look for each container or VM on the machine, and release its capacity only when it is gone.':
+    'Ask an administrator to check the machine and release capacity for workers that are gone.';
+  const list=entries.length>3?'<ul class="table-wrap" tabindex="0" aria-label="Lost workers">':'<ul>';
+  return '<div class="host-identity-note host-lost"><strong>'+title+'</strong>'+
+    (archived?'':'<div>'+esc(lostWorkerCapacity(entries))+'</div>'+next)+
+    list+entries.map(entry=>'<li><div>Worker <code>'+esc(entry.workerId)+'</code> · '+esc(entry.providerId||'Unknown provider')+
+      '<div>ID on the machine: <code>'+esc(entry.providerHandle||'not recorded')+'</code></div>'+
+      'Lost '+esc(fmtTime(entry.lostAt))+'</div>'+
+      (admin?'<button type="button" class="secondary compact" data-host-release="'+esc(host.id)+'" data-worker-id="'+
+        esc(entry.workerId)+'" aria-label="Release capacity for worker '+esc(entry.workerId)+'">Release</button>':'')+
+      '</li>').join('')+'</ul></div>';
+}
+
+function reviewLostWorker(button){
+  const {hostRelease:id,workerId}=button.dataset;
+  const host=snapshot.hosts?.find(h=>h.id===id);
+  const entry=host?.pendingLostCleanup?.find(e=>e.workerId===workerId);
+  if(!entry||host.state==='archived'||!canReleaseLostWorker()){
+    return message('This reservation is no longer available to release. Refresh the host list.','error');
+  }
+  if(document.getElementById('lost-release-submit').disabled){
+    return message('Another release is still in progress. Wait for its result, then try again.','error');
+  }
+  const dialog=document.getElementById('lost-release');
+  // Keep the exact identity reviewed here even if a poll replaces the card.
+  const {providerId='',providerHandle=''}=entry;
+  Object.assign(dialog.dataset,{id,workerId,providerId,providerHandle});
+  document.getElementById('lost-release-target').textContent=(host.name&&host.name!==id?host.name+' ('+id+')':id)+' · Worker '+workerId+
+    ' · '+(providerId||'Unknown provider')+' · ID on the machine: '+(providerHandle||'not recorded');
+  document.getElementById('lost-release-note').value='';
+  document.getElementById('lost-release-verified').checked=false;
+  document.getElementById('lost-release-error').textContent='';
+  dialog.showModal();
+}
+
+// The dialog is modal: the page behind it cannot be used until it closes.
+function lostReleaseError(status,open=true){
+  const refreshHosts=(open?'Close this window, then refresh':'Refresh')+' the host list';
+  if(status===401)return 'Your session ended. Sign in again to release capacity.';
+  if(status===403)return 'Only an administrator can release capacity. Check your access.';
+  if(status===400)return 'The cleanup note was refused. Enter a short description of what you checked.';
+  if(status===404||status===409)return 'The host or reservation has changed. '+refreshHosts+' and check the worker again.';
+  if(status===501)return 'This storage backend cannot record a release. Ask the administrator to check the storage configuration.';
+  return 'RunnerHub could not confirm the release. '+refreshHosts+' before trying again.';
+}
+async function releaseLostWorker(event){
+  event.preventDefault();
+  const dialog=document.getElementById('lost-release');
+  const submit=document.getElementById('lost-release-submit');
+  if(!dialog.open||submit.disabled)return;
+  const error=document.getElementById('lost-release-error');
+  const note=document.getElementById('lost-release-note').value.trim();
+  if(!canReleaseLostWorker()){error.textContent=lostReleaseError(403);return}
+  if(!note){error.textContent='Describe what you checked or removed.';return}
+  if(new TextEncoder().encode(note).length>500){error.textContent='The cleanup note is too long. Shorten it and try again.';return}
+  if(!document.getElementById('lost-release-verified').checked){
+    error.textContent='Confirm that the worker is gone before releasing capacity.';return;
+  }
+  const {id,workerId,providerId,providerHandle}=dialog.dataset;
+  const cancel=document.getElementById('lost-release-cancel');
+  // Escape or browser Back can close the dialog before the answer arrives.
+  const fail=status=>{
+    if(dialog.open){error.textContent=lostReleaseError(status);submit.focus()}
+    else message('Worker '+workerId+': '+lostReleaseError(status,false),'error');
+  };
+  let failed=null;
+  error.textContent='';
+  submit.disabled=cancel.disabled=true;
+  submit.textContent='Releasing…';
+  try{
+    const result=await j('/api/v1/hosts/'+encodeURIComponent(id)+'/lost-cleanup/'+encodeURIComponent(workerId)+'/resolve',{
+      method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({providerId,providerHandle,note}),timeoutMs:15000});
+    if(result?.resolved?.workerId!==workerId)failed={};
+  }catch(e){failed=e}
+  finally{submit.disabled=cancel.disabled=false;submit.textContent='Release capacity'}
+  if(failed)return fail(failed.status);
+  const open=dialog.open;
+  dialog.close();
+  message('Released the capacity held for worker '+workerId+'.','success');
+  // The Release button disappears; move to the result, which can be far above it.
+  if(open){els.msg.tabIndex=-1;els.msg.focus()}
+  await refresh(true);
+}
+
 function renderHosts(hosts,workers=[],poolByID=new Map()){
   renderMachineDuplicateWarning(hosts);
-  // Leave edits and the caret alone during background refresh.
-  if(isEditableFocus(els.hosts))return;
+  // Keep edits, the caret and the dialog's return focus during a poll.
+  if(isEditableFocus(els.hosts)||document.getElementById('lost-release')?.open)return;
   if(!Array.isArray(hosts)||!hosts.length){els.hosts.innerHTML='<span class="muted">No hosts enrolled.</span>';return}
   const previousOpen=new Set([...els.hosts.querySelectorAll('details[data-host-settings]')]
     .filter(el=>el.open).map(el=>el.dataset.hostSettings));
@@ -470,7 +579,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
         'Do not do this for separate machines: RunnerHub would then use only one machine\'s capacity. To hide this note for separate machines, give each its own Machine group.</div>'
       : '';
     const offlineNote=state==='offline'&&h.sleepState!=='sleeping'
-      ? '<div class="host-identity-note">Offline cause is not confirmed by heartbeat data. Check agent logs or use Repair / re-enroll.</div>'
+      ? '<div class="host-identity-note">This agent is not reporting. RunnerHub will wait for it to reconnect before sending it new jobs. Check that the agent is running.</div>'
       : '';
     const activeUpdate=hostUpdateOperations.get(h.id);
     const forceButton=activeUpdate?.state==='draining'
@@ -511,8 +620,8 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       hostWakeButton(h)+
       (state==='archived'?'':'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':scheduling-toggle" data-host-scheduling-toggle="'+esc(h.id)+'" data-host-scheduling-disabled="'+(h.schedulingDisabled?'false':'true')+'">'+(h.schedulingDisabled?'Enable host':'Disable host')+'</button>')+
       (state==='archived'?'':'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':recover" data-host-recover="'+esc(h.id)+'">Repair / re-enroll</button>')+
-      (state==='offline'?'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':archive" data-host-archive="'+esc(h.id)+'">Archive old host</button>':'')+
-      (state==='offline'&&mergeTargets.length?'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':merge" data-host-archive="'+esc(h.id)+'" data-host-merge="true">Merge into active host</button>':'')+
+      (state==='offline'&&!h.heartbeatStale?'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':archive" data-host-archive="'+esc(h.id)+'">Archive old host</button>':'')+
+      (state==='offline'&&!h.heartbeatStale&&mergeTargets.length?'<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':merge" data-host-archive="'+esc(h.id)+'" data-host-merge="true">Merge into active host</button>':'')+
       (state==='online'&&String(h.provider||'').toLowerCase()==='docker'
        ? '<button type="button" class="secondary compact" data-focus-key="host:'+esc(h.id)+':android" data-host-android="'+esc(h.id)+'">Set up KVM</button>' : '')+'</div>'+
       '<div class="host-meta">Provider: '+esc(h.provider||'unknown')+' · Last seen: '+esc(!isZeroTime(h.lastSeenAt)?fmtAge(h.lastSeenAt)+' ago':'unknown')+
@@ -522,6 +631,7 @@ function renderHosts(hosts,workers=[],poolByID=new Map()){
       (h.placementDomainId?'<div class="host-identity-note">Machine group <code>'+esc(h.placementDomainId)+'</code>; reservations shown here include every agent in that group.</div>':'')+
       '<div class="host-meta">Workers: '+(used?.busy??'unknown')+' busy / '+(used?.active??'unknown')+' active · Agent revision: '+
       '<code title="'+esc(version)+'">'+esc(version?version.slice(0,8):'unknown')+'</code></div>'+
+      lostWorkerNote(h)+
       (h.schedulingDisabled&&state!=='archived'?'<div class="host-identity-note">New runners will not be assigned here. Existing running workers are not stopped.</div>':'')+
       (state==='archived'?'':hostAvailabilityNote(h)+hostNetworkNote(h)+hostWakeNote(h)+hostSleepNote(h))+
       (managedNote&&state!=='archived'?'<div class="host-identity-note">'+esc(managedNote)+'</div>':'')+

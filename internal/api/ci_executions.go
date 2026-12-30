@@ -29,7 +29,7 @@ func (s *Service) ciExecutions(w http.ResponseWriter, r *http.Request) {
 	repository := strings.ToLower(strings.TrimSpace(r.PathValue("owner")) + "/" + strings.TrimSpace(r.PathValue("repo")))
 	now := time.Now().UTC()
 	start := now.Add(-window)
-	workers, err := s.listWorkersForWindow(r.Context(), start.Add(-workerWindowSkewMargin))
+	workers, err := s.listWorkersForReport(r.Context(), start.Add(-workerWindowSkewMargin))
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return

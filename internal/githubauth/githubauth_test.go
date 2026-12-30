@@ -61,7 +61,7 @@ func TestSessionAuthenticationRequiresCSRFForMutation(t *testing.T) {
 
 func TestClaimOwnerPersistsSingleGitHubOwner(t *testing.T) {
 	dir := t.TempDir()
-	m, err := New(Config{ClientID: "Iv1.test", ClientSecret: "secret", AppSlug: "runnerhub-test", PublicURL: "http://runnerhub.local:8787", StateDir: dir})
+	m, err := New(Config{ClientID: "Iv1.test", ClientSecret: "secret", AppSlug: "runnerhub-test", PublicURL: "http://runnerhub.local:8787", StateDir: dir, Owner: "octouser"})
 	if err != nil {
 		t.Fatal(err)
 	}

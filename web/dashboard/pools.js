@@ -165,7 +165,7 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
     const listener=listenerStatus?.state||'unknown';
     const runtime=runtimes.get(p.id)?.state||'unknown';
     const label=p.scaleSetName||'runnerhub';
-    const confirmed=poolHostBlocker(r?.capacity);
+    const confirmed=r?.hostsNotReporting?'Keep current settings. Check the agents under Hosts.':poolHostBlocker(r?.capacity);
     const mismatch=(workers||[]).filter(w=>w.poolId===p.id)
       .map(w=>staleGitHubWorkerDetail(w,progressByWorker.get(w.id))).find(Boolean);
     const poolBusy=poolConcurrencyBlocker(p,workers,r?.capacity||runtimes.get(p.id));
@@ -197,7 +197,7 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
       '<td class="pool-warm">'+poolWarmSettings(p,r)+'</td>'+
       '<td>'+poolAdmissionWeight(p,r)+'</td>'+
       '<td>'+esc(poolRecentQueueText(r?.latencies?.recentQueue))+'</td>'+
-      '<td>'+esc(bottleneckLabel(r?.capacity?.bottleneck))+'</td>'+
+      '<td>'+esc(r?.hostsNotReporting?'Hosts not reporting':bottleneckLabel(r?.capacity?.bottleneck))+'</td>'+
       '<td class="pool-diagnosis'+(blocker?' has-blocker':'')+'">'+diagnosis+routing+forkText+'</td></tr>';
   }).join('');
   const summary=(pools||[]).length
@@ -219,12 +219,12 @@ function renderPools(pools,statuses,runtimeHealth,recommendationByPool,hosts=[],
     ['CPU reserved',x=>reservedCPU(recommendationByPool.get(x.id)?.capacity)],
     ['RAM reserved',x=>reservedRAM(recommendationByPool.get(x.id)?.capacity)],
     ['Observed peak',x=>observedText(recommendationByPool.get(x.id))],
-    ['Suggested size',x=>sizingText(recommendationByPool.get(x.id))],
+    ['Suggested size',x=>{const r=recommendationByPool.get(x.id);return r?.hostsNotReporting?'No change':sizingText(r)}],
     ['Learning',x=>learningText(recommendationByPool.get(x.id))],
     ['Auto-size',x=>x.autoTuneResources?'on':'off'],
     ['Can fit',x=>{const n=recommendationByPool.get(x.id)?.capacity?.additionalWorkers;return Number.isFinite(n)?'+'+n:'—'}],
     ['Reason',x=>recommendationByPool.get(x.id)?.capacity?.reason||'—'],
-    ['Recommend',x=>recommendationByPool.get(x.id)?.recommended??'—']
+    ['Recommend',x=>{const r=recommendationByPool.get(x.id);return r?.hostsNotReporting?'Keep '+r.current:r?.recommended??'—'}]
   ])+'</details>';
   renderPreservingTableScroll(els.pools,summary+advanced);
 }

@@ -17,6 +17,7 @@ github:
   app_id: 123456789
   client_id: Iv1.catalog-ci
   app_slug: runnerhub-catalog-ci
+  owner: catalog-ci
   client_secret: catalog-ci-client-secret
   # Generated solely for catalog CI. This key has never been registered with
   # GitHub and is intentionally public test material, not a credential.

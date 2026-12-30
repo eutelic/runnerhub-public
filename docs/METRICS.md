@@ -93,8 +93,12 @@ choose may themselves contain a repository name.
 - A job that never starts adds nothing to `queue_delay_seconds`. Alert on
   `pool_waiting_seconds` to catch it. Demand is reported by the listener, so it
   reads 0 when the listener is down; alert on `listener_state` too.
+- After a minute without a heartbeat, an online agent appears offline in
+  `host_state`. Its last capacity reading no longer counts. Worker reservations
+  remain until released.
 - Agents that share a machine have the same `domain` label and report the same
-  reservations. Count each domain once:
+  capacity and reservations. If no agent can supply capacity, the group reports
+  zero capacity. Count each domain once:
   `sum(max by (domain) (runnerhub_host_reserved_cpu_cores))`.
 
 ## Dashboard and alert rules

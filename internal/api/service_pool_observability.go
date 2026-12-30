@@ -206,6 +206,17 @@ func summarizePoolLatenciesAt(poolID string, workers []core.Worker, metrics *tel
 		RecentQueue: summarizeRecentPoolQueue(poolID, workers, now),
 	}
 }
+
+const hostsNotReporting = "No matching hosts are reporting. Keep the current settings and check the agents under Compute → Hosts."
+
+func sizingForDisplay(p core.RunnerPool, workers []core.Worker, hosts []core.Host, silent bool) telemetry.ResourceRecommendation {
+	rec := cappedResourceRecommendation(p, workers, hosts)
+	if silent {
+		rec.Ready, rec.Recommended, rec.Reason = false, p.Resources, hostsNotReporting
+	}
+	return rec
+}
+
 func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host, workers, sizing []core.Worker, now time.Time) map[string]any {
 	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	capacity := scheduler.SummarizeCapacity(p, hosts, workers)
@@ -229,9 +240,15 @@ func (s *Service) computePoolRecommendation(p core.RunnerPool, hosts []core.Host
 	if recommended < capacity.ActiveWorkers {
 		recommended = capacity.ActiveWorkers
 	}
+	silent := scheduler.PoolHostsNotReporting(hosts, p, now)
+	if silent {
+		capacity.Reason = hostsNotReporting
+		recommended = p.MaxConcurrency
+	}
 	return map[string]any{
-		"current": p.MaxConcurrency, "recommended": recommended, "averageQueue": avgQueue.String(), "utilization": util,
-		"latencies": latencies, "capacity": capacity, "resourceSizing": cappedResourceRecommendation(p, sizing, hosts), "autoTuneResources": p.AutoTuneResources,
+		"hostsNotReporting": silent,
+		"current":           p.MaxConcurrency, "recommended": recommended, "averageQueue": avgQueue.String(), "utilization": util,
+		"latencies": latencies, "capacity": capacity, "resourceSizing": sizingForDisplay(p, sizing, hosts, silent), "autoTuneResources": p.AutoTuneResources,
 	}
 }
 func (s *Service) poolRecommendation(w http.ResponseWriter, r *http.Request) {

@@ -90,7 +90,7 @@ var knownAgentReasons = func() map[string]bool {
 	for _, reason := range []string{
 		// The control plane.
 		core.HostLostReason, core.NativeRunnerUnverifiedReason, core.MicroVMUnverifiedReason,
-		store.UndeliveredCreateReason, admissionAbandonedReason, providerExitedBeforeRunnable, providerDisappearedBeforeCleanup,
+		store.UndeliveredCreateReason, admissionAbandonedReason, providerExitedBeforeRunnable, providerDisappearedBeforeCleanup, memoryKillBeforeRunnerFinished,
 		"exact GitHub runner registration disappeared",
 		"provisioning timed out before provider handle was recorded",
 		"durable command payload could not be decrypted",

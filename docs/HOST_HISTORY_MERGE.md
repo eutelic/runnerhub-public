@@ -136,9 +136,13 @@ deletes. The reconciler moves them into quarantine as entries become available.
 
 ### Find quarantined workers
 
-`GET /api/v1/hosts` lists them under `pendingLostCleanup` for each host, with
-the worker, provider, handle, resources and time. The dashboard doesn't show
-them. This prints one line per entry:
+Open **Compute → Hosts**. On each affected host card, **Capacity held**
+shows how much CPU, memory, disk and GPU capacity is reserved for lost
+workers. Each entry shows the worker, provider, container or VM handle
+if known, and when the worker was lost. Archived hosts show history only.
+
+The API lists the same entries under `pendingLostCleanup` for each host.
+To print one line per entry, run
 
 ```bash
 curl -fsS -H "Authorization: Bearer $RUNNERHUB_API_KEY" "$RUNNERHUB_URL/api/v1/hosts" |
@@ -163,8 +167,18 @@ including a Docker-in-Docker sidecar, and then resolve each entry.
 
 ### Resolve a reservation
 
-Verify the resource's identity on the physical machine and remove it if it
-still exists. An administrator can then call
+Check the worker on the machine first. A handle can now belong to something
+else. Wait for any job to finish and remove only the worker's own resources.
+
+In **Compute → Hosts**, an administrator can then select **Release** next
+to that worker. Enter a note for the audit log, confirm that the worker and
+its resources are gone and select **Release capacity**. This lets new jobs
+use the space. It does not stop or delete anything on the host.
+
+The dashboard flow was tested with simulated hosts and API responses,
+without live GitHub jobs or hardware.
+
+To do the same through the API, an administrator can call
 `POST /api/v1/hosts/{id}/lost-cleanup/{workerId}/resolve` with a cleanup note.
 
 ```json

@@ -22,11 +22,11 @@ function renderOnboardingChecklist(hosts,pools,statuses,installations,repos){
   if(!container)return;
   const allHosts=(Array.isArray(hosts)?hosts:[]).filter(h=>String(h.state||'').toLowerCase()!=='archived');
   const allPools=Array.isArray(pools)?pools:[];
-  const connected=allPools.filter(p=>Number(p.githubInstallationId)>0&&isStandardPool(p));
+  const connected=allPools.filter(p=>!p.scaleSetDisabled&&Number(p.githubInstallationId)>0&&isStandardPool(p));
   const readyIDs=new Set((statuses||[]).filter(x=>x.state==='ready').map(x=>x.poolId));
   const online=allHosts.filter(h=>String(h.state||'').toLowerCase()==='online').length;
   const installationsCount=(installations||[]).length;
-  const privateRepos=(repos||[]).filter(r=>r.private).length;
+  const privateRepos=(repos||[]).filter(canConnectRepository).length;
   const checks=[
     {ok:auth.authenticated,title:'Signed in with GitHub',help:auth.authenticated?'Authenticated session active':'Use Sign in with GitHub',href:'#repositories-section'},
     {ok:installationsCount>0,title:'GitHub App installed',help:installationsCount+' account installation(s)',href:'/auth/github/install'},
@@ -72,8 +72,8 @@ function populatePreflightRepositories(repos,pools){
     const connected=new Set((Array.isArray(pools)?pools:[])
       .filter(p=>p?.scope?.kind==='repository'&&Number(p.githubInstallationId)>0&&isStandardPool(p))
       .map(p=>(p.scope.owner+'/'+p.scope.repository).toLowerCase()));
-    const preferred=repos.find(r=>r?.private&&!connected.has(String(r.fullName||'').toLowerCase()))
-      ||repos.find(r=>r?.private)||repos[0];
+    const preferred=repos.find(r=>canConnectRepository(r)&&!connected.has(String(r.fullName||'').toLowerCase()))
+      ||repos.find(canConnectRepository)||repos.find(r=>!r?.archived);
     if(preferred?.fullName)input.value=preferred.fullName;
   }
 }

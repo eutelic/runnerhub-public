@@ -558,7 +558,7 @@ test('installed, suspended, hidden and denied installations use only the reporte
 test('pickup gives a next step for scheduler and listener evidence without guessing assignment',()=>{
   const check=(health,status=listener(),job={})=>diagnoseQueuedJob({status:'queued',labels:['runnerhub'],...job},
     'eutelic/runnerhub',[pool()],[status],[healthy(health)]);
-  for(const [hostBlocker,step] of [['runner-start-retry',/failing to start/],['draining',/resume/],['offline',/is offline.*agent/],['no-hosts',/Add one/],['sleeping',/asleep.*wake it/],['scheduled',/schedule or in a maintenance window/],['disabled',/Enable it/],['cleanup-full',/Find quarantined workers/],['runner-refused',/too old.*Update/],['incompatible',/host requirements/],['too-large',/even when empty/],['full',/Wait for resources/],['lost-worker',/check the machine before releasing/]]){
+  for(const [hostBlocker,step] of [['runner-start-retry',/failing to start/],['draining',/resume/],['offline',/is offline.*agent/],['no-hosts',/Add one/],['sleeping',/asleep.*wake it/],['scheduled',/schedule or in a maintenance window/],['disabled',/Enable it/],['cleanup-full',/host card.*Compute → Hosts.*administrator.*check/],['runner-refused',/too old.*Update/],['incompatible',/host requirements/],['too-large',/even when empty/],['full',/Wait for resources/],['lost-worker',/host card.*Compute → Hosts.*administrator.*check/]]){
     assert.match(check({onlineHosts:0,healthy:false,hostBlocker}).detail,step);
   }
   // A dead host keeps its workers on record until they count as lost.

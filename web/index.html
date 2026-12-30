@@ -113,6 +113,22 @@
           </select>
         </label>
         <div id="hosts"><div class="empty">Loading hosts…</div></div>
+        <dialog id="lost-release" aria-labelledby="lost-release-title" aria-describedby="lost-release-target lost-release-warning">
+          <form id="lost-release-form" method="dialog">
+            <h3 id="lost-release-title">Release capacity for this worker?</h3>
+            <div id="lost-release-target"></div>
+            <div id="lost-release-warning">New jobs can use this capacity right away. RunnerHub won’t stop or delete anything on the machine.</div>
+            <label>Cleanup note for the audit log
+              <textarea id="lost-release-note" required maxlength="500" rows="3" placeholder="What did you check or remove?"></textarea>
+            </label>
+            <label class="lost-release-check"><input id="lost-release-verified" type="checkbox" required>I checked the machine and verified that this worker and its resources are gone.</label>
+            <div id="lost-release-error" role="alert" class="error"></div>
+            <div class="actions">
+              <button id="lost-release-cancel" class="secondary" type="button">Cancel</button>
+              <button id="lost-release-submit" type="submit">Release capacity</button>
+            </div>
+          </form>
+        </dialog>
         <div id="machine-bootstrap-status" class="machine-bootstrap-status" role="status" aria-live="polite"></div>
         <details class="host-operations"><summary>Recent enrollment operations</summary>
           <div id="machine-operations" class="machine-operations" aria-live="off"></div>

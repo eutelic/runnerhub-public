@@ -120,6 +120,18 @@ type Service struct {
 
 func (s *Service) Handler() http.Handler {
 	m := http.NewServeMux()
+	s.registerRoutes(m)
+	h := securityHeaders(m)
+	if s.Auth != nil {
+		h = s.Auth.Middleware(h)
+	}
+	return h
+}
+
+func (s *Service) registerRoutes(m interface {
+	Handle(string, http.Handler)
+	HandleFunc(string, func(http.ResponseWriter, *http.Request))
+}) {
 	m.HandleFunc("GET /api/v1/mcp/pair/status", s.mcpPairStatus)
 	m.HandleFunc("POST /api/v1/mcp/pair/request", s.mcpPairRequest)
 	m.HandleFunc("POST /api/v1/mcp/worker-approvals", s.mcpWorkerApprovalCreate)
@@ -262,9 +274,4 @@ func (s *Service) Handler() http.Handler {
 	if s.Static != nil {
 		m.Handle("/", s.Static)
 	}
-	h := securityHeaders(m)
-	if s.Auth != nil {
-		h = s.Auth.Middleware(h)
-	}
-	return h
 }

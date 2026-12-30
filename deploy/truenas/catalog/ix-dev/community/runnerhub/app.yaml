@@ -1,4 +1,4 @@
-app_version: v0.1.1
+app_version: v0.1.2
 capabilities:
 - description: Runnerhub Agent, Runnerhub Control, Runnerhub Scaleset are able to
     change file ownership arbitrarily

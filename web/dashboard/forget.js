@@ -52,6 +52,8 @@ function restorePage(){
 
 function forgetPage(){
   pageEpoch++;
+  const release=document.getElementById('lost-release');
+  if(release?.open)release.close();
   pageHasData=false;
   lastRepoRenderArgs=lastOnboardingChecklistArgs=null;
   organizationPoolInstallations=[];

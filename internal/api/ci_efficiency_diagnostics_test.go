@@ -327,7 +327,7 @@ func TestCIEfficiencyRightsizingUsesPoolRecommenderHistory(t *testing.T) {
 	}
 	defer st.Close()
 	now := time.Now().UTC()
-	pool := core.RunnerPool{ID: "pool", ScaleSetName: "runnerhub", Resources: core.Resources{CPUMillis: 8000, MemoryBytes: 8 << 30}}
+	pool := core.RunnerPool{ID: "pool", ScaleSetName: "runnerhub", Isolation: core.IsolationContainerTrusted, Resources: core.Resources{CPUMillis: 8000, MemoryBytes: 8 << 30}}
 	if err := st.UpsertPool(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
@@ -380,6 +380,20 @@ func TestCIEfficiencyRightsizingUsesPoolRecommenderHistory(t *testing.T) {
 	}
 	if got.Rightsizing[0].Jobs != 1 || got.Rightsizing[0].ReleasableAllocation == nil {
 		t.Fatalf("repository usage must stay windowed: %+v", got.Rightsizing[0])
+	}
+
+	if err := st.UpsertHost(ctx, core.Host{ID: "old", Provider: "docker", State: core.HostOnline, LastSeenAt: now.Add(-time.Minute), Capacity: core.Resources{CPUMillis: 500, MemoryBytes: 8 << 30}}); err != nil {
+		t.Fatal(err)
+	}
+	rr = httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/v1/repositories/eutelic/runnerhub/ci-efficiency?window=7d", nil))
+	var silent ciEfficiencyResponse
+	if err := json.NewDecoder(rr.Body).Decode(&silent); err != nil || len(silent.Rightsizing) != 1 {
+		t.Fatalf("missing rightsizing for silent host: %v", err)
+	}
+	rec = silent.Rightsizing[0].Recommendation
+	if rec.Ready || rec.Reason != hostsNotReporting || rec.Recommended != pool.Resources || silent.Rightsizing[0].ReleasableAllocation != nil {
+		t.Fatalf("should retain current size: %+v", rec)
 	}
 }
 

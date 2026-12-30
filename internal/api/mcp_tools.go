@@ -314,27 +314,25 @@ type mcpHostDiagnosticsResponse struct {
 
 func (s *Service) mcpHostDiagnostics(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("id")
-	host, err := s.Store.GetHost(r.Context(), hostID)
-	if errors.Is(err, store.ErrNotFound) {
-		problem(w, http.StatusNotFound, errors.New("host not found"))
-		return
-	}
-	if err != nil {
-		problem(w, http.StatusInternalServerError, errors.New("could not read host"))
-		return
-	}
 	hosts, workers, err := s.Store.PlacementSnapshot(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("could not read host capacity"))
 		return
 	}
+	now := time.Now().UTC()
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
+	index := slices.IndexFunc(hosts, func(h core.Host) bool { return h.ID == hostID })
+	if index < 0 {
+		problem(w, http.StatusNotFound, errors.New("host not found"))
+		return
+	}
+	host := hosts[index]
 	pools, err := s.Store.ListPools(r.Context())
 	if err != nil {
 		problem(w, http.StatusInternalServerError, errors.New("could not read pool configuration"))
 		return
 	}
 	accounting := scheduler.SummarizeHosts(hosts, workers)[hostID]
-	now := time.Now().UTC()
 	fit := make([]mcpHostPoolFit, 0, len(pools))
 	for _, pool := range pools {
 		reason := ""
@@ -476,6 +474,7 @@ func (s *Service) mcpValidatePool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	applyRunnerRefusal(pool, refusals, &health, nil, now)
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	accounting := scheduler.SummarizeHosts(hosts, workers)
 	compatibility := make([]mcpPoolHostValidation, 0, len(hosts))
 	for _, host := range hosts {

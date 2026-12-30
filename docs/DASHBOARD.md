@@ -87,9 +87,20 @@ Avoidable runner time counts only work the analyzer can prove was unnecessary.
 "Connect all" (`repositories.js`) connects a standard repository pool for each
 installed private repository that lacks one, after one confirmation that lists
 them. It shares `planOnboarding` and the request loop with bulk onboarding.
-Public repositories, repositories already served by a repository pool or an
+Public and archived repositories, repositories already served by a repository pool or an
 enabled non-privileged organization pool, and hidden accounts are left out and
 counted. The panel stays hidden until the pool list has loaded.
+An archived repository's card says so. Setup skips archived repositories and
+the dashboard hides their test workflow links. GitHub's list leaves out
+repositories that the App or your GitHub account cannot reach. If such a
+repository has an enabled pool, a card built from the pool explains that
+(`unreachableRepositories`). It warns only while the pool's listener is not
+ready, because a ready listener means that only your account lacks access. Existing pools stay configured.
+
+"Connect all" skips disabled standard runners. To turn one back on with its
+saved settings, choose **Enable runner** on the private repository's card.
+If a shared organization pool already serves the repository, the card shows
+the shared pool instead.
 
 Right after setup, the repositories picked on GitHub connect without that click
 (`connectPickedRepositories`). Saving the App writes a one-time permission,
@@ -100,7 +111,8 @@ owner's GitHub session may call it. It returns nothing after an hour, once any
 pool exists, when the App covers all repositories, or for more than 25.
 
 The panel then follows each new repository: listener starting, ready for jobs,
-first job passed (`findFirstJobs`).
+first job passed (`findFirstJobs`). The panel clears that progress when the
+repository disappears or its pool is disabled, removed or replaced.
 
 "Add test workflow" is a link to GitHub's new-file page on the repository's
 default branch, prefilled with the same `smokeWorkflow` text as "Copy smoke
@@ -201,6 +213,17 @@ always physical; `effectiveCpuMillis` is the CPU that placement may reserve now.
 `capacityHostIds` lists the agents whose heartbeats supplied `capacity`, and `domainSource`
 is `configured` for a set placement domain or `host` when a host is its own domain. Archived
 identities resolve to their merged host for retained cleanup reservations.
+
+After a minute without a heartbeat, **Compute → Hosts** shows an online agent
+as offline. The card and MCP diagnostics use the same capacity as placement.
+A silent agent contributes no capacity. Its workers still reserve resources.
+The API sets `heartbeatStale` while the stored host is still online, so the
+dashboard waits to offer archive and merge actions.
+
+If no matching agent is reporting, the pool keeps its concurrency and CPU/RAM
+settings. Pool recommendations set `hostsNotReporting`, CI efficiency withholds
+sizing advice, and skipped auto-tuning records the reason. Check that the
+agents are running. Advice resumes automatically when they report again.
 
 `GET /api/v1/workers` adds `reservedResources` computed by the scheduler. This
 uses actual provider/isolation and aggregate capability, and retains reservations

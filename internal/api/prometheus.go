@@ -241,8 +241,9 @@ func (s *Service) writeListenerMetrics(p *prometheusText, pools []core.RunnerPoo
 }
 
 func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worker, now time.Time) {
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	accounting := scheduler.SummarizeHosts(hosts, workers)
-	hosts = slices.DeleteFunc(slices.Clone(hosts), func(h core.Host) bool { return h.State == core.HostArchived })
+	hosts = slices.DeleteFunc(hosts, func(h core.Host) bool { return h.State == core.HostArchived })
 	p.family("runnerhub_host_state", "gauge", "1 for the current state of each host.")
 	for _, h := range hosts {
 		for _, state := range []core.HostState{core.HostEnrolling, core.HostOnline, core.HostDraining, core.HostOffline, core.HostError} {
@@ -273,9 +274,9 @@ func writeHostMetrics(p *prometheusText, hosts []core.Host, workers []core.Worke
 		// Hosts in one placement domain are the same machine and report the
 		// same reservations; the domain label lets queries count them once.
 		capacity, reserved := "runnerhub_host_capacity_"+resource.name, "runnerhub_host_reserved_"+resource.name
-		p.family(capacity, "gauge", resource.help+" the host offers to workers.")
+		p.family(capacity, "gauge", resource.help+" offered to workers in the host's placement domain.")
 		for _, h := range hosts {
-			p.sample(capacity, resource.value(h.Capacity), "host_id", h.ID, "host", h.Name, "domain", accounting[h.ID].Domain)
+			p.sample(capacity, resource.value(accounting[h.ID].Capacity), "host_id", h.ID, "host", h.Name, "domain", accounting[h.ID].Domain)
 		}
 		p.family(reserved, "gauge", resource.help+" reserved in the host's placement domain, including pending cleanup.")
 		for _, h := range hosts {

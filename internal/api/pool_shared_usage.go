@@ -77,7 +77,7 @@ func (s *Service) organizationPoolUsage(w http.ResponseWriter, r *http.Request) 
 		problem(w, http.StatusInternalServerError, err)
 		return
 	}
-	workers, err := s.listWorkersForWindow(r.Context(), now.Add(-sharedUsageHistory-workerWindowSkewMargin))
+	workers, err := s.listWorkersForReport(r.Context(), now.Add(-sharedUsageHistory-workerWindowSkewMargin))
 	if err != nil {
 		problem(w, http.StatusInternalServerError, err)
 		return

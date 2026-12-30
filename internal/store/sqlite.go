@@ -21,7 +21,8 @@ import (
 )
 
 type SQLite struct {
-	db *sql.DB
+	db      *sql.DB
+	reports *sql.DB
 	// Now is the clock for host availability schedules; nil means time.Now.
 	Now func() time.Time
 }
@@ -118,9 +119,32 @@ func OpenSQLite(path string) (*SQLite, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// Keep long history scans off the connection that admits jobs and saves
+	// heartbeats. WAL readers see a committed snapshot while writes continue.
+	// Temporary and in-memory databases need the original connection.
+	var mode string
+	if err := db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	s.reports = db
+	if mode == "wal" {
+		s.reports, err = sql.Open("sqlite", connectionSettings(path)+"&_pragma=query_only(1)")
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		s.reports.SetMaxOpenConns(1)
+	}
 	return s, nil
 }
-func (s *SQLite) Close() error { return s.db.Close() }
+func (s *SQLite) Close() error {
+	if s.reports != s.db {
+		return errors.Join(s.reports.Close(), s.db.Close())
+	}
+	return s.db.Close()
+}
+
 func (s *SQLite) migrate(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS hosts(id TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL);
@@ -482,6 +506,15 @@ func windowCutoff(cutoff time.Time) string {
 // deleted workers with updated_at >= cutoff, ordered by updated_at DESC, id DESC.
 func (s *SQLite) ListWorkersForWindow(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
 	return s.queryWorkers(ctx, recentWorkersWindowQuery, windowCutoff(cutoff))
+}
+
+// ListWorkersForReport is ListWorkersForWindow on the connection for reports.
+func (s *SQLite) ListWorkersForReport(ctx context.Context, cutoff time.Time) ([]core.Worker, error) {
+	rows, err := s.reports.QueryContext(ctx, recentWorkersWindowQuery, windowCutoff(cutoff))
+	if err != nil {
+		return nil, err
+	}
+	return scanWorkers(rows)
 }
 
 const recentPoolWorkersQuery = "SELECT data FROM workers WHERE json_extract(data,'$.poolId')=? ORDER BY updated_at DESC,id DESC LIMIT ?"

@@ -23,9 +23,12 @@ func (s *Service) hosts(w http.ResponseWriter, r *http.Request) {
 		problem(w, 500, err)
 		return
 	}
-	accounting := scheduler.SummarizeHosts(v, workers)
+	now := time.Now()
+	fresh := scheduler.HostsWithFreshCapacity(v, now)
+	accounting := scheduler.SummarizeHosts(fresh, workers)
 	type hostView struct {
 		core.Host
+		HeartbeatStale       bool                     `json:"heartbeatStale,omitempty"`
 		Accounting           scheduler.HostAccounting `json:"accounting"`
 		ResourceAuditVerdict string                   `json:"resourceAuditVerdict,omitempty"`
 		ResourceAuditReason  string                   `json:"resourceAuditReason,omitempty"`
@@ -42,10 +45,9 @@ func (s *Service) hosts(w http.ResponseWriter, r *http.Request) {
 		IdleSleepNote string `json:"idleSleepNote,omitempty"`
 	}
 	views := make([]hostView, 0, len(v))
-	now := time.Now()
 	sharedByHost := sharedMachineGroupsByHost(v)
-	for _, host := range v {
-		view := hostView{Host: host, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID],
+	for i, host := range v {
+		view := hostView{Host: fresh[i], HeartbeatStale: host.State != fresh[i].State, Accounting: accounting[host.ID], SharedMachine: sharedByHost[host.ID],
 			SeparateMachineHostIDs: separateMachineHostIDs(host, v), WakeState: host.WakeState(now),
 			SleepState: host.SleepState(now), IdleSleepNote: s.idleSleep.note(host)}
 		if host.Provider == "docker" {
@@ -81,6 +83,13 @@ func (s *Service) scanSSHHostKey(w http.ResponseWriter, r *http.Request) {
 	fingerprints, err := scanner.ScanHostKey(r.Context(), in.Address)
 	if errors.Is(err, machinebootstrap.ErrInvalidAddress) {
 		problemForRequester(w, http.StatusBadRequest, err)
+		return
+	}
+	// Proxies can replace a 502 with their own error page. Keep the advice
+	// for an unreachable SSH address visible in Add machine.
+	var setup *machinebootstrap.SSHSetupError
+	if errors.As(err, &setup) {
+		problemForRequester(w, http.StatusUnprocessableEntity, setup)
 		return
 	}
 	if err != nil {

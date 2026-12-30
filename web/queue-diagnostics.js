@@ -256,6 +256,10 @@
     const skipped = [];
     for(const key of requested) {
       const repo = repoByName.get(key);
+      if (repo?.archived) {
+        skipped.push({repository:key,reason:'Archived on GitHub. Unarchive the repository before connecting it.'});
+        continue;
+      }
       if (!repo || !repo.private || !Number.isSafeInteger(Number(repo.installationId)) ||
           Number(repo.installationId) <= 0) {
         skipped.push({repository: key, reason:'Not an eligible, installed private repository.'});
@@ -314,6 +318,7 @@
 
   // Causes that keep every matching host from starting a runner, even if the
   // pool still counts runners there as ready or busy.
+  const lostWorkerStep='See the host card under Compute → Hosts. An administrator must check the machine before releasing capacity.';
   const closedHostSteps = {
     'runner-start-retry':'Runners keep failing to start on the matching host. RunnerHub tries again within about a minute. If this continues, see the Failure column under Activity.',
     'no-hosts':'No host is connected yet. Add one under Compute → Hosts.',
@@ -322,7 +327,7 @@
     draining:'A compatible host is draining. Check when it can resume under Compute → Hosts.',
     scheduled:'The matching host is outside its availability schedule or in a maintenance window. Wait for it to open, or change it under Compute → Hosts.',
     disabled:'The matching host is disabled for scheduling. Enable it under Compute → Hosts.',
-    'cleanup-full':'The matching host has too many lost workers waiting for cleanup. Ask an administrator to follow “Find quarantined workers” in the RunnerHub docs.',
+    'cleanup-full':'The matching host has too many lost workers waiting for cleanup. '+lostWorkerStep,
     'runner-refused':'GitHub refuses this runner version because it is too old. Update RunnerHub or the pool’s runner image. The pool warning above names the version.',
     incompatible:'No host can run this pool’s jobs. Check the pool’s host requirements and isolation mode.',
   };
@@ -386,7 +391,7 @@
     if(knownConcurrency&&maxConcurrency>0&&activeWorkers>=maxConcurrency)return {code:'capacity',
       detail:'The pool is at its limit ('+activeWorkers+'/'+maxConcurrency+'). Wait for a runner to become free.'};
     if(health.hostBlocker==='too-large')return {code:'too-large',detail:'No compatible online host can fit this runner even when empty. Check the pool’s resource request.'};
-    if(health.hostBlocker==='lost-worker')return {code:'lost-worker',detail:'RunnerHub is holding resources for lost workers. Ask an administrator to check the machine before releasing the reservation.'};
+    if(health.hostBlocker==='lost-worker')return {code:'lost-worker',detail:'RunnerHub is holding resources for lost workers. '+lostWorkerStep};
     if(health.hostBlocker==='full')return {code:'host-capacity',detail:'Compatible hosts have too little room for another runner. Wait for resources to be released.'};
     if(!health.healthy||health.onlineHosts===0){
       const resources=list(health.reasons).some(r=>/(cpu|memory|disk|gpu) exhausted/i.test(r));

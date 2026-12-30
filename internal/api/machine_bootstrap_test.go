@@ -3,8 +3,11 @@ package api
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,6 +54,29 @@ func TestHostKeyScanExplainsAWrongAddress(t *testing.T) {
 		func(context.Context, string) (core.Host, error) { return core.Host{}, nil })
 	if got := bootstrapRefusal(err); !strings.Contains(got, "The user name goes in its own field.") {
 		t.Fatalf("enrollment shows %q", got)
+	}
+}
+
+func TestHostKeyScanKeepsConnectionAdviceVisible(t *testing.T) {
+	dir := t.TempDir()
+	for _, tool := range []string{"ssh-keyscan", "ssh-keygen"} {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	svc := &Service{MachineBootstrap: machinebootstrap.SSH{}, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("admin-key:admin:ops")})}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/hosts/ssh-fingerprints", strings.NewReader(`{"address":"`+listener.Addr().String()+`"}`))
+	req.Header.Set("Authorization", "Bearer admin-key")
+	rec := httptest.NewRecorder()
+	svc.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "SSH server") {
+		t.Fatalf("answer %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -311,5 +337,39 @@ func TestBootstrapAndroidRejectsAbsentVerifiedKVM(t *testing.T) {
 	}
 	if !bytes.Contains(rr.Body.Bytes(), []byte("hardware.kvm")) {
 		t.Fatalf("missing actionable KVM error: %s", rr.Body.String())
+	}
+}
+
+func TestBootstrapRefusalExplainsSSHAndDockerFailures(t *testing.T) {
+	dir := t.TempDir()
+	ssh := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(ssh, []byte("#!/bin/sh\necho \"private-output $MESSAGE\" >&2\nexit \"$STATUS\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ status, message, want string }{
+		{"255", "Permission denied (publickey).", "SSH user name"},
+		{"5", "", "SSH user name"},
+		{"255", "Load key \"private-path\": invalid format", "private key"},
+		{"255", "Host key verification failed.", "trusted console"},
+		{"42", "Docker is not installed", "Install Docker automatically"},
+		{"42", "Docker installation requires sudo", "sudo"},
+		{"42", "Unsupported package manager", "Install Docker on the machine"},
+		{"43", "Docker is installed but this SSH user cannot access the daemon", "docker info"},
+		{"44", "sudo requires authentication", "Sudo password"},
+		{"1", "Permission denied", ""},
+	} {
+		t.Setenv("MESSAGE", tc.message)
+		t.Setenv("STATUS", tc.status)
+		req := machinebootstrap.Request{Address: "host", User: "runner", HostName: "worker",
+			ControlPlaneURL: "https://control.example", AgentImage: "example/agent", InstallDocker: tc.message != "Docker is not installed"}
+		if tc.status == "5" {
+			req.Password = "example"
+		}
+		_, err := (machinebootstrap.SSH{SSHBinary: ssh, SSHPassBinary: ssh}).Bootstrap(t.Context(), req, "token",
+			func(context.Context, string) (core.Host, error) { return core.Host{}, nil })
+		got := bootstrapRefusal(err)
+		if !strings.Contains(got, tc.want) || tc.want == "" && got != "" || strings.Contains(got, "private-") || strings.Contains(got, "exit status") {
+			t.Errorf("refusal for %q = %q, want %q without command output", tc.message, got, tc.want)
+		}
 	}
 }

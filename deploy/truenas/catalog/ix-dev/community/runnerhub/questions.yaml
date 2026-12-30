@@ -164,6 +164,17 @@ questions:
             type: string
             required: true
             show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+        - variable: owner
+          label: RunnerHub Owner
+          description: |
+            Your personal GitHub account name, for example octocat, not an organization.
+            Only this account can become RunnerHub's administrator. It does not change an administrator who has already signed in.
+          schema:
+            type: string
+            required: true
+            valid_chars: "^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
+            valid_chars_error: Enter the name in your GitHub profile address, without "@".
+            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
         - variable: client_secret
           label: GitHub App Client Secret
           schema:

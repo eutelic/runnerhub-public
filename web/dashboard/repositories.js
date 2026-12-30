@@ -196,9 +196,27 @@ function runnerProfileEditor(repo,profiles,standardConnected){
   '</details>';
 }
 
+function canConnectRepository(repo){
+  return repo?.private&&!repo.archived&&Number(repo.installationId)>0;
+}
+
+// GitHub leaves out repositories that the App or the signed-in person cannot
+// reach. An enabled pool for one waits for jobs that never come.
+function unreachableRepositories(repos,pools){
+  const listed=new Set(repos.map(r=>r.fullName.toLowerCase()));
+  const missing=new Map();
+  for(const p of pools||[]){
+    if(p.scope?.kind!=='repository'||p.scaleSetDisabled)continue;
+    const fullName=p.scope.owner+'/'+p.scope.repository;
+    if(!listed.has(fullName.toLowerCase()))missing.set(fullName.toLowerCase(),{fullName,private:true,account:p.scope.owner});
+  }
+  return [...missing.values()];
+}
+
 function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
   lastRepoRenderArgs=[repos,pools,statuses,runtimeHealth,hosts,installations];
   renderOrganizationPoolSetup(repos,pools,statuses,installations);
+  repos=[...repos,...unreachableRepositories(repos,pools)];
   const poolsByRepo=new Map();
   (pools||[]).filter(p=>p.scope?.kind==='repository').forEach(p=>{
     const key=(p.scope.owner+'/'+p.scope.repository).toLowerCase();
@@ -253,10 +271,11 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
     const entry=poolsByRepo.get(repo.fullName.toLowerCase())||{standard:null};
     if(!showPublicUnsupported&&!repo.private&&!entry.standard)return false;
     if(!search)return true;
+    const disabled=entry.standard?.scaleSetDisabled&&!orgPoolCovering(repo,pools);
     const haystack=[
       repo.fullName,account,repo.defaultBranch,
       repo.private?'private':'public',
-      entry.standard?'connected':(!repo.private?'unsupported':'not connected')
+      repo.archived?'archived':repo.private&&!canConnectRepository(repo)?'not listed':disabled?'disabled':entry.standard?'connected':(!repo.private?'unsupported':'not connected')
     ].join(' ').toLowerCase();
     return haystack.includes(search);
   });
@@ -273,18 +292,39 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
     const vercelStatus=vercelProfile?statusByPool.get(vercelProfile.id):null;
     const vercelRuntime=vercelProfile?runtimeByPool.get(vercelProfile.id):null;
     const privacy=repo.private?'Private':'Public';
+    const canConnect=canConnectRepository(repo);
     const learningPoolIds=[pool,publisher,...entry.profiles].filter(Boolean).map(p=>p.id);
     let statusHtml='';
-    let detail='';
+    let detail=pool?'<div class="resource-summary">'+esc(cpuCores(pool.resources?.cpuMillis))+' CPU · '+esc(gib(pool.resources?.memoryBytes))+' GiB RAM · max '+esc(pool.maxConcurrency)+'</div>':'';
 
     const covering=orgPoolCovering(repo,pools);
     const shared=covering&&(!pool||pool.scaleSetDisabled)?covering:null;
     const sharedPublisher=!publisher||publisher.scaleSetDisabled?(pools||[]).find(p=>p?.scope?.kind==='organization'&&!p.scaleSetDisabled&&isPublisherPool(p)&&
       orgPoolRepositories(p).some(x=>x.toLowerCase()===String(repo.fullName).toLowerCase())):null;
-    if(shared){
+    if(repo.private&&!repo.archived&&!canConnect){
+      // GitHub answers for the App and the signed-in person together. A ready
+      // listener shows that the App still reaches the repository.
+      const working=[pool,publisher,...entry.profiles].some(p=>p&&!p.scaleSetDisabled&&statusByPool.get(p.id)?.state==='ready');
+      return '<article class="repo" aria-label="'+esc(repo.fullName)+'"><div class="repo-row">'+
+        '<div class="repo-title"><div class="repo-name">'+esc(repo.fullName)+'</div></div>'+
+        '<div class="repo-status"><span class="badge '+(working||statuses===null?'neutral':'warn')+'">Not listed by GitHub</span></div>'+detail+
+        '<div class="resource-note muted">'+(working
+          ?'Your GitHub account may not have access to this repository. Its runners are connected and can still take jobs.'
+          :'Your GitHub account may not have access to this repository, or it was removed from the GitHub App, renamed or deleted. If it should run jobs here, use <strong>Add / manage accounts</strong> to check the App\'s access.')+'</div>'+
+        '</div></article>';
+    }
+    if(repo.archived){
+      statusHtml='<div class="repo-status"><span class="badge neutral">Archived</span></div>'+
+        '<div class="resource-note muted">Unarchive this repository on GitHub to run workflows.</div>';
+    }else if(shared){
       const listener=statusByPool.get(shared.id)?.state||'pending';
       statusHtml='<div class="repo-status"><span class="badge'+(listener==='ready'?'':' warn')+'">Shared pool · listener '+esc(listener)+'</span></div>';
       detail='<div class="resource-summary">Served by @'+esc(shared.scope.owner)+' / '+esc(shared.scaleSetName)+'</div>';
+    }else if(pool?.scaleSetDisabled){
+      statusHtml='<div class="repo-status"><span class="badge warn">Standard runner disabled</span>'+
+        (canConnect
+          ?'<button type="button" class="secondary compact" data-enable-runner="'+esc(repo.fullName)+'" data-installation="'+esc(repo.installationId)+'">Enable runner</button>'
+          :'')+'</div>';
     }else if(pool){
       const listener=status?.state||'pending';
       const runtimeState=runtime?.state||'unknown';
@@ -296,7 +336,6 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
       else if(runtimeState==='active'){runtimeClass='';runtimeText='Runtime active'}
       else if(runtimeState==='degraded'){runtimeClass=' warn';runtimeText='Runtime degraded'}
       statusHtml='<div class="repo-status"><span class="badge'+listenerClass+'">'+esc(listenerText)+'</span><span class="badge'+runtimeClass+'">'+esc(runtimeText)+'</span></div>';
-      detail='<div class="resource-summary">'+esc(cpuCores(pool.resources?.cpuMillis))+' CPU · '+esc(gib(pool.resources?.memoryBytes))+' GiB RAM · max '+esc(pool.maxConcurrency)+'</div>';
       if(status?.detail&&listener!=='ready')detail+='<div class="runtime-detail muted">'+esc(status.detail)+'</div>';
       if(runtimeState==='degraded'&&runtime?.lastFailureReason)detail+='<div class="runtime-detail muted">Last failure: '+esc(runtime.lastFailureReason)+'</div>';
     }else if(!repo.private){
@@ -305,10 +344,11 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
       statusHtml='<div class="repo-status"><span class="badge neutral">Not connected</span></div>';
     }
 
-    return '<article class="repo'+(pool?' connected':'')+'" aria-label="'+esc(repo.fullName)+'">'+
+    const connected=canConnect&&(shared||pool&&!pool.scaleSetDisabled);
+    return '<article class="repo'+(connected?' connected':'')+'" aria-label="'+esc(repo.fullName)+'">'+
       '<div class="repo-row">'+
         '<div class="repo-title"><div><div class="repo-name">'+esc(repo.fullName)+'</div><div class="repo-meta muted">'+esc(privacy)+' · '+esc(repo.defaultBranch||'')+'</div></div>'+
-        (repo.private?'<label class="check-row repo-bulk-select" title="Select for bulk onboarding"><input type="checkbox" data-bulk-repo="'+esc(repo.fullName)+'" aria-label="Select '+esc(repo.fullName)+' for bulk onboarding"'+(bulkSelected.has(repo.fullName.toLowerCase())?' checked':'')+'> Select</label>':'')+
+        (canConnect?'<label class="check-row repo-bulk-select" title="Select for bulk onboarding"><input type="checkbox" data-bulk-repo="'+esc(repo.fullName)+'" aria-label="Select '+esc(repo.fullName)+' for bulk onboarding"'+(bulkSelected.has(repo.fullName.toLowerCase())?' checked':'')+'> Select</label>':'')+
         '</div>'+
         statusHtml+detail+
         (smokeWorkflowReady(repo,pools)?'<div class="repo-next-step">'+addSmokeWorkflowLink(repo,'card')+
@@ -317,7 +357,7 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
             ?'Commit the file on GitHub to '+esc(repo.defaultBranch)+', then run it from the Actions tab.'
             :'Default branch unknown. Copy the workflow and add it on GitHub as .github/workflows/runnerhub-smoke.yml.')+'</div></div>':'')+
       '</div>'+
-      (repo.private?resourceEditor(repo,pool,shared):'')+
+      (canConnect?resourceEditor(repo,pool,shared):'')+
       // Every additional runner class requires the standard runner first. Show
       // them once it exists (or when one is already configured) rather than as
       // a stack of disabled panels on a not-yet-connected repository.
@@ -325,7 +365,7 @@ function renderRepos(repos,pools,statuses,runtimeHealth,hosts,installations){
         :repo.private&&(pool||publisher)?publisherEditor(repo,publisher,publisherStatus,publisherRuntime,publisherHostAvailable,Boolean(pool)):'')+
       (repo.private&&(pool||entry.profiles.some(p=>!isVercelProfile(p)))?runnerProfileEditor(repo,entry.profiles,Boolean(pool)):'')+
       (repo.private&&(pool||vercelProfile)?vercelProfileEditor(repo,vercelProfile,vercelStatus,vercelRuntime,vercelHostAvailable,Boolean(pool)):'')+
-      (repo.private&&!pool?'<div class="resource-note muted">Publisher, Vercel and custom runner profiles become available after the standard runner is connected.</div>':'')+
+      (canConnect&&!pool?'<div class="resource-note muted">Publisher, Vercel and custom runner profiles become available after the standard runner is connected.</div>':'')+
       // Resetting learned sizing is maintenance, not the card's main action.
       (learningPoolIds.length?'<div class="repo-maintenance"><button class="secondary compact" data-repo-learning-reset="'+esc(learningPoolIds.join(','))+'" data-repo-name="'+esc(repo.fullName)+'">Reset all learning</button></div>':'')+
       '</article>';
@@ -857,7 +897,7 @@ function orgPoolCovering(repo,pools){
 // The smoke workflow asks for runs-on: runnerhub, so only offer it where an
 // enabled pool answers that exact label.
 function smokeWorkflowReady(repo,pools){
-  if(!repo?.private)return false;
+  if(!canConnectRepository(repo))return false;
   const name=String(repo.fullName||'').toLowerCase();
   return (pools||[]).some(p=>!p.scaleSetDisabled&&Number(p.githubInstallationId)>0&&
     String(p.scaleSetName||'runnerhub').toLowerCase()==='runnerhub'&&
@@ -904,13 +944,14 @@ function repositoryPaused(key,pools){
 // left out. planOnboarding stays the authority on what needs a standard pool.
 function connectAllPlan(repos,pools){
   const planner=window.RunnerHubQueueDiagnostics;
-  const left={connected:0,organization:0,paused:0,public:0,unavailable:0,hidden:0};
+  const left={connected:0,organization:0,paused:0,archived:0,public:0,unavailable:0,hidden:0};
   const operations=[];
   for(const repo of repos){
     const key=String(repo.fullName||'').toLowerCase();
     const operation=planner.planOnboarding([key],repos,pools,[],{}).operations[0];
     const covered=orgPoolCovering(repo,pools);
     if(connectAllResults.get(key)?.ok)continue; // listed right below
+    else if(repo.archived)left.archived++;
     else if(!repo.private){
       if(smokeWorkflowReady({...repo,private:true},pools))left.connected++;else left.public++;
     }else if(covered)left.organization++;
@@ -929,7 +970,8 @@ function connectAllLeftOutText(left){
   const parts=[];
   if(left.connected)parts.push(count(left.connected,'is','are')+' already connected');
   if(left.organization)parts.push(count(left.organization,'is','are')+' already covered by a shared organization pool');
-  if(left.paused)parts.push(count(left.paused,'is','are')+' disabled in RunnerHub (connect '+(left.paused===1?'it':'them')+' individually to turn '+(left.paused===1?'it':'them')+' back on)');
+  if(left.paused)parts.push(count(left.paused,'is','are')+' disabled in RunnerHub (choose Enable runner on a repository card)');
+  if(left.archived)parts.push(count(left.archived,'is','are')+' archived on GitHub');
   if(left.public)parts.push(count(left.public,'is public (trusted runners need a private repository)','are public (trusted runners need private repositories)'));
   if(left.hidden)parts.push(count(left.hidden,'belongs','belong')+' to a hidden account');
   if(left.unavailable)parts.push(count(left.unavailable,'has','have')+' no usable GitHub App installation');
@@ -954,11 +996,23 @@ function renderConnectAll(){
   renderSmokeWorkflowLinks(known?repos:[],known?pools:[]);
   const results=document.getElementById('connect-all-results');
   if(!known){replacePreservingFocus(results,'');show(panel,false);return}
-  // A failed request can still have been applied; trust the pool list.
+  // A new result can arrive before its pool. Once seen, that pool alone
+  // owns the progress, even if a replacement uses the same repository name.
+  let changed=false;
   for(const [key,result] of connectAllResults){
     const repo=repos.find(r=>String(r.fullName).toLowerCase()===key);
-    if(!result.ok&&repo&&smokeWorkflowReady(repo,pools))connectAllResults.delete(key);
+    const pool=connectedRepositoryPool(result,pools);
+    const disconnected=result.poolId?pool?.id!==result.poolId:repositoryPaused(key,pools);
+    // Even a failed request may have reached the server.
+    if(!canConnectRepository(repo)||(result.ok?disconnected:smokeWorkflowReady(repo,pools))){
+      connectAllResults.delete(key);
+      changed=true;
+    }else if(result.ok&&pool?.id&&!result.poolId){
+      result.poolId=pool.id;
+      changed=true;
+    }
   }
+  if(changed)saveConnected();
   const {operations,left}=connectAllPlan(repos,pools);
   const button=document.getElementById('connect-all-button');
   const count=operations.length;
@@ -1030,7 +1084,7 @@ async function findFirstJobs(opts){
 // connected repositories stay listed for the rest of the visit.
 const CONNECTED_KEY='runnerhub-connected';
 function saveConnected(){
-  const repositories=[...connectAllResults.values()].filter(x=>x.ok).map(({repository,job})=>({repository,job}));
+  const repositories=[...connectAllResults.values()].filter(x=>x.ok).map(({repository,poolId,job})=>({repository,poolId,job}));
   try{sessionStorage.setItem(CONNECTED_KEY,JSON.stringify({visit:visit.id,repositories}))}catch{}
 }
 function restoreConnected(){
@@ -1039,10 +1093,11 @@ function restoreConnected(){
   let saved;
   try{saved=JSON.parse(sessionStorage.getItem(CONNECTED_KEY)||'null')}catch{}
   if(saved?.visit!==visit.id||!Array.isArray(saved.repositories))return;
-  for(const {repository,job} of saved.repositories){
+  for(const {repository,poolId,job} of saved.repositories){
     const result={repository:String(repository),ok:true,...(/^[1-9][0-9]*$/.test(job||'')&&{job})};
     // It may have been disconnected since.
-    if(connectedRepositoryPool(result,snapshot.pools))connectAllResults.set(result.repository.toLowerCase(),result);
+    const pool=connectedRepositoryPool(result,snapshot.pools);
+    if(pool&&(!poolId||pool.id===poolId))connectAllResults.set(result.repository.toLowerCase(),{...result,poolId});
   }
 }
 
@@ -1123,6 +1178,22 @@ async function connectOperations(operations){
       (button.disabled?document.getElementById('connect-all-results'):button)?.focus();
     }
     await refresh();
+  }
+}
+
+async function enableRepositoryRunner(button){
+  const repository=button.dataset.enableRunner;
+  button.disabled=true;
+  try{
+    const saved=await sendOnboardingOperation({endpoint:'/api/v1/github/connect',
+      payload:{repository,installationId:Number(button.dataset.installation),createOnly:true}});
+    message('Runner enabled for '+repository+'. Check the listener status on its repository card.'+(saved?.notice?' '+saved.notice+'.':''),'success');
+    await refresh(true);
+  }catch(e){
+    button.disabled=false;
+    message(e.status===403&&String(e.message).trim()==='forbidden'
+      ?'Your RunnerHub role cannot enable the runner for '+repository+'. Ask an administrator.'
+      :'Could not enable the runner for '+repository+'. Refresh the repository list and try again. '+e.message,'error');
   }
 }
 

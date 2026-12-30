@@ -1,5 +1,53 @@
 # Release notes
 
+## v0.1.3
+
+**Alpha for trusted private repositories.** A large job history no longer slows down new jobs, and RunnerHub names the machine that keeps failing.
+
+### Changed: name the owner of a hand-made App
+
+If you create the GitHub App yourself and put it in the settings, also set `RUNNERHUB_GITHUB_OWNER` to your GitHub account name. RunnerHub now refuses the first sign-in without it; before, the first account to sign in could become the administrator. You can also [use the admin key](QUICKSTART.md#recover-an-expired-or-lost-claim) instead.
+
+Nothing changes if RunnerHub already has an owner, or if you create the App with the setup link.
+
+### Running jobs
+
+- **Searching old jobs no longer delays new ones.** In a test with 200,000 finished jobs, admitting a job during a 30-day latency report took 1.4 seconds. It now takes a few milliseconds.
+- **Alert when runners keep failing to start on one host.** It names the host and the pool, gives the last known cause and says whether jobs can go to another host.
+- **Out-of-memory kills** are recorded even if the runner itself finishes. A job that GitHub reports as passed still counts as passed.
+
+### Machines
+
+- **Release capacity held by lost workers** in **Compute → Hosts**, after you check the machine. Before, this needed the API.
+- **A silent agent no longer counts as free capacity** in the dashboard, metrics and advice. Jobs already ignored it.
+- **Adding a machine over SSH** says what to fix when the address, login, host key or Docker is the problem. Keys with a passphrase are refused at once, and IPv6 addresses with a port work, such as `[2001:db8::1]:2222`.
+
+### Repositories
+
+- **Cards explain** repositories that are archived or that GitHub no longer lists for you.
+- **Enable runner** turns a disabled runner back on with its saved settings.
+- **First-job progress** disappears when its repository or pool is gone.
+
+### API and MCP
+
+- API requests with a bad body get an answer that says what to fix.
+- `runnerhub_overview` and `runnerhub_diagnose` report an error when every check fails, for example because the token is wrong.
+
+### Upgrading from v0.1.2
+
+Follow the [upgrade instructions](SELF_HOSTING.md#upgrading) and keep your `.env`. On TrueNAS, follow [its upgrade steps](../deploy/truenas/README.md#upgrading-runnerhub-itself-to-a-published-release). Upgrade the agents on your other machines too, for the out-of-memory reports.
+
+If you use the Prometheus metrics, note that `runnerhub_host_state` shows a silent agent as offline after a minute, that `runnerhub_host_capacity_*` is 0 when no agent on a machine reports, and that agents on the same machine report the same value. [Count each machine once](METRICS.md).
+
+You can also upgrade straight from an older version. Read its notes below first.
+
+### Known limits
+
+- Docker workers have no limit on the number of processes, and disk limits are not enforced for jobs in Docker mode.
+- If a host's disk fills up during a job, the error can be a general one.
+- Jobs on a host without containers can leave processes behind after they end.
+- The [limits of v0.1.2](#known-limits-1) still apply.
+
 ## v0.1.2
 
 **Alpha for trusted private repositories.** Waiting jobs start sooner and more reliably, and RunnerHub says why a job is still waiting.
@@ -37,7 +85,7 @@
 
 Follow the [upgrade instructions](SELF_HOSTING.md#upgrading) and keep your `.env`. On TrueNAS, follow [its upgrade steps](../deploy/truenas/README.md#upgrading-runnerhub-itself-to-a-published-release). Upgrade the agents on your other machines too: several fixes for waiting jobs are in the agent.
 
-The new `compose.yaml` passes on one new setting, `RUNNERHUB_GITHUB_OWNER`. It is optional and doesn't change an owner who has already signed in. On TrueNAS, generate the YAML again only if you want to use it.
+The new `compose.yaml` passes on one new setting, `RUNNERHUB_GITHUB_OWNER`. It is optional and doesn't change an owner who has already signed in. On TrueNAS with `:latest`, generate the YAML again only if you want to use it.
 
 You can also upgrade straight from v0.1.0. If you use Docker mode, read [what changed there in v0.1.1](#upgrading-from-v010) first.
 
@@ -45,7 +93,7 @@ You can also upgrade straight from v0.1.0. If you use Docker mode, read [what ch
 
 - After an agent crashes, and on Proxmox and TrueNAS app workers, a job can still wait up to a minute for the next attempt.
 - When GitHub accepts a run but takes minutes to create its jobs, RunnerHub can only tell you so.
-- The [limits of v0.1.0](#known-limits-2) still apply. Docker agents now download the runner image when they start, so the first worker after an image upgrade is less likely to time out.
+- The [limits of v0.1.0](#known-limits-3) still apply. Docker agents now download the runner image when they start, so the first worker after an image upgrade is less likely to time out.
 
 ## v0.1.1
 
@@ -78,7 +126,7 @@ Upgrade the agents on your other machines too: `sudo` works only with the new ag
 
 ### Known limits
 
-The [limits of v0.1.0](#known-limits-2) still apply.
+The [limits of v0.1.0](#known-limits-3) still apply.
 
 ## v0.1.0
 

@@ -523,7 +523,7 @@ func (m *Manager) callback(w http.ResponseWriter, r *http.Request) {
   <li>Sign in to GitHub with the right account.</li>
   <li>Open your setup link again, or <a href="`+SetupPath+`">start again</a> with the admin key.</li>
 </ol>
-<p class="muted">If you run this server and the reserved account is wrong, correct <code>RUNNERHUB_GITHUB_OWNER</code> in its settings and restart RunnerHub.</p>`)
+<p class="muted">If you run this server and the reserved account is wrong, correct <code>RUNNERHUB_GITHUB_OWNER</code> in its settings and start RunnerHub again with them.</p>`)
 			return
 		}
 		m.askToConfirm(w, creds, pending)

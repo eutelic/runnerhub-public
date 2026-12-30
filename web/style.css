@@ -252,6 +252,21 @@ pre{white-space:pre-wrap;margin:12px 0 0;color:var(--muted)}
 .host-meta{margin:6px 0;color:var(--muted-strong);font-size:12px;overflow-wrap:anywhere}
 .host-meta code{overflow-wrap:anywhere}
 .host-identity-note{padding:7px 9px;margin-top:7px;color:var(--muted-strong);border-left:2px solid var(--yellow);font-size:12px;background:rgba(210,153,34,.06)}
+.host-lost{overflow-wrap:anywhere}
+.host-lost strong{display:block;color:var(--text)}
+.host-lost ul{list-style:none;margin:0;padding:0}
+.host-lost .table-wrap{max-height:20rem;margin-top:7px;padding:0 7px 7px}
+.host-lost .table-wrap li:first-child{border:0;margin:0}
+.host-lost li{display:flex;align-items:center;gap:8px;justify-content:space-between;border-top:1px solid var(--border-strong);padding-top:7px;margin-top:7px}
+.host-lost button{flex:none}
+#lost-release{width:min(440px,92vw);color:var(--text);background:var(--surface);border:1px solid var(--border-strong);border-radius:10px;overflow-wrap:anywhere}
+#lost-release::backdrop{background:rgba(0,0,0,.65)}
+#lost-release-form{display:grid;gap:12px}
+#lost-release-title{margin:0}
+#lost-release-target{color:var(--muted-strong)}
+.lost-release-check{display:flex;gap:8px;align-items:flex-start}
+#lost-release-verified{width:auto;flex:none}
+#lost-release-error:empty{display:none}
 .host-settings{margin-top:10px;border-top:1px solid var(--border);padding-top:8px}
 .host-settings .resource-grid{grid-template-columns:repeat(auto-fit,minmax(115px,1fr))}
 .host-settings .inline-tags{width:100%;min-width:0}

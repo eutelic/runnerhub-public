@@ -94,7 +94,7 @@ func ownerRecorded(t *testing.T, dir string) bool {
 }
 
 func TestOAuthCallbackFromAnotherBrowserIsRejected(t *testing.T) {
-	m, dir := newOwnershipManager(t, Config{})
+	m, dir := newOwnershipManager(t, Config{Owner: "operator"})
 	state, _ := beginLogin(t, m)
 	var binding *http.Cookie
 
@@ -124,7 +124,7 @@ func TestOAuthCallbackFromAnotherBrowserIsRejected(t *testing.T) {
 }
 
 func TestFirstOwnerMustConfirmAuthenticatedLogin(t *testing.T) {
-	m, dir := newOwnershipManager(t, Config{})
+	m, dir := newOwnershipManager(t, Config{Owner: "operator"})
 	state, binding := beginLogin(t, m)
 	ask := callbackFrom(m, state, binding)
 	conf := cookieNamed(ask, confirmCookie)
@@ -268,6 +268,52 @@ func TestConfiguredOwnerIsTheOnlyAccountThatCanBecomeOwner(t *testing.T) {
 	m, _ = newOwnershipManager(t, Config{StateDir: dir, Owner: "someone-else"})
 	if grant, err := m.ownershipFor("operator", 0, ""); grant || err != nil {
 		t.Fatalf("recorded owner = %v, %v", grant, err)
+	}
+}
+
+func TestHandMadeAppNeedsANamedOwnerOrTheAdminKey(t *testing.T) {
+	signIn := func(m *Manager, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		state, binding := beginLogin(t, m)
+		return callbackFrom(m, state, append([]*http.Cookie{binding}, cookies...)...)
+	}
+	m, dir := newOwnershipManager(t, Config{})
+	m.SetAdminAuthorizer(func(key string) bool { return key == "admin-key" })
+	rec := signIn(m)
+	for _, want := range []string{"Choose who owns this RunnerHub", "You signed in as @operator", "set RUNNERHUB_GITHUB_OWNER to your GitHub account name", `href="/auth/github/claim"`} {
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("first sign-in = %d, want %q in %s", rec.Code, want, rec.Body)
+		}
+	}
+	if cookieNamed(rec, confirmCookie) != nil {
+		t.Error("the refused sign-in can still be confirmed")
+	}
+	// Nor by a confirmation page opened before the refusal applied.
+	if rec := confirmFrom(m, "fixture", testOrigin, pendingConfirmation(t, m, "operator")); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "RUNNERHUB_GITHUB_OWNER") {
+		t.Errorf("confirmation = %d %s", rec.Code, rec.Body)
+	}
+	if ownerRecorded(t, dir) {
+		t.Fatal("the first sign-in became owner")
+	}
+
+	claim := cookieNamed(claimPost(m, "admin-key", testOrigin), ownerclaim.CookieName)
+	if claim == nil {
+		t.Fatal("no claim issued")
+	}
+	if rec := signIn(m); rec.Code != http.StatusForbidden || cookieNamed(rec, confirmCookie) != nil || !strings.Contains(rec.Body.String(), "use the admin key at /auth/github/claim") {
+		t.Errorf("another browser's sign-in during a claim = %d %s", rec.Code, rec.Body)
+	}
+	asked := signIn(m, claim)
+	confirm := cookieNamed(asked, confirmCookie)
+	if asked.Code != http.StatusOK || confirm == nil {
+		t.Fatalf("sign-in with the claim = %d %s", asked.Code, asked.Body)
+	}
+	if err := m.claimOwner("operator", 0, claim.Value); err != nil {
+		t.Fatal(err)
+	}
+	// An upgrade changes nothing for an owner that is already recorded.
+	m, _ = newOwnershipManager(t, Config{StateDir: dir})
+	if rec := signIn(m); rec.Code != http.StatusFound {
+		t.Fatalf("recorded owner's sign-in = %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -458,10 +504,13 @@ func concurrentPosts(a, b func() *httptest.ResponseRecorder) (*httptest.Response
 
 func TestConcurrentOwnerConfirmations(t *testing.T) {
 	m, _ := newOwnershipManager(t, Config{})
+	// With an admin key's claim, either account may become owner, once.
+	m.SetAdminAuthorizer(func(key string) bool { return key == "admin-key" })
+	claim := cookieNamed(claimPost(m, "admin-key", testOrigin), ownerclaim.CookieName)
 	alice, bob := pendingConfirmation(t, m, "alice"), pendingConfirmation(t, m, "bob")
 	a, b := concurrentPosts(
-		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, alice) },
-		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, bob) },
+		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, alice, claim) },
+		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, bob, claim) },
 	)
 	recorded, ok, err := m.readOwner()
 	owner := recorded.Login
@@ -575,7 +624,7 @@ func TestEmptyOwnerFileRecoversOnlyThroughAdminReissue(t *testing.T) {
 }
 
 func TestConcurrentSameCookieConfirmationsGrantOneSession(t *testing.T) {
-	m, _ := newOwnershipManager(t, Config{})
+	m, _ := newOwnershipManager(t, Config{Owner: "alice"})
 	conf := pendingConfirmation(t, m, "alice")
 	a, b := concurrentPosts(
 		func() *httptest.ResponseRecorder { return confirmFrom(m, "fixture", testOrigin, conf) },

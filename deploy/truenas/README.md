@@ -137,6 +137,7 @@ bash deploy/truenas/prepare-compose.sh \
   --github-app-id 123456789 \
   --github-client-id Iv1.EXAMPLE \
   --github-app-slug runnerhub-self-hosted-ci \
+  --github-owner YOUR_GITHUB_LOGIN \
   --public-url http://100.64.0.10:8787 \
   --output runnerhub-truenas.yaml
 ```
@@ -149,6 +150,7 @@ bash deploy/truenas/prepare-compose.sh \
   --github-app-id 123456789 \
   --github-client-id Iv1.EXAMPLE \
   --github-app-slug runnerhub-self-hosted-ci \
+  --github-owner YOUR_GITHUB_LOGIN \
   --public-url http://100.64.0.10:8787 \
   --github-app-key-path /mnt/tank/app-secrets/secrets/runnerhub_github_app \
   --github-client-secret-path /mnt/tank/app-secrets/secrets/runnerhub_github_client_secret \
@@ -166,7 +168,7 @@ Useful options:
 --dind-image docker:29.8.1-dind@sha256:3f3c01aaaebf7cce837356b688b7c059a4749f10bd7660dec7c58fc454a283f0
 ```
 
-**Reserve the owner account before first sign-in.** If the generated YAML has a `RUNNERHUB_GITHUB_OWNER` line under `control`, replace its value with your personal GitHub login in quotes. Keep that edit when regenerating the YAML. With no reservation, including on v0.1.1, the first account to sign in can become owner. Limit dashboard access until you sign in. This matters most if the GitHub App is set to **Any account**, because then any GitHub user who can reach RunnerHub can sign in.
+**Name the owner account.** Pass your personal GitHub login with `--github-owner`. Only that account can become RunnerHub's owner; without it, RunnerHub refuses the first sign-in until you [use the admin key](../../docs/QUICKSTART.md#recover-an-expired-or-lost-claim). You can leave it out if RunnerHub already has an owner. In v0.1.2 and earlier, the first account to sign in becomes owner if the name is missing, and v0.1.1 ignores it, so limit dashboard access there until you sign in.
 
 The dashboard listens on every NAS address over plain HTTP (port `8787` by default). The optional redeployer publishes port `8789`. Restrict access to a trusted network. Anyone who can watch plain HTTP traffic can read session cookies and API keys.
 
@@ -244,6 +246,7 @@ bash deploy/truenas/prepare-compose.sh \
   --github-app-id 123456789 \
   --github-client-id Iv1.EXAMPLE \
   --github-app-slug runnerhub-self-hosted-ci \
+  --github-owner YOUR_GITHUB_LOGIN \
   --public-url http://100.64.0.10:8787 \
   --isolation container-trusted \
   --allow-privileged-workers true \

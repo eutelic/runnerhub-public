@@ -36,7 +36,9 @@ RunnerHub can create
 its GitHub App for you after installation (Create From Dashboard, the default).
 
 To use a GitHub App you already created, choose Use Existing App and have its
-numeric App ID, client ID, slug, client secret and private key ready. The client
+numeric App ID, client ID, slug, client secret and private key ready. Enter your
+personal GitHub account name as RunnerHub Owner: only that account can become the
+administrator. The client
 secret and private key are private install-form fields. RunnerHub's one-shot
 bootstrap service writes them into the app's private persistent secret storage;
 the long-running services consume the materialized secret files. Anyone who can
@@ -97,7 +99,7 @@ environment. Leave the field blank to add no key.
 
 1. Publish the `vX.Y.Z` release as `docs/RELEASE.md` describes
    and check that all four catalog images pull without credentials. The staged
-   package names `v0.1.1`.
+   package names `v0.1.2`.
 2. Add each release image's `@sha256:...` digest to its tag in `ix_values.yaml`,
    and set `app_version` in `app.yaml` to the same tag.
 3. Set `date_added` to the day of the pull request, and `lib_version` to the

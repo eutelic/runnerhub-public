@@ -31,6 +31,9 @@ function initPageNav(){
   const activateFromHash=()=>{
     const from=document.activeElement?.closest?.('[data-page-view]');
     const page=pageFromHash();
+    // A modal dialog of a hidden view would be invisible and still block the page.
+    views.filter(view=>view.dataset.pageView!==page)
+      .forEach(view=>view.querySelectorAll?.('dialog[open]').forEach(dialog=>dialog.close()));
     activate(page);
     window.scrollTo(0,0);
     requestAnimationFrame(()=>{

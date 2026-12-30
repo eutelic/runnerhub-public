@@ -41,7 +41,18 @@ func (s *Service) handleSpecialAgentResult(ctx context.Context, hostID string, r
 const (
 	providerExitedBeforeRunnable     = "provider exited before worker reached a runnable state"
 	providerDisappearedBeforeCleanup = "provider worker disappeared before cleanup"
+	// memoryKillBeforeRunnerFinished only matters if the job failed, so a
+	// success reported by GitHub clears it.
+	memoryKillBeforeRunnerFinished = "a process in the worker ran out of memory, but the runner itself finished; if the job failed, raise the pool's memory limit"
 )
+
+// runnerFinishedAfterMemoryKill reports whether the runner ended normally
+// although the kernel killed another process in the worker. A Docker-in-Docker
+// sidecar that ended is something else: the runner needed it.
+func runnerFinishedAfterMemoryKill(state provider.WorkerState) bool {
+	return state.State == core.WorkerFailed && state.OOMKilled && state.ExitCode != nil && *state.ExitCode == 0 &&
+		state.SafeDetail == "container exited; OOM killed"
+}
 
 // maxConsecutiveInspectFailures bounds how long a worker may stay unobservable.
 // Providers report definitive outcomes (exited, absent, failed) as states, so an
@@ -333,10 +344,16 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 		if preJob && strings.TrimSpace(res.State.Diagnostics) != "" {
 			wk.ProviderDiagnostics = res.State.Diagnostics
 		}
-		switch res.State.State {
-		case core.WorkerCompleted:
+		memoryKill := runnerFinishedAfterMemoryKill(*res.State)
+		switch {
+		case res.State.State == core.WorkerCompleted, memoryKill && core.ExplicitSuccess(wk.JobResult):
 			terminal = applyCleanProviderExit(wk, now)
-		case core.WorkerFailed:
+		case memoryKill:
+			wk.State = core.WorkerFailed
+			wk.FailureReason = memoryKillBeforeRunnerFinished
+			wk.FailedAt = now
+			terminal = true
+		case res.State.State == core.WorkerFailed:
 			wk.State = core.WorkerFailed
 			wk.FailureReason = truncate(res.State.SafeDetail)
 			wk.FailedAt = now
@@ -346,7 +363,7 @@ func applySuccessfulProviderObservation(wk *core.Worker, res agent.CommandResult
 				wk.FailureReason = truncate(fmt.Sprintf("%s (exit code %d)", wk.FailureReason, *res.State.ExitCode))
 			}
 			terminal = true
-		case core.WorkerDeleted:
+		case res.State.State == core.WorkerDeleted:
 			terminal = applyProviderAbsent(wk, now)
 			absentBeforeCleanup = terminal
 		}
@@ -770,7 +787,8 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 	if err != nil {
 		return err
 	}
-	hosts = scheduler.HostsWithFreshCapacity(hosts, time.Now())
+	now := time.Now()
+	hosts = scheduler.HostsWithFreshCapacity(hosts, now)
 	rec := cappedResourceRecommendation(p, workers, hosts)
 	if !rec.Ready {
 		return nil
@@ -792,7 +810,11 @@ func (s *Service) maybeAutoTunePool(ctx context.Context, poolID string) error {
 		}
 	}
 	if !fits {
-		_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: "auto-tuner", Action: "auto_tune_resources", ResourceType: "pool", ResourceID: p.ID, Result: "skipped", SafeDetail: "recommended CPU/RAM does not fit any compatible empty host"})
+		detail := "recommended CPU/RAM does not fit any compatible empty host"
+		if scheduler.PoolHostsNotReporting(hosts, p, now) {
+			detail = hostsNotReporting
+		}
+		_ = s.Store.AppendAudit(ctx, core.AuditEvent{Actor: "auto-tuner", Action: "auto_tune_resources", ResourceType: "pool", ResourceID: p.ID, Result: "skipped", SafeDetail: detail})
 		return nil
 	}
 	if err := core.ValidateRunnerPoolUpdate(p, candidate); err != nil {

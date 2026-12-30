@@ -70,6 +70,26 @@ func HostsWithFreshCapacity(hosts []core.Host, now time.Time) []core.Host {
 	return hosts
 }
 
+// PoolHostsNotReporting distinguishes missing heartbeats from an empty fleet
+// or a pool that has no matching hosts. Pass the fresh capacity view.
+func PoolHostsNotReporting(hosts []core.Host, pool core.RunnerPool, now time.Time) bool {
+	silent := false
+	for _, h := range hosts {
+		if h.State != core.HostOnline && h.State != core.HostOffline {
+			continue
+		}
+		if h.SchedulingDisabled || h.LostCleanupFull() || h.SleepState(now) == core.SleepSleeping ||
+			!matchTags(h.Tags, pool.HostSelector) || !supportsIsolation(h, pool.Isolation) || specializedHostRejectionReason(h, pool) != "" {
+			continue
+		}
+		if h.State == core.HostOnline || h.LastSeenAt.After(now.Add(-time.Minute)) {
+			return false
+		}
+		silent = true
+	}
+	return silent
+}
+
 func freshPlacementSnapshot(hosts []core.Host, workers []core.Worker, now time.Time) placementSnapshot {
 	return newPlacementSnapshot(HostsWithFreshCapacity(hosts, now), workers)
 }

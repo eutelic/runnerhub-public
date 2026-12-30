@@ -71,7 +71,7 @@ services:
       RUNNERHUB_GITHUB_APP_CLIENT_ID: *github-client-id
       RUNNERHUB_GITHUB_CLIENT_SECRET_FILE: /run/secrets/runnerhub-github-client-secret
       RUNNERHUB_GITHUB_APP_SLUG: *github-app-slug
-      # Optional: the only GitHub account that can become RunnerHub's first owner.
+      # The only GitHub account that can become RunnerHub's first owner.
       RUNNERHUB_GITHUB_OWNER: ${RUNNERHUB_GITHUB_OWNER:-}
       RUNNERHUB_PUBLIC_URL: *public-url
       RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/runnerhub-github-app

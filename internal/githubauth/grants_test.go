@@ -235,6 +235,7 @@ func TestGrantNeverAdmitsWithoutAReadableOwner(t *testing.T) {
 		t.Fatalf("empty owner record: %d", rec.Code)
 	}
 	// With no owner at all, sign-in is the ownership flow, never a grant.
+	m.owner = "octocat"
 	if err := os.Remove(owner); err != nil {
 		t.Fatal(err)
 	}

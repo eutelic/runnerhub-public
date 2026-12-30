@@ -99,7 +99,8 @@ WHERE worker_id=? AND host_id=? ORDER BY rowid LIMIT 50`, workerID, hostID)
 	return out, rows.Err()
 }
 
-const workersByJobIDQuery = `SELECT data FROM workers WHERE json_extract(data,'$.jobId')=? OR json_extract(data,'$.githubJobId')=?
+const workerJobIDMatch = `(json_extract(data,'$.jobId')=? OR json_extract(data,'$.githubJobId')=?)`
+const workersByJobIDQuery = `SELECT data FROM workers WHERE ` + workerJobIDMatch + `
 ORDER BY rtrim(updated_at,'Z') DESC,id DESC LIMIT ?`
 
 // ListWorkersByJobID returns every worker attempt recorded for a GitHub job,

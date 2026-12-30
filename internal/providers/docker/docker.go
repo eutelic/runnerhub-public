@@ -861,27 +861,29 @@ func (p *Provider) Inspect(ctx context.Context, h provider.WorkerHandle) (provid
 // inspectExited says how a runner container that no longer runs has ended.
 func (p *Provider) inspectExited(ctx context.Context, h provider.WorkerHandle, state containerState, aggregateUsage *provider.WorkerUsage, aggregateOOM bool) provider.WorkerState {
 	code := state.ExitCode
+	// Docker can report an OOM kill of a child even when the runner exits zero.
+	oomKilled := state.OOMKilled || aggregateOOM
 	// The start script exits 0 after GitHub refused the runner's version, so only
 	// the runner's own output shows it. That text is not kept.
 	output := p.runnerOutput(ctx, h.ProviderID)
 	if version, refused := core.DetectDeprecatedRunner(output); refused {
-		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: core.DeprecatedRunnerDetail(version), Usage: aggregateUsage}
+		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: oomKilled, SafeDetail: core.DeprecatedRunnerDetail(version), Usage: aggregateUsage}
 	}
-	if reason := runnerStartupFailure(output); reason != "" && !state.OOMKilled && !aggregateOOM {
+	if reason := runnerStartupFailure(output); reason != "" && !oomKilled {
 		return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, SafeDetail: reason, Usage: aggregateUsage}
 	}
 	detail := "container exited"
-	if state.OOMKilled || aggregateOOM {
+	if oomKilled {
 		detail += "; OOM killed"
 	}
 	if msg := sanitize(state.Error); msg != "" {
 		detail += "; docker error: " + msg
 	}
-	if state.Status == "exited" && state.ExitCode == 0 && !aggregateOOM {
+	if state.Status == "exited" && state.ExitCode == 0 && !oomKilled {
 		return provider.WorkerState{State: core.WorkerCompleted, ExitCode: &code, OOMKilled: false, SafeDetail: "container exited successfully", Usage: aggregateUsage}
 	}
 	diagnostics := p.collectDiagnostics(ctx, h.ProviderID)
-	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: state.OOMKilled || aggregateOOM, SafeDetail: detail, Diagnostics: diagnostics, Usage: aggregateUsage}
+	return provider.WorkerState{State: core.WorkerFailed, ExitCode: &code, OOMKilled: oomKilled, SafeDetail: detail, Diagnostics: diagnostics, Usage: aggregateUsage}
 }
 
 type containerState struct {

@@ -63,15 +63,16 @@ type SSH struct {
 	SSHPassBinary string
 }
 
-var safeUser = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+var safeUser = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
 var pinnedUpdaterImage = regexp.MustCompile(`^ghcr\.io/eutelic/runnerhub-agent-updater@sha256:[a-f0-9]{64}$`)
-var safeHost = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 
 func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string, wait WaitForHost) (core.Host, error) {
 	if wait == nil {
 		return core.Host{}, errors.New("host enrollment waiter is required")
 	}
-	req.Address = strings.TrimSpace(req.Address)
+	if _, _, err := splitAddress(req.Address); err != nil {
+		return core.Host{}, err
+	}
 	req.User = strings.TrimSpace(req.User)
 	req.HostName = strings.TrimSpace(req.HostName)
 	req.ControlPlaneURL = strings.TrimSpace(req.ControlPlaneURL)
@@ -80,11 +81,11 @@ func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string,
 	if req.AgentUpdaterImage != "" && !pinnedUpdaterImage.MatchString(req.AgentUpdaterImage) {
 		return core.Host{}, errors.New("updater image must be the official pinned digest")
 	}
-	if req.Address == "" || !safeHost.MatchString(req.Address) {
-		return core.Host{}, errAddressForm
-	}
 	if req.User == "" || !safeUser.MatchString(req.User) {
-		return core.Host{}, errors.New("valid SSH user is required")
+		return core.Host{}, &SSHSetupError{"Enter an SSH user name without spaces or a leading dash.", nil}
+	}
+	if passphraseProtected(req.PrivateKey) {
+		return core.Host{}, &SSHSetupError{protectedKeyAdvice, nil}
 	}
 	if req.HostName == "" {
 		return core.Host{}, errors.New("host name is required")
@@ -121,7 +122,7 @@ func (s SSH) Bootstrap(ctx context.Context, req Request, enrollmentToken string,
 	keyPath := ""
 	if strings.TrimSpace(req.PrivateKey) != "" {
 		keyPath = filepath.Join(tmp, "id")
-		if err := os.WriteFile(keyPath, []byte(req.PrivateKey), 0o600); err != nil {
+		if err := os.WriteFile(keyPath, []byte(normalizePrivateKey(req.PrivateKey)), 0o600); err != nil {
 			return core.Host{}, err
 		}
 	}
@@ -225,6 +226,22 @@ func (req Request) explainStart(err error) error {
 		return errors.Join(ErrSetupRunning, err)
 	case code == androidAgentRunningExit && req.AndroidEmulator:
 		return errors.Join(ErrAndroidAgentRunning, err)
+	case code == 255:
+		return req.explainLogin(err)
+	case code == 5 && req.Password != "":
+		return &SSHSetupError{req.loginDenied(), err}
+	case code == 42:
+		if strings.Contains(err.Error(), "Docker installation requires sudo") {
+			return &SSHSetupError{"Docker is missing and sudo is unavailable. Install Docker on the machine before trying again.", err}
+		}
+		if !req.InstallDocker {
+			return &SSHSetupError{"Docker is missing. Select “Install Docker automatically if it is missing” in Add machine and try again.", err}
+		}
+		return &SSHSetupError{"Docker is missing. Install Docker on the machine before trying again.", err}
+	case code == 43:
+		return &SSHSetupError{"The SSH user could not use Docker. If docker info works on the machine only with sudo, enter that user's password in the Sudo password field in Add machine. Otherwise, give the user access to Docker first.", err}
+	case code == 44:
+		return &SSHSetupError{"The machine requires a password for sudo. Enter it in the Sudo password field in Add machine.", err}
 	}
 	return err
 }
@@ -309,7 +326,7 @@ func pinHostKey(ctx context.Context, address, expected, knownHosts string) error
 		return err
 	}
 	if !slices.Contains(observed, expected) {
-		return fmt.Errorf("SSH host key fingerprint mismatch: expected %s; observed %s", expected, strings.Join(observed, ", "))
+		return &SSHSetupError{hostKeyMissing, nil}
 	}
 	return retainPinnedHostKeys(ctx, knownHosts, expected)
 }
@@ -361,13 +378,10 @@ func scanHostKeys(ctx context.Context, address, knownHosts string) ([]string, er
 	if err != nil {
 		return nil, fmt.Errorf("SSH host-key scan requires ssh-keygen: %w", err)
 	}
-	scan := exec.CommandContext(ctx, scanBin, "-T", "10", "-p", port, host)
+	scan := exec.CommandContext(ctx, scanBin, "-T", strconv.Itoa(scanSeconds), "-p", port, host)
 	out, err := scan.Output()
-	if err != nil {
-		return nil, fmt.Errorf("scan SSH host key: %w", err)
-	}
-	if len(strings.TrimSpace(string(out))) == 0 {
-		return nil, errors.New("SSH host-key scan returned no keys")
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		return nil, explainScan(ctx, host, port, err)
 	}
 	if err := os.WriteFile(knownHosts, out, 0o600); err != nil {
 		return nil, err

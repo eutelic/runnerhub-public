@@ -783,7 +783,7 @@ test('onboarding never treats an unconnected listener as passing',()=>{
     [{id:'p1',scope:{owner:'eutelic',repository:'runnerhub'},githubInstallationId:11,scaleSetName:'runnerhub'}],
     [{poolId:'p1',state:'backing_off'}],
     [{account:'eutelic'}],
-    [{fullName:'eutelic/runnerhub',private:true}]
+    [{fullName:'eutelic/runnerhub',private:true,installationId:11}]
   )`,ctx);
   assert.match(element('repository-onboarding-checks').innerHTML,/5 \/ 6 preflight checks passed/);
   assert.match(element('repository-onboarding-checks').innerHTML,/0 of 1 ready/);
@@ -1104,6 +1104,145 @@ test('offline duplicate offers archive and merge without auto-merging unrelated 
   assert.match(html,/data-host-archive="old"/);
   assert.match(html,/data-host-merge="true"/);
   assert.doesNotMatch(html,/data-host-archive="different"/);
+});
+
+test('host cards show the capacity held for lost workers and keep archived history read-only',()=>{
+  const {ctx,element}=createDashboard();
+  const resources={cpuMillis:1000,memoryBytes:2**30,diskBytes:2**30};
+  const docker={providerId:'docker',resources,isolation:'container-dind'};
+  ctx.host={id:'build',name:'Builder',state:'offline',pendingLostCleanup:[
+    {...docker,workerId:'one',providerHandle:'<container>',lostAt:'2026-11-10T12:00:00Z'},
+    {...docker,workerId:'two',aggregateResources:true},
+    {...docker,workerId:'three',isolation:'container-trusted'},
+    {workerId:'<four>',providerId:'proxmox',providerHandle:'104',resources:{gpus:1}}
+  ]};
+  const render=()=>{vm.runInContext('renderHosts([host])',ctx);return element('hosts').innerHTML};
+  for(const role of ['viewer','operator','admin']){
+    vm.runInContext(`auth={authenticated:true,role:'admin',access:{role:'${role}'}}`,ctx);
+    const html=render();
+    assert.match(html,/Capacity held for 4 lost workers/);
+    assert.match(html,/4 cores · 4 GiB RAM · 2 GiB disk · 1 GPU/);
+    assert.ok(html.includes(vm.runInContext('fmtTime(host.pendingLostCleanup[0].lostAt)',ctx)));
+    assert.match(html,/&lt;container&gt;[\s\S]*ID on the machine: <code>not recorded[\s\S]*&lt;four&gt;[\s\S]*proxmox[\s\S]*104/);
+    assert.doesNotMatch(html,/<container>|<four>/);
+    assert.equal((html.match(/data-host-release=/g)||[]).length,role==='admin'?4:0);
+  }
+  ctx.host.state='archived';
+  element('host-filter').value='archived';
+  assert.match(render(),/Lost worker history/);
+  assert.doesNotMatch(render(),/Capacity held|data-host-release/);
+  ctx.host.pendingLostCleanup=[];
+  assert.doesNotMatch(render(),/Lost worker history|data-host-release/);
+});
+
+function lostWorkerDashboard(){
+  const dashboard=createDashboard();
+  const {ctx,element}=dashboard;
+  ctx.TextEncoder=TextEncoder;
+  const entry={workerId:'w/1',providerId:'proxmox',providerHandle:'104'};
+  const host={id:'h 1',name:'Builder',state:'online',pendingLostCleanup:[entry]};
+  ctx.host=host;
+  vm.runInContext("auth={access:{role:'admin'}};snapshot.hosts=[host];renderHosts(snapshot.hosts)",ctx);
+  const dialog=element('lost-release');
+  dialog.showModal=()=>{dialog.open=true};
+  dialog.close=()=>{dialog.open=false};
+  const open=()=>element('hosts').handlers.click({target:{closest:s=>s==='button[data-host-release]'?
+    {dataset:{hostRelease:host.id,workerId:entry.workerId}}:null}});
+  const submit=()=>element('lost-release-form').handlers.submit({preventDefault(){}});
+  return {...dashboard,entry,open,submit,dialog,path:'/api/v1/hosts/h%201/lost-cleanup/w%2F1/resolve'};
+}
+
+test('release requires an explicit check and a short note, then posts only the reviewed entry',async()=>{
+  const {ctx,element,calls,requestOptions,entry,open,submit,dialog,path,endpoints}=lostWorkerDashboard();
+  open();
+  assert.equal(dialog.open,true);
+  assert.match(element('lost-release-target').textContent,/Builder.*w\/1.*proxmox.*104/);
+  const note=element('lost-release-note'),confirmed=element('lost-release-verified');
+  note.value='checked';
+  await submit();
+  confirmed.checked=true;
+  for(const bad of ['   ','é'.repeat(251)]){
+    note.value=bad;
+    await submit();
+  }
+  element('lost-release-cancel').handlers.click();
+  assert.equal(dialog.open,false);
+  assert.ok(!calls.includes(path));
+  entry.providerHandle='';
+  open();
+  assert.equal(note.value,'');
+  assert.equal(confirmed.checked,false);
+  assert.match(element('lost-release-target').textContent,/ID on the machine: not recorded/);
+  confirmed.checked=true;
+  note.value='  Verified removal on the machine  ';
+  endpoints[path]={resolved:entry};
+  const pending=submit();
+  assert.equal(element('lost-release-submit').disabled,true);
+  await submit();
+  await pending;
+  assert.equal(calls.filter(p=>p===path).length,1);
+  assert.equal(requestOptions.get(path).method,'POST');
+  assert.deepEqual(JSON.parse(requestOptions.get(path).body),{providerId:'proxmox',providerHandle:'',note:'Verified removal on the machine'});
+  assert.equal(dialog.open,false);
+  assert.ok(calls.includes('/api/v1/hosts'));
+  assert.match(element('msg').textContent,/Released/);
+});
+
+test('release keeps the reviewed handle across refresh and explains failed requests',async()=>{
+  for(const [status,reason] of [[403,/administrator/],[409,/Close this window, then refresh/],[501,/storage/],[500,/Close this window, then refresh/]]){
+    const {element,entry,open,submit,dialog,path,endpoints,requestOptions}=lostWorkerDashboard();
+    open();
+    entry.providerHandle='105';
+    element('lost-release-verified').checked=true;
+    element('lost-release-note').value='Verified 104 was removed';
+    endpoints[path]=Object.assign(new Error(),{status,response:{error:'internal details'}});
+    await submit();
+    assert.equal(JSON.parse(requestOptions.get(path).body).providerHandle,'104');
+    assert.equal(dialog.open,true);
+    assert.equal(element('lost-release-submit').disabled,false);
+    assert.match(element('lost-release-error').textContent,reason);
+    assert.doesNotMatch(element('lost-release-error').textContent,/internal details/);
+  }
+});
+
+test('the release dialog keeps its return focus during polls and closes on sign-out',()=>{
+  const {ctx,element,open,dialog}=lostWorkerDashboard();
+  open();
+  const card=element('hosts').innerHTML;
+  vm.runInContext('host.lastSeenAt=new Date().toISOString();renderHosts(snapshot.hosts)',ctx);
+  assert.equal(element('hosts').innerHTML,card);
+  vm.runInContext('forgetPage()',ctx);
+  assert.equal(dialog.open,false);
+});
+
+test('a successful HTTP response must confirm the reviewed worker before showing success',async()=>{
+  const {element,open,submit,dialog,path,endpoints}=lostWorkerDashboard();
+  open();
+  element('lost-release-verified').checked=true;
+  element('lost-release-note').value='Verified removal';
+  endpoints[path]={resolved:{workerId:'another'}};
+  await submit();
+  assert.equal(dialog.open,true);
+  assert.match(element('lost-release-error').textContent,/could not confirm/);
+});
+
+test('a release that fails after its dialog closed names the worker and blocks a second release until then',async()=>{
+  const {element,entry,open,submit,dialog,path,endpoints}=lostWorkerDashboard();
+  open();
+  element('lost-release-verified').checked=true;
+  element('lost-release-note').value='Verified removal';
+  endpoints[path]=Object.assign(new Error(),{status:409});
+  const pending=submit();
+  dialog.close();
+  entry.workerId='w/2';
+  open();
+  assert.equal(dialog.open,false);
+  assert.match(element('msg').textContent,/still in progress/);
+  await pending;
+  assert.match(element('msg').textContent,/^Worker w\/1: .*has changed\. Refresh the host list/);
+  assert.equal(element('lost-release-error').textContent,'');
+  open();
+  assert.equal(dialog.open,true);
 });
 
 test('merge requires typing the OLD host ID and sends only selected destination',async()=>{
@@ -1682,6 +1821,18 @@ test('wake settings and wake actions call the API',async()=>{
   assert.equal(requestOptions.get('/api/v1/hosts/h1/wake').method,'POST');
 });
 
+test('silent agents show no stale CPU reading, archive action or pool size change',()=>{
+  const {ctx,element}=createDashboard();
+  ctx.hostSamples=[{id:'a',name:'worker',state:'offline',heartbeatStale:true,cpuBusyPercent:90}];
+  vm.runInContext('renderHosts(hostSamples)',ctx);
+  assert.match(element('hosts').innerHTML,/agent is not reporting.*Check that the agent is running/);
+  assert.doesNotMatch(element('hosts').innerHTML,/Machine CPU use|data-host-archive/);
+  ctx.pool={id:'p',maxConcurrency:4};
+  ctx.rec={current:4,recommended:4,hostsNotReporting:true,capacity:{bottleneck:'no_compatible_host',reason:'No matching hosts are reporting.'}};
+  vm.runInContext('renderPools([pool],[],[],new Map([[pool.id,rec]]))',ctx);
+  assert.match(element('pools').innerHTML,/Hosts not reporting.*Keep current settings. Check the agents under Hosts.*No change.*Keep 4/);
+});
+
 test('host cards show sleep apart from an offline incident',()=>{
   const {ctx,element}=createDashboard();
   const unavailable={kind:'sleep',reason:'going to sleep because it was idle'};
@@ -1702,12 +1853,12 @@ test('host cards show sleep apart from an offline incident',()=>{
   assert.match(card('asleep'),/value="45"/);
   assert.match(card('asleep'),/Wake verified .* via &lt;pi&gt;\./);
   assert.match(card('asleep'),/data-host-sleep-settings="clear"/);
-  assert.doesNotMatch(card('asleep'),/badge warn|Offline cause/);
+  assert.doesNotMatch(card('asleep'),/badge warn|agent is not reporting/);
   assert.match(card('going'),/Going to sleep…/);
   assert.doesNotMatch(card('going'),/Outside schedule|Running jobs finish/);
   assert.match(card('held'),/Idle sleep: Kept awake: jobs are queued in pool &lt;big&gt;\./);
   assert.match(card('lost'),/badge warn">offline<\/span>/);
-  assert.match(card('lost'),/Offline cause is not confirmed/);
+  assert.match(card('lost'),/agent is not reporting/);
   assert.match(card('lost'),/Wake not verified/);
   assert.match(card('lost'),/Idle sleep: Turned off 2026-01-05 12:00 UTC because the host did not wake in time\./);
   assert.doesNotMatch(card('lost'),/data-host-sleep-settings="clear"/);
@@ -2969,6 +3120,88 @@ test('connect all counts only eligible repositories and says why others are left
     '1 has no usable GitHub App installation.');
 });
 
+test('archived and inaccessible repositories explain how to restore access and skip connection',async()=>{
+  // GitHub's list leaves out acme/lost and acme/off; only their pools remain.
+  const repos=[privateRepo('acme/old',{archived:true})];
+  const dash=connectDashboard(repos,[standardPool('acme','lost'),standardPool('acme','off',{scaleSetDisabled:true})]);
+  await dash.run('refresh()');
+  assert.equal(dash.hidden('connect-all-button'),true);
+  assert.match(dash.element('connect-all-left-out').textContent,/1 is archived/);
+  const cards=dash.element('repos').innerHTML;
+  assert.match(cards,/Unarchive.*GitHub/);
+  assert.match(dash.element('repository-onboarding-checks').innerHTML,/0 accessible trusted private repo/);
+  assert.match(cards,/acme\/lost.*badge warn">Not listed by GitHub.*removed from the GitHub App.*Add \/ manage accounts/);
+  assert.doesNotMatch(cards,/acme\/off/);
+  assert.doesNotMatch(cards,/data-bulk-repo|data-resource-action|data-enable-runner|Add test workflow/);
+  assert.equal(onboardingPlanner.planOnboarding(['acme/old'],repos,[],[],{}).operations.length,0);
+  const mixed=firstConnectDashboard({repositories:['acme/old','acme/live']},[...repos,privateRepo('acme/live')]);
+  await mixed.start();
+  assert.deepEqual(mixed.posted.map(x=>x.repository),['acme/live']);
+  const existing=connectDashboard(repos,[standardPool('acme','old')]);
+  await existing.run('refresh()');
+  assert.doesNotMatch(existing.element('repos').innerHTML,/Add test workflow/);
+  assert.equal(existing.element('smoke-workflow-links').innerHTML,'');
+});
+
+test('a working pool whose repository only this person cannot see is no warning',async()=>{
+  const pool=standardPool('acme','hidden');
+  const dash=connectDashboard([privateRepo('acme/app')],[pool]);
+  dash.endpoints['/api/v1/scalesets/status']=[{poolId:pool.id,state:'ready'}];
+  await dash.run('refresh()');
+  const cards=dash.element('repos').innerHTML;
+  assert.match(cards,/acme\/hidden.*badge neutral">Not listed by GitHub.*Your GitHub account may not have access.*can still take jobs/);
+  assert.doesNotMatch(cards,/removed from the GitHub App/);
+});
+
+test('a disabled standard runner stays off until explicitly enabled on its repository card',async()=>{
+  const dash=connectDashboard([privateRepo('acme/app')],[standardPool('acme','app',{scaleSetDisabled:true})]);
+  await dash.run('refresh()');
+  const card=dash.element('repos').innerHTML;
+  assert.match(card,/Standard runner disabled.*data-enable-runner="acme\/app".*Enable runner/);
+  assert.doesNotMatch(card,/repo connected|Listener pending|Add test workflow/);
+  assert.match(card,/resource-summary/);
+  assert.match(dash.element('repository-onboarding-checks').innerHTML,/0 connected runner pool/);
+  assert.equal(dash.posted.length,0);
+  dash.ctx.button={dataset:{enableRunner:'acme/app',installation:'7'}};
+  await dash.run('enableRepositoryRunner(button)');
+  assert.deepEqual(dash.posted,[{repository:'acme/app',installationId:7,createOnly:true}]);
+
+  dash.endpoints['/api/v1/github/connect']={notice:'Check the network access'};
+  await dash.run('enableRepositoryRunner(button)');
+  assert.match(dash.element('msg').textContent,/Runner enabled.*Check the network access\./);
+  dash.endpoints['/api/v1/github/connect']=()=>{throw Object.assign(new Error('forbidden'),{status:403})};
+  await dash.run('enableRepositoryRunner(button)');
+  assert.match(dash.element('msg').textContent,/role cannot enable.*Ask an administrator/);
+  // The server refuses with 403 for other reasons too, also to administrators.
+  dash.endpoints['/api/v1/github/connect']=()=>{throw Object.assign(new Error('container-dind requires privileged worker mode'),{status:403})};
+  await dash.run('enableRepositoryRunner(button)');
+  assert.match(dash.element('msg').textContent,/Could not enable.*privileged worker mode/);
+  assert.doesNotMatch(dash.element('msg').textContent,/role/);
+});
+
+test('connection progress follows the current repository and enabled pool',async()=>{
+  for(const change of ['disabled','deleted','renamed','replaced','access lost']){
+    const dash=connectDashboard([privateRepo('acme/app')]);
+    await dash.click();
+    const results=()=>dash.element('connect-all-results').innerHTML;
+    assert.match(results(),/Add test workflow/);
+    dash.endpoints['/api/v1/workers/history?limit=100']={items:[{poolId:'pool-app',workflowRunId:99,jobResult:'succeeded'}]};
+    await dash.run('findFirstJobs({})');
+    assert.match(results(),/first job passed/);
+    if(change==='renamed')dash.endpoints['/api/v1/github/connected-repositories']=[privateRepo('acme/new')];
+    else if(change==='access lost')dash.endpoints['/api/v1/github/connected-repositories']=[privateRepo('acme/app',{installationId:0})];
+    else dash.endpoints['/api/v1/pools']=change==='deleted'?[]:[standardPool('acme','app',
+      change==='disabled'?{scaleSetDisabled:true}:{id:'replacement'})];
+    await dash.run('refresh(true)');
+    assert.equal(results(),'',change);
+    assert.deepEqual(JSON.parse(dash.session.get(dash.run('CONNECTED_KEY'))).repositories,[]);
+    if(change==='deleted'||change==='renamed'){
+      assert.equal(dash.button.textContent,change==='deleted'?'Connect acme/app':'Connect acme/new');
+      assert.equal(dash.button.disabled,false);
+    }
+  }
+});
+
 test('connect all never turns a disabled repository back on',async()=>{
   const dash=connectDashboard([privateRepo('acme/new'),privateRepo('acme/off')],
     [standardPool('acme','off',{scaleSetDisabled:true})]);
@@ -3207,7 +3440,7 @@ test('newly connected repositories stay listed after a reload, for the same visi
   await dash.click();
   const key=dash.run('CONNECTED_KEY');
   const saved=()=>JSON.parse(dash.session.get(key));
-  assert.deepEqual(saved().repositories,[{repository:'acme/a'}]);
+  assert.deepEqual(saved().repositories,[{repository:'acme/a',poolId:'pool-a'}]);
   // What a new page does with what the old one saved.
   const reload=(change,pools)=>{
     dash.ctx.savedText=JSON.stringify(change(saved()));
@@ -3217,6 +3450,7 @@ test('newly connected repositories stay listed after a reload, for the same visi
     return dash.element('connect-all-results').innerHTML;
   };
   const pools=[standardPool('acme','a')];
+  assert.equal(reload(x=>x,[standardPool('acme','a',{id:'new'})]),'');
   assert.match(reload(x=>x,pools),/acme\/a.*Add test workflow/);
   assert.equal(dash.element('connect-all-left-out').textContent,'');
   assert.match(reload(x=>({...x,repositories:[{repository:'acme/a',job:'8'}]}),pools),/actions\/runs\/8"/);
@@ -3679,6 +3913,7 @@ test('a moved repository edits the shared pool that serves it, not its disabled 
   const draw=()=>{vm.runInContext('renderRepos(repos,pools,[],[],[],[])',ctx);return element('repos').innerHTML};
   let html=draw();
   assert.match(html,/Configure shared pool resources/);
+  assert.doesNotMatch(html,/data-enable-runner/);
   assert.match(html,/applies to all 2 of its repositories/);
   assert.match(html,/data-resource-action="update"[^>]*data-pool-id="org1"/);
   assert.doesNotMatch(html,/data-resource-action="update"[^>]*data-pool-id="ded"/);
@@ -4498,6 +4733,18 @@ test('a link to another page moves focus to its heading',()=>{
   nav.handlers.popstate();
   nav.flush();
   assert.deepEqual(nav.focused,['repositories']);
+});
+
+test('leaving a page with browser Back closes its open dialog',()=>{
+  const nav=fakeNavigation(createDashboard());
+  let closed=0;
+  nav.views[1].querySelectorAll=selector=>selector==='dialog[open]'?[{close(){closed++}}]:[];
+  nav.location.hash='#repositories-section';
+  nav.handlers.popstate();
+  assert.equal(closed,0);
+  nav.location.hash='#overview-section';
+  nav.handlers.popstate();
+  assert.equal(closed,1);
 });
 
 test('host and repository cards are named and the workflow text is labelled',()=>{
