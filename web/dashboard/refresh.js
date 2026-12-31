@@ -194,6 +194,12 @@ async function refresh(force=false){
         return data;
       }catch(e){
         // Viewers and operators are refused this one by design.
+        if(key==='deployer'&&e?.status===403&&/is turned off/.test(e.message)){
+          const off={available:false,disabled:true,detail:String(e.message)};
+          // Kept, so that a later failed read does not bring the page back.
+          if(isCurrent())snapshot[key]=off;
+          return off;
+        }
         if(key==='deployer'&&e?.status===403&&/requires admin access/.test(e.message)){
           if(isCurrent())delete snapshot[key];
           return {available:false,adminOnly:true,detail:'Deployer configuration requires admin access.'};
@@ -251,7 +257,6 @@ async function refresh(force=false){
         const progressByWorker=new Map((progress||[]).map(x=>[x.workerId,x]));
         if(loaded('hosts','pools','workers'))renderFleetOverview(h,p,w,statuses,runtimeHealth,progress,recommendationCache.value);
         else els.fleetOverview.innerHTML=unavailable('Fleet health');
-        renderDeployerPortHosts(h);
         if(loaded('hosts'))renderHosts(h,w,poolByID);
         else els.hosts.innerHTML=unavailable('Hosts');
         if(loaded('pools'))renderPools(p,statuses,runtimeHealth,recommendationCache.value,h,w,progress);
@@ -295,6 +300,11 @@ async function refresh(force=false){
     const deployerDone=Promise.all([deployerP,maintenanceP]).then(([deployer,maintenance])=>{
       if(!isCurrent())return;
       renderDeployerStatus(deployer,maintenance);
+    });
+
+    // Choosing a host starts a port check on it, so wait until the feature is known to be on.
+    const portHostsDone=Promise.all([hostsP,deployerP]).then(([h,deployer])=>{
+      if(isCurrent()&&loaded('deployer')&&!deployer?.disabled)renderDeployerPortHosts(h);
     });
 
     const reposDone=Promise.all([hostsP,poolsP,scalesetsP,runtimeP,inventoryDone])
@@ -398,7 +408,7 @@ async function refresh(force=false){
     })();
 
     await Promise.all([
-      fleetCoreDone,fleetAlertsDone,alertDeliveryDone,auditDone,deployerDone,reposDone,
+      fleetCoreDone,fleetAlertsDone,alertDeliveryDone,auditDone,deployerDone,portHostsDone,reposDone,
       recommendationDone,efficiencyDone,latencyDone,accessDone
     ]);
     if(!isCurrent())return;

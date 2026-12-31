@@ -67,16 +67,14 @@ text = text.replace("/opt/tests/mnt/runnerhub", root)
 text, images = re.subn(r"image: ghcr\.io/eutelic/runnerhub-([a-z]+):\S+", rf"image: {prefix}-\1", text)
 text, ports = re.subn(r'published: "\d+"', f'published: "{port}"', text)
 text = text.replace("source: /var/run/docker.sock", f"source: {socket}")
-if images < 3 or ports != 1:
+if images != 4 or ports != 1:
     sys.exit(f"unexpected rendered compose: {images} images, {ports} published ports")
 open(target, "w").write(text)
 PY
 
-services="runnerhub-agent runnerhub-control runnerhub-init"
-has_scaleset=false
+services="runnerhub-agent runnerhub-control runnerhub-init runnerhub-scaleset"
 case "$scenario" in
-  basic|control-network) ;;
-  github-dashboard|github-host-path) has_scaleset=true; services="$services runnerhub-scaleset" ;;
+  basic|control-network|github-host-path) ;;
   *) echo "unknown scenario: $scenario" >&2; exit 1 ;;
 esac
 test "$(compose config --services | sort | xargs)" = "$services" || {
@@ -111,6 +109,8 @@ fi
 compose config --format json | python3 -c '
 import json, sys
 services = json.load(sys.stdin)["services"]
+if services["runnerhub-control"]["environment"].get("RUNNERHUB_DEPLOYER_ENABLED") != "false":
+    sys.exit("[fail] the TrueNAS redeployer is not turned off")
 for name, service in services.items():
     want = ["CHOWN", "SETGID", "SETUID"] if name in ("runnerhub-control", "runnerhub-scaleset") else []
     if name == "runnerhub-agent":
@@ -170,7 +170,7 @@ compose exec -T -e PROBE_IMAGE="$prefix-control" runnerhub-agent sh -ec '
 }
 echo "[ ok ] $scenario: the agent can hand a credential to a worker"
 
-if [ "$scenario" = github-dashboard ]; then
+if [ "$scenario" = basic ]; then
   # The install notes tell the user to print a setup link in the control container.
   link="$(compose exec -T runnerhub-control runnerhub-setup-link 2>"$tmp/link.log")" || true
   [[ "$link" =~ ^"$url"/setup/github-app#token=[0-9a-f]{64}$ ]] || {
@@ -208,9 +208,7 @@ fi
 compose stop >/dev/null 2>&1
 as_root 'chown 10001:10001 /state/data && chmod 0700 /state/data &&
   chown 0:0 /state/data/runnerhub.db && chmod 0600 /state/data/runnerhub.db'
-if [ "$has_scaleset" = true ]; then
-  as_root 'chown 10001:10001 /state/scaleset-state && chmod 0700 /state/scaleset-state'
-fi
+as_root 'chown 10001:10001 /state/scaleset-state && chmod 0700 /state/scaleset-state'
 compose start >/dev/null 2>&1
 wait_healthy
 test "$(container_ids)" = "$first_ids"
@@ -231,13 +229,11 @@ assert query["redirect_uri"] == [sys.argv[2] + "/auth/github/callback"], sys.arg
 PY
   echo "[ ok ] $scenario: control plane and listener both use the saved App"
 }
-if [ "$scenario" = github-dashboard ]; then check_saved_app; fi
+if [ "$scenario" = basic ]; then check_saved_app; fi
 
 wait_healthy --force-recreate
 test "$(secret_hash)" = "$before"
-if [ "$scenario" = github-dashboard ]; then check_saved_app; fi
+if [ "$scenario" = basic ]; then check_saved_app; fi
 test -z "$(comm -12 <(container_ids) <(printf '%s\n' "$first_ids"))"
-if [ "$has_scaleset" = true ]; then
-  test "$(as_root 'stat -c "%u %a" /state/scaleset-state/registrations')" = "10001 700"
-fi
+test "$(as_root 'stat -c "%u %a" /state/scaleset-state/registrations')" = "10001 700"
 echo "[ ok ] $scenario: healthy with the same secrets after an update"

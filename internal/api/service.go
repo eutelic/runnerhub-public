@@ -74,6 +74,9 @@ type Service struct {
 	// The fleet versions view flags agents built from a different revision.
 	ControlPlaneRevision string
 	DeployerBootstrap    *deployer.BootstrapManager
+	// DeployerRoot is the redeployer's folder. An installed redeployer can
+	// still restart RunnerHub while DeployerBootstrap is nil.
+	DeployerRoot string
 	// Readiness serves GET /readyz without authentication, so it must not
 	// return details.
 	Readiness              http.Handler

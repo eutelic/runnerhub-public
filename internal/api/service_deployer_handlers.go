@@ -33,6 +33,10 @@ type deployerStatusFlight struct {
 
 var errDeployerOperationActive = errors.New("another deployer install or repair operation is still active; inspect GET /api/v1/operations")
 
+// errDeployerDisabled answers every TrueNAS redeployer request while
+// DeployerBootstrap is nil.
+var errDeployerDisabled = errors.New("the TrueNAS redeployer is turned off on this RunnerHub (RUNNERHUB_DEPLOYER_ENABLED)")
+
 func (s *Service) invalidateDeployerStatusCache() {
 	s.deployerStatusMu.Lock()
 	s.deployerStatusGen++
@@ -88,11 +92,17 @@ func (s *Service) runDeployerStatusProbe(requestCtx context.Context, flight *dep
 
 func (s *Service) deployerStatus(w http.ResponseWriter, r *http.Request) {
 	if !auth.PrincipalFrom(r.Context()).IsAdmin() {
+		// The dashboard hides its Deployments page for everyone when the
+		// feature is off, so the refusal says which of the two it is.
+		if s.DeployerBootstrap == nil {
+			problem(w, 403, errDeployerDisabled)
+			return
+		}
 		problem(w, 403, errors.New("deployer configuration requires admin access"))
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		writeJSON(w, 200, deployer.BootstrapStatus{Available: false, Detail: "deployer bootstrap is not configured"})
+		writeJSON(w, 200, deployer.BootstrapStatus{Disabled: true, Detail: errDeployerDisabled.Error()})
 		return
 	}
 	status, err := s.cachedDeployerStatus(r.Context())
@@ -113,7 +123,7 @@ func (s *Service) installDeployer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, 503, errors.New("deployer bootstrap is not configured"))
+		problem(w, 503, errDeployerDisabled)
 		return
 	}
 	var in deployer.BootstrapRequest
@@ -190,7 +200,7 @@ func (s *Service) repairDeployer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("deployer bootstrap is not configured"))
+		problem(w, http.StatusServiceUnavailable, errDeployerDisabled)
 		return
 	}
 	event := core.AuditEvent{Actor: actor(r.Context()), Action: "repair_deployer", ResourceType: "deployment", ResourceID: "runnerhub-deployer", Result: "ok"}
@@ -222,7 +232,7 @@ func (s *Service) repairDeployer(w http.ResponseWriter, r *http.Request) {
 func (s *Service) mcpDeployerStatus(w http.ResponseWriter, r *http.Request) {
 	if s.DeployerBootstrap == nil {
 		writeJSON(w, http.StatusOK, deployer.BootstrapDiagnostics{
-			BootstrapStatus: deployer.BootstrapStatus{Detail: "deployer bootstrap is not configured"},
+			BootstrapStatus: deployer.BootstrapStatus{Disabled: true, Detail: errDeployerDisabled.Error()},
 			Capabilities:    deployer.BootstrapCapabilities{Source: "local_bootstrap_files"},
 		})
 		return

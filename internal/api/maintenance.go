@@ -9,6 +9,7 @@ import (
 
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/deployer"
 	"github.com/eutelic/runnerhub/internal/scheduler"
 	"github.com/eutelic/runnerhub/internal/store"
 )
@@ -89,14 +90,19 @@ const (
 )
 
 // manualResumeGate classifies the deployer's persisted self-redeploy state.
+// It reads a local file, so it also works while the feature is turned off.
 // It returns "" when no deployer is wired in. Unknown or unreadable states
 // fail closed: until the TrueNAS job has ended, a resume would admit jobs
 // into a control plane that may be about to restart.
 func (s *Service) manualResumeGate() (gate, result string) {
-	if s.DeployerBootstrap == nil {
-		return "", ""
+	manager := s.DeployerBootstrap
+	if manager == nil {
+		if s.DeployerRoot == "" {
+			return "", ""
+		}
+		manager = &deployer.BootstrapManager{Root: s.DeployerRoot}
 	}
-	activity, ok, err := s.DeployerBootstrap.SelfRedeployActivity()
+	activity, ok, err := manager.SelfRedeployActivity()
 	switch {
 	case err != nil:
 		return manualResumeBlocked, "unverified"

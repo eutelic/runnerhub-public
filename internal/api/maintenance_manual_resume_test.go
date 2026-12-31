@@ -26,6 +26,12 @@ func writeDeployerSelfStatus(t *testing.T, root, body string) {
 }
 
 func TestManualResumeGateFollowsDeployerSelfRedeployState(t *testing.T) {
+	t.Run("enabled", func(t *testing.T) { testManualResumeGate(t, true) })
+	// An installed redeployer keeps running when the feature is turned off.
+	t.Run("turned off", func(t *testing.T) { testManualResumeGate(t, false) })
+}
+
+func testManualResumeGate(t *testing.T, enabled bool) {
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "runnerhub.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -36,11 +42,14 @@ func TestManualResumeGateFollowsDeployerSelfRedeployState(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := &Service{Store: st, Scheduler: scheduler.Scheduler{Store: st},
-		DeployerBootstrap: &deployer.BootstrapManager{Root: root},
+		DeployerRoot: root,
 		Auth: auth.New(auth.Config{APIKeys: map[string]auth.Principal{
 			"maintenance-test-key": {Name: "test-admin", Role: auth.RoleAdmin},
 			"viewer-test-key":      {Name: "test-viewer", Role: auth.RoleViewer},
 		}}),
+	}
+	if enabled {
+		svc.DeployerBootstrap = &deployer.BootstrapManager{Root: root}
 	}
 	handler := svc.Handler()
 	pause := func() string {

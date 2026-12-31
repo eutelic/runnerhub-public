@@ -13,7 +13,7 @@ listeners:
 - **TrueNAS Custom App:** edit the app's YAML and set
   `RUNNERHUB_ADMISSION_FAIRNESS: "true"` on the `control` service. Apps
   installed from an older template need the line added.
-- **TrueNAS catalog app:** turn on **Fair Scheduling Between Pools**.
+- **TrueNAS catalog app:** add `RUNNERHUB_ADMISSION_FAIRNESS` with the value `true` under **Additional Environment Variables**.
 
 The flag defaults to false. Disable it and restart the controller
 to roll back. Older listeners continue to use their existing capacity

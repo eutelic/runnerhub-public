@@ -79,6 +79,7 @@ type BootstrapResult struct {
 
 type BootstrapStatus struct {
 	Available       bool      `json:"available"`
+	Disabled        bool      `json:"disabled,omitempty"` // turned off with RUNNERHUB_DEPLOYER_ENABLED
 	Configured      bool      `json:"configured"`
 	Healthy         bool      `json:"healthy"`
 	DeployerApp     string    `json:"deployerApp,omitempty"`

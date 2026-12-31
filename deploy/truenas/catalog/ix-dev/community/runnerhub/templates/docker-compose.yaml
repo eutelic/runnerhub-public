@@ -8,10 +8,10 @@
 {% set agent = tpl.add_container(values.consts.agent_container_name, "agent_image") %}
 {% do control.add_network(runnerhub_net) %}
 {% do agent.add_network(runnerhub_net) %}
-{% set scaleset = namespace(x=None) %}
+{% set scaleset = tpl.add_container(values.consts.scaleset_container_name, "scaleset_image") %}
 {# "existing" uses credentials from the form; "dashboard" waits for an App created in RunnerHub. #}
-{% set existing_app = values.github.enabled and values.github.setup_method == "existing" %}
-{% set dashboard_app = values.github.enabled and values.github.setup_method == "dashboard" %}
+{% set existing_app = values.github.setup_method == "existing" %}
+{% set dashboard_app = values.github.setup_method == "dashboard" %}
 
 {# One-shot credential and internal-token initialization. #}
 {% do init.setup_as_helper() %}
@@ -40,31 +40,13 @@
 {% do control.environment.add_env("RUNNERHUB_ADMIN_KEY_FILE", "/run/runnerhub-secrets/admin-key") %}
 {% do control.environment.add_env("RUNNERHUB_SCALESET_KEY_FILE", "/run/runnerhub-secrets/scaleset-key") %}
 {% do control.environment.add_env("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", "false") %}
-{% do control.environment.add_env("RUNNERHUB_ADMISSION_FAIRNESS", values.runnerhub.admission_fairness) %}
-{% do control.environment.add_env("RUNNERHUB_BACKUP_ENABLED", values.runnerhub.database_snapshots) %}
-{% do control.environment.add_env("RUNNERHUB_STUCK_JOB_WATCHDOG", values.runnerhub.stuck_job_watchdog) %}
+{# Catalog apps must not use the TrueNAS API. #}
+{% do control.environment.add_env("RUNNERHUB_DEPLOYER_ENABLED", "false") %}
 {% if values.runnerhub.metrics_key %}
   {% do control.environment.add_env("RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key) %}
 {% endif %}
-{# Optional fleet alert notifications. Earlier installs have no saved alerts section. #}
-{% set alerts = values.get("alerts", {}) %}
-{% if alerts.get("enabled", false) %}
-  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_URL", alerts.webhook_url) %}
-  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_FORMAT", alerts.format) %}
-  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_MIN_SEVERITY", alerts.min_severity) %}
-  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_DELAY", "%dm"|format(alerts.delay_minutes)) %}
-  {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP", "true" if alerts.allow_http else "false") %}
-  {% if alerts.token %}
-    {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_TOKEN", alerts.token) %}
-  {% endif %}
-  {% if alerts.signing_secret %}
-    {% do control.environment.add_env("RUNNERHUB_ALERT_WEBHOOK_SIGNING_SECRET", alerts.signing_secret) %}
-  {% endif %}
-{% endif %}
-{% if values.github.enabled %}
-  {% do control.environment.add_env("RUNNERHUB_PUBLIC_URL", values.github.public_url) %}
-  {% do control.environment.add_env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com") %}
-{% endif %}
+{% do control.environment.add_env("RUNNERHUB_PUBLIC_URL", values.github.public_url) %}
+{% do control.environment.add_env("RUNNERHUB_GITHUB_API_URL", "https://api.github.com") %}
 {% if dashboard_app %}
   {% do control.environment.add_env("RUNNERHUB_GITHUB_APP_DIR", "/github-app") %}
   {% do control.add_storage("/github-app", values.storage.github_app) %}
@@ -109,39 +91,35 @@
 {% do agent.environment.add_env("RUNNERHUB_RUNNER_IMAGE", values.consts.runner_image) %}
 {% do agent.environment.add_env("RUNNERHUB_DOCKER_PULL_POLICY", "always") %}
 {% do agent.environment.add_env("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", "false") %}
-{% do agent.environment.add_env("RUNNERHUB_DIAGNOSTICS_ENABLED", values.runnerhub.diagnostics_enabled) %}
 {% do agent.add_docker_socket() %}
 {% do agent.add_storage(agent_state_path, values.storage.agent_state) %}
 {% do agent.add_storage("/run/runnerhub-secrets", dict(values.storage.secrets, **{"read_only": true})) %}
 
-{# Optional GitHub scale-set listener. #}
-{% if values.github.enabled and values.runnerhub.enable_scaleset %}
-  {% set scaleset.x = tpl.add_container(values.consts.scaleset_container_name, "scaleset_image") %}
-  {% do scaleset.x.add_network(runnerhub_net) %}
-  {% do scaleset.x.add_caps(["CHOWN", "SETGID", "SETUID"]) %}
-  {% do scaleset.x.depends.add_dependency(values.consts.control_container_name, "service_healthy") %}
-  {% do scaleset.x.depends.add_dependency(values.consts.agent_container_name, "service_healthy") %}
-  {% do scaleset.x.labels.add_label("io.runnerhub.component", "scaleset") %}
-  {# Match the Custom App: TrueNAS container health tracks manager liveness. #}
-  {% do scaleset.x.healthcheck.set_custom_test(["CMD-SHELL", 'grep -azFxq /usr/local/bin/runnerhub-scaleset /proc/1/cmdline']) %}
-  {% do scaleset.x.healthcheck.set_interval(5) %}
-  {% do scaleset.x.healthcheck.set_timeout(2) %}
-  {% do scaleset.x.healthcheck.set_retries(24) %}
-  {% do scaleset.x.healthcheck.set_start_period(5) %}
-  {% do scaleset.x.environment.add_env("RUNNERHUB_DYNAMIC_CONFIG", "true") %}
-  {% do scaleset.x.environment.add_env("RUNNERHUB_CONTROL_URL", "http://%s:%d"|format(values.consts.control_container_name, values.consts.internal_web_port)) %}
-  {% do scaleset.x.environment.add_env("RUNNERHUB_CONTROL_TOKEN_FILE", "/run/runnerhub-secrets/scaleset-key") %}
-  {% if existing_app %}
-    {% do scaleset.x.environment.add_env("RUNNERHUB_GITHUB_APP_CLIENT_ID", values.github.client_id) %}
-    {% do scaleset.x.environment.add_env("RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE", "/run/runnerhub-secrets/github-app.pem") %}
-  {% else %}
-    {% do scaleset.x.environment.add_env("RUNNERHUB_GITHUB_APP_DIR", "/github-app") %}
-    {% do scaleset.x.add_storage("/github-app", dict(values.storage.github_app, **{"read_only": true})) %}
-  {% endif %}
-  {% do scaleset.x.environment.add_env("RUNNERHUB_ALLOW_INSECURE_HTTP", "true") %}
-  {% do scaleset.x.add_storage("/var/lib/runnerhub-scaleset", values.storage.scaleset_state) %}
-  {% do scaleset.x.add_storage("/run/runnerhub-secrets", dict(values.storage.secrets, **{"read_only": true})) %}
+{# Receives jobs from GitHub. #}
+{% do scaleset.add_network(runnerhub_net) %}
+{% do scaleset.add_caps(["CHOWN", "SETGID", "SETUID"]) %}
+{% do scaleset.depends.add_dependency(values.consts.control_container_name, "service_healthy") %}
+{% do scaleset.depends.add_dependency(values.consts.agent_container_name, "service_healthy") %}
+{% do scaleset.labels.add_label("io.runnerhub.component", "scaleset") %}
+{# Match the Custom App: TrueNAS container health tracks manager liveness. #}
+{% do scaleset.healthcheck.set_custom_test(["CMD-SHELL", 'grep -azFxq /usr/local/bin/runnerhub-scaleset /proc/1/cmdline']) %}
+{% do scaleset.healthcheck.set_interval(5) %}
+{% do scaleset.healthcheck.set_timeout(2) %}
+{% do scaleset.healthcheck.set_retries(24) %}
+{% do scaleset.healthcheck.set_start_period(5) %}
+{% do scaleset.environment.add_env("RUNNERHUB_DYNAMIC_CONFIG", "true") %}
+{% do scaleset.environment.add_env("RUNNERHUB_CONTROL_URL", "http://%s:%d"|format(values.consts.control_container_name, values.consts.internal_web_port)) %}
+{% do scaleset.environment.add_env("RUNNERHUB_CONTROL_TOKEN_FILE", "/run/runnerhub-secrets/scaleset-key") %}
+{% if existing_app %}
+  {% do scaleset.environment.add_env("RUNNERHUB_GITHUB_APP_CLIENT_ID", values.github.client_id) %}
+  {% do scaleset.environment.add_env("RUNNERHUB_GITHUB_APP_PRIVATE_KEY_FILE", "/run/runnerhub-secrets/github-app.pem") %}
+{% else %}
+  {% do scaleset.environment.add_env("RUNNERHUB_GITHUB_APP_DIR", "/github-app") %}
+  {% do scaleset.add_storage("/github-app", dict(values.storage.github_app, **{"read_only": true})) %}
 {% endif %}
+{% do scaleset.environment.add_env("RUNNERHUB_ALLOW_INSECURE_HTTP", "true") %}
+{% do scaleset.add_storage("/var/lib/runnerhub-scaleset", values.storage.scaleset_state) %}
+{% do scaleset.add_storage("/run/runnerhub-secrets", dict(values.storage.secrets, **{"read_only": true})) %}
 
 {% do tpl.portals.add(values.network.web_port) %}
 {% do tpl.notes.declare_risk("docker_access") %}

@@ -3,8 +3,6 @@ groups:
     description: Configure RunnerHub
   - name: GitHub App Configuration
     description: Configure the GitHub App used by RunnerHub
-  - name: Alert Configuration
-    description: Configure fleet alert notifications
   - name: Network Configuration
     description: Configure network access
   - name: Storage Configuration
@@ -31,47 +29,6 @@ questions:
     schema:
       type: dict
       attrs:
-        - variable: enable_scaleset
-          label: Enable GitHub Scale-Set Listener
-          description: Enable the RunnerHub scale-set listener after the control plane and Docker agent are healthy.
-          schema:
-            type: boolean
-            default: true
-        - variable: diagnostics_enabled
-          label: Enable Agent Diagnostics
-          description: Enable RunnerHub agent diagnostics.
-          schema:
-            type: boolean
-            default: false
-        - variable: admission_fairness
-          label: Fair Scheduling Between Pools
-          description: |
-            When several runner pools compete for the same machine, start waiting jobs in the order their pools began waiting.
-            Without it, a busy pool can keep other pools waiting.
-          schema:
-            type: boolean
-            default: false
-        - variable: database_snapshots
-          label: Database Snapshots
-          description: |
-            Saves a copy of the RunnerHub database in the data storage every day and before each upgrade.
-            Snapshots do not replace backups of the app storage.
-          schema:
-            type: boolean
-            default: true
-        - variable: stuck_job_watchdog
-          label: Stuck Job Watchdog
-          description: |
-            Detects queued GitHub jobs that no runner picks up.
-            Report Only records them in the RunnerHub audit log and never cancels or re-runs a workflow.
-          schema:
-            type: string
-            default: "off"
-            enum:
-              - value: "off"
-                description: "Off"
-              - value: dry-run
-                description: Report Only
         - variable: metrics_key
           label: Prometheus Metrics Key
           description: |
@@ -86,7 +43,7 @@ questions:
             valid_chars_error: Must be at least 32 letters, digits, "-" or "_", or left blank.
         - variable: additional_envs
           label: Additional Environment Variables
-          description: Extra settings for the control plane. Names the app already sets are refused.
+          description: Settings for the control plane.
           schema:
             type: list
             default: []
@@ -112,12 +69,6 @@ questions:
     schema:
       type: dict
       attrs:
-        - variable: enabled
-          label: Enable GitHub Integration
-          description: Turn off to try RunnerHub without connecting it to GitHub.
-          schema:
-            type: boolean
-            default: true
         - variable: public_url
           label: Public URL
           description: |
@@ -127,7 +78,6 @@ questions:
           schema:
             type: string
             required: true
-            show_if: [["enabled", "=", true]]
         - variable: setup_method
           label: GitHub App Setup
           description: |
@@ -137,7 +87,6 @@ questions:
             type: string
             default: dashboard
             required: true
-            show_if: [["enabled", "=", true]]
             enum:
               - value: dashboard
                 description: Create From Dashboard
@@ -150,20 +99,20 @@ questions:
             type: int
             min: 1
             required: true
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+            show_if: [["setup_method", "=", "existing"]]
         - variable: client_id
           label: GitHub App Client ID
           schema:
             type: string
             required: true
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+            show_if: [["setup_method", "=", "existing"]]
         - variable: app_slug
           label: GitHub App Slug
           description: URL slug of the GitHub App, for example runnerhub-my-org.
           schema:
             type: string
             required: true
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+            show_if: [["setup_method", "=", "existing"]]
         - variable: owner
           label: RunnerHub Owner
           description: |
@@ -174,7 +123,7 @@ questions:
             required: true
             valid_chars: "^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
             valid_chars_error: Enter the name in your GitHub profile address, without "@".
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+            show_if: [["setup_method", "=", "existing"]]
         - variable: client_secret
           label: GitHub App Client Secret
           schema:
@@ -182,7 +131,7 @@ questions:
             required: true
             private: true
             max_length: 4096
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
+            show_if: [["setup_method", "=", "existing"]]
         - variable: private_key
           label: GitHub App Private Key (PEM)
           description: Paste the complete PEM private key generated for the GitHub App.
@@ -191,91 +140,7 @@ questions:
             required: true
             private: true
             max_length: 65535
-            show_if: [["enabled", "=", true], ["setup_method", "=", "existing"]]
-
-  - variable: alerts
-    label: ""
-    group: Alert Configuration
-    schema:
-      type: dict
-      attrs:
-        - variable: enabled
-          label: Send Fleet Alerts to a Webhook
-          description: Notifies an HTTPS endpoint, ntfy topic, or Slack or Discord channel when a fleet alert persists, and again when it resolves.
-          schema:
-            type: boolean
-            default: false
-        - variable: webhook_url
-          label: Webhook URL
-          description: |
-            Treat this URL as a secret. For ntfy, include the topic, for example https://ntfy.example.com/my-topic.
-          schema:
-            type: string
-            required: true
-            private: true
-            max_length: 2048
-            show_if: [["enabled", "=", true]]
-        - variable: format
-          label: Format
-          schema:
-            type: string
-            default: json
-            show_if: [["enabled", "=", true]]
-            enum:
-              - value: json
-                description: JSON
-              - value: ntfy
-                description: ntfy
-              - value: slack
-                description: Slack
-              - value: discord
-                description: Discord
-        - variable: token
-          label: Access Token
-          description: Optional. Sent as an Authorization Bearer header.
-          schema:
-            type: string
-            default: ""
-            private: true
-            max_length: 4096
-            show_if: [["enabled", "=", true]]
-        - variable: signing_secret
-          label: Signing Secret
-          description: Optional. Signs each request with HMAC-SHA256.
-          schema:
-            type: string
-            default: ""
-            private: true
-            max_length: 4096
-            show_if: [["enabled", "=", true]]
-        - variable: min_severity
-          label: Minimum Severity
-          schema:
-            type: string
-            default: warning
-            show_if: [["enabled", "=", true]]
-            enum:
-              - value: warning
-                description: Warning
-              - value: critical
-                description: Critical Only
-        - variable: delay_minutes
-          label: Delay (Minutes)
-          description: How long a problem must last before a notification is sent.
-          schema:
-            type: int
-            min: 2
-            max: 1440
-            default: 5
-            show_if: [["enabled", "=", true]]
-        - variable: allow_http
-          label: Allow Unencrypted HTTP
-          description: |
-            Only needed for an http:// URL that uses a host name. Alert contents and the token are sent unencrypted.
-          schema:
-            type: boolean
-            default: false
-            show_if: [["enabled", "=", true]]
+            show_if: [["setup_method", "=", "existing"]]
 
   - variable: network
     label: ""
@@ -284,22 +149,29 @@ questions:
       type: dict
       attrs:
         - variable: web_port
-          label: Web UI Port
+          label: WebUI Port
           schema:
             type: dict
             attrs:
               - variable: bind_mode
                 label: Port Bind Mode
+                description: |
+                  The port bind mode.</br>
+                  - Publish: The port will be published on the host for external access.</br>
+                  - Expose: The port will be exposed for inter-container communication.</br>
+                  - None: The port will not be exposed or published.</br>
+                  Note: If the Dockerfile defines an EXPOSE directive,
+                  the port will still be exposed for inter-container communication regardless of this setting.
                 schema:
                   type: string
-                  default: published
+                  default: "published"
                   enum:
-                    - value: published
-                      description: Publish port on the host
-                    - value: exposed
-                      description: Expose only to other containers
+                    - value: "published"
+                      description: Publish port on the host for external access
+                    - value: "exposed"
+                      description: Expose port for inter-container communication
                     - value: ""
-                      description: Do not expose the port
+                      description: None
               - variable: port_number
                 label: Port Number
                 schema:
@@ -310,7 +182,7 @@ questions:
                   required: true
               - variable: host_ips
                 label: Host IPs
-                description: IP addresses on the TrueNAS host to bind. Empty binds all addresses.
+                description: IPs on the host to bind this port
                 schema:
                   type: list
                   show_if: [["bind_mode", "=", "published"]]
@@ -362,11 +234,11 @@ questions:
                                     required: true
                                     enum:
                                       - value: runnerhub-control
-                                        description: Control plane
+                                        description: runnerhub-control
                                       - value: runnerhub-agent
-                                        description: Docker host agent
+                                        description: runnerhub-agent
                                       - value: runnerhub-scaleset
-                                        description: GitHub scale-set listener
+                                        description: runnerhub-scaleset
                                 - variable: config
                                   label: Container Network Configuration
                                   schema:
@@ -430,17 +302,21 @@ questions:
             attrs:
               - variable: type
                 label: Type
+                description: |
+                  ixVolume: Is dataset created automatically by the system.</br>
+                  Host Path: Is a path that already exists on the system.
                 schema:
                   type: string
                   required: true
-                  default: ix_volume
+                  default: "ix_volume"
                   enum:
-                    - value: ix_volume
-                      description: ixVolume managed by TrueNAS
-                    - value: host_path
-                      description: Existing host path
+                    - value: "host_path"
+                      description: Host Path (Path that already exists on the system)
+                    - value: "ix_volume"
+                      description: ixVolume (Dataset created automatically by the system)
               - variable: ix_volume_config
                 label: ixVolume Configuration
+                description: The configuration for the ixVolume dataset.
                 schema:
                   type: dict
                   show_if: [["type", "=", "ix_volume"]]
@@ -449,11 +325,13 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
                     - variable: dataset_name
                       label: Dataset Name
+                      description: The name of the dataset to use for storage.
                       schema:
                         type: string
                         required: true
@@ -473,6 +351,7 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
@@ -486,6 +365,7 @@ questions:
                           - normalize/acl
                     - variable: path
                       label: Host Path
+                      description: The host path to use for storage.
                       schema:
                         type: hostpath
                         show_if: [["acl_enable", "=", false]]
@@ -499,17 +379,21 @@ questions:
             attrs:
               - variable: type
                 label: Type
+                description: |
+                  ixVolume: Is dataset created automatically by the system.</br>
+                  Host Path: Is a path that already exists on the system.
                 schema:
                   type: string
                   required: true
-                  default: ix_volume
+                  default: "ix_volume"
                   enum:
-                    - value: ix_volume
-                      description: ixVolume managed by TrueNAS
-                    - value: host_path
-                      description: Existing host path
+                    - value: "host_path"
+                      description: Host Path (Path that already exists on the system)
+                    - value: "ix_volume"
+                      description: ixVolume (Dataset created automatically by the system)
               - variable: ix_volume_config
                 label: ixVolume Configuration
+                description: The configuration for the ixVolume dataset.
                 schema:
                   type: dict
                   show_if: [["type", "=", "ix_volume"]]
@@ -518,11 +402,13 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
                     - variable: dataset_name
                       label: Dataset Name
+                      description: The name of the dataset to use for storage.
                       schema:
                         type: string
                         required: true
@@ -542,6 +428,7 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
@@ -555,6 +442,7 @@ questions:
                           - normalize/acl
                     - variable: path
                       label: Host Path
+                      description: The host path to use for storage.
                       schema:
                         type: hostpath
                         show_if: [["acl_enable", "=", false]]
@@ -568,17 +456,21 @@ questions:
             attrs:
               - variable: type
                 label: Type
+                description: |
+                  ixVolume: Is dataset created automatically by the system.</br>
+                  Host Path: Is a path that already exists on the system.
                 schema:
                   type: string
                   required: true
-                  default: ix_volume
+                  default: "ix_volume"
                   enum:
-                    - value: ix_volume
-                      description: ixVolume managed by TrueNAS
-                    - value: host_path
-                      description: Existing host path
+                    - value: "host_path"
+                      description: Host Path (Path that already exists on the system)
+                    - value: "ix_volume"
+                      description: ixVolume (Dataset created automatically by the system)
               - variable: ix_volume_config
                 label: ixVolume Configuration
+                description: The configuration for the ixVolume dataset.
                 schema:
                   type: dict
                   show_if: [["type", "=", "ix_volume"]]
@@ -587,11 +479,13 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
                     - variable: dataset_name
                       label: Dataset Name
+                      description: The name of the dataset to use for storage.
                       schema:
                         type: string
                         required: true
@@ -611,6 +505,7 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
@@ -624,6 +519,7 @@ questions:
                           - normalize/acl
                     - variable: path
                       label: Host Path
+                      description: The host path to use for storage.
                       schema:
                         type: hostpath
                         show_if: [["acl_enable", "=", false]]
@@ -637,17 +533,21 @@ questions:
             attrs:
               - variable: type
                 label: Type
+                description: |
+                  ixVolume: Is dataset created automatically by the system.</br>
+                  Host Path: Is a path that already exists on the system.
                 schema:
                   type: string
                   required: true
-                  default: ix_volume
+                  default: "ix_volume"
                   enum:
-                    - value: ix_volume
-                      description: ixVolume managed by TrueNAS
-                    - value: host_path
-                      description: Existing host path
+                    - value: "host_path"
+                      description: Host Path (Path that already exists on the system)
+                    - value: "ix_volume"
+                      description: ixVolume (Dataset created automatically by the system)
               - variable: ix_volume_config
                 label: ixVolume Configuration
+                description: The configuration for the ixVolume dataset.
                 schema:
                   type: dict
                   show_if: [["type", "=", "ix_volume"]]
@@ -656,11 +556,13 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
                     - variable: dataset_name
                       label: Dataset Name
+                      description: The name of the dataset to use for storage.
                       schema:
                         type: string
                         required: true
@@ -680,6 +582,7 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
@@ -693,6 +596,7 @@ questions:
                           - normalize/acl
                     - variable: path
                       label: Host Path
+                      description: The host path to use for storage.
                       schema:
                         type: hostpath
                         show_if: [["acl_enable", "=", false]]
@@ -706,17 +610,21 @@ questions:
             attrs:
               - variable: type
                 label: Type
+                description: |
+                  ixVolume: Is dataset created automatically by the system.</br>
+                  Host Path: Is a path that already exists on the system.
                 schema:
                   type: string
                   required: true
-                  default: ix_volume
+                  default: "ix_volume"
                   enum:
-                    - value: ix_volume
-                      description: ixVolume managed by TrueNAS
-                    - value: host_path
-                      description: Existing host path
+                    - value: "host_path"
+                      description: Host Path (Path that already exists on the system)
+                    - value: "ix_volume"
+                      description: ixVolume (Dataset created automatically by the system)
               - variable: ix_volume_config
                 label: ixVolume Configuration
+                description: The configuration for the ixVolume dataset.
                 schema:
                   type: dict
                   show_if: [["type", "=", "ix_volume"]]
@@ -725,11 +633,13 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
                     - variable: dataset_name
                       label: Dataset Name
+                      description: The name of the dataset to use for storage.
                       schema:
                         type: string
                         required: true
@@ -749,6 +659,7 @@ questions:
                   attrs:
                     - variable: acl_enable
                       label: Enable ACL
+                      description: Enable ACL for the storage.
                       schema:
                         type: boolean
                         default: false
@@ -762,6 +673,7 @@ questions:
                           - normalize/acl
                     - variable: path
                       label: Host Path
+                      description: The host path to use for storage.
                       schema:
                         type: hostpath
                         show_if: [["acl_enable", "=", false]]
@@ -960,11 +872,11 @@ questions:
                         required: true
                         enum:
                           - value: runnerhub-control
-                            description: Control plane
+                            description: runnerhub-control
                           - value: runnerhub-agent
-                            description: Docker host agent
+                            description: runnerhub-agent
                           - value: runnerhub-scaleset
-                            description: GitHub scale-set listener
+                            description: runnerhub-scaleset
 
   - variable: resources
     label: ""

@@ -537,3 +537,12 @@ func saveDeployerSecret(dir, name, value string) error {
 	}
 	return os.WriteFile(filepath.Join(secrets, name), []byte(value+"\n"), 0o600)
 }
+
+func TestDeployerCanBeTurnedOff(t *testing.T) {
+	for value, want := range map[string]bool{"": true, "true": true, "false": false} {
+		t.Setenv("RUNNERHUB_DEPLOYER_ENABLED", value)
+		if got := newDeployerBootstrap(t.TempDir()) != nil; got != want {
+			t.Errorf("RUNNERHUB_DEPLOYER_ENABLED=%q: enabled %v, want %v", value, got, want)
+		}
+	}
+}

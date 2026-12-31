@@ -754,7 +754,7 @@ test('history search pages results without requiring a full worker snapshot',asy
 });
 test('worker history says what is deleted, that it is final and that a backup comes first',async()=>{
   const html=fs.readFileSync(__dirname+'/index.html','utf8');
-  assert.match(html,/id="history-retention"[^>]*>[^<]*RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane[^<]*TrueNAS catalog app has no field for it[^<]*can't be undone[^<]*backup first/);
+  assert.match(html,/id="history-retention"[^>]*>[^<]*RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane[^<]*TrueNAS catalog app, add it under Additional Environment Variables[^<]*can't be undone[^<]*backup first/);
   const url='/api/v1/workers/history?limit=20&offset=0&repository=&state=&search=';
   for(const [retentionDays,retentionHeldBack] of [[undefined,undefined],[200,undefined],[200,true]]){
     const {ctx,element}=createDashboard({[url]:{items:[],total:0,retentionDays,retentionHeldBack}});
@@ -4645,6 +4645,59 @@ test('a viewer or operator refused the deployer status sees no failure warning',
   assert.match(element('data-freshness').textContent,/^Updated · /);
   assert.equal(element('fleet-data-warning').textContent,'');
   assert.equal(element('deployer-summary').textContent,'Admin only');
+});
+
+test('Deployments is hidden when the redeployer is turned off, except while CI is paused',async()=>{
+  const endpoints={
+    '/api/v1/deployer/status':{available:false,disabled:true,detail:'the TrueNAS redeployer is turned off'},
+    '/api/v1/maintenance':{paused:false},
+    '/api/v1/hosts':[{id:'h1',name:'nas',provider:'docker',state:'online'}]
+  };
+  const dashboard=createDashboard(endpoints);
+  const {ctx,element,location}=dashboard;
+  const link=element('deployments-link');
+  const hidden=id=>element(id).classList.contains('hidden');
+  Object.assign(link,{dataset:{page:'deployments'},getAttribute:()=>'#deployments-section'});
+  ctx.links=[{dataset:{page:'overview'},getAttribute:()=>'#overview-section'},link];
+  const page=()=>vm.runInContext("dashboardPageFromHash('#deployments-section',links)",ctx);
+  vm.runInContext('var shown=0,portChecks=0;showPageFromHash=()=>{shown++};renderDeployerPortHosts=()=>{portChecks++}',ctx);
+  location.hash='#deployments-section';
+  assert.equal(page(),'deployments');
+
+  await vm.runInContext('refresh()',ctx);
+  assert.ok(hidden('deployments-link')&&hidden('deployer-managed')&&hidden('deployer-setup'));
+  assert.equal(page(),'overview');
+  assert.equal(ctx.shown,1);
+  assert.equal(ctx.portChecks,0,'no port check on the host');
+
+  // Another refresh changes nothing, so it must not scroll the open page.
+  await vm.runInContext('refresh()',ctx);
+  assert.equal(ctx.shown,1);
+
+  endpoints['/api/v1/maintenance']={paused:true,activeWorkers:0,phase:'ready_to_redeploy',generation:'mnt-abc'};
+  await vm.runInContext('refresh()',ctx);
+  assert.ok(!hidden('deployments-link')&&hidden('deployer-managed')&&hidden('deployer-setup'));
+  assert.equal(page(),'deployments');
+  assert.match(element('deployer-status').innerHTML,/data-maintenance-resume="mnt-abc"/);
+
+  // Viewers are refused the status, and the refusal says that the feature is off.
+  endpoints['/api/v1/maintenance']={paused:false};
+  endpoints['/api/v1/deployer/status']=httpError(403,'the TrueNAS redeployer is turned off on this RunnerHub');
+  await vm.runInContext('refresh()',ctx);
+  assert.ok(hidden('deployments-link'));
+  assert.equal(element('fleet-data-warning').textContent,'');
+
+  // A failed read is not a sign that the feature is on.
+  endpoints['/api/v1/deployer/status']=new Error('boom');
+  await vm.runInContext('refresh()',ctx);
+  assert.ok(hidden('deployments-link'));
+  await vm.runInContext('delete snapshot.deployer;refresh()',ctx);
+  assert.equal(ctx.portChecks,0);
+
+  endpoints['/api/v1/deployer/status']={available:true,configured:false};
+  await vm.runInContext('refresh()',ctx);
+  assert.ok(!hidden('deployments-link')&&!hidden('deployer-managed')&&!hidden('deployer-setup'));
+  assert.equal(ctx.portChecks,1);
 });
 
 test('a sign-in status failure is cleared once the status loads again',async()=>{

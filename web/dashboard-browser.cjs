@@ -174,7 +174,7 @@ async function signingOutClearsThePage(browser,fixture){
    const path=new URL(route.request().url()).pathname;
    if(refused)return route.fulfill({...html,status:403});
    const json={'/api/v1/hosts':[host],'/api/v1/pools':[pool],'/api/v1/workers':[worker],
-    '/api/v1/workers/history':{items:[worker],total:1},'/api/v1/deployer/status':{available:false},
+    '/api/v1/workers/history':{items:[worker],total:1},'/api/v1/deployer/status':{available:false,disabled:true},
     '/api/v1/maintenance':{paused:false},'/api/v1/pools/recommendations':{},'/api/v1/latency':{pools:[]},
     '/api/v1/operations':[{id:'o',target:M,state:'working'}],'/api/v1/operations/o':{id:'o',target:M,state:'working'},
     '/api/v1/github/connected-repositories':[{fullName:M+'/private',private:true,installationId:42}],
@@ -190,6 +190,9 @@ async function signingOutClearsThePage(browser,fixture){
   await page.goto(process.env.RUNNERHUB_BROWSER_URL+'/?h_repository='+M+'#activity');
   await freshness('Updated');
   await page.waitForFunction(marker=>document.getElementById('history-results').textContent.includes(marker),M);
+  // The redeployer is turned off for this person, which hides its page. That goes back too.
+  const deploymentsHidden=()=>page.evaluate(()=>document.getElementById('deployments-link').classList.contains('hidden'));
+  await page.waitForFunction(()=>document.getElementById('deployments-link').classList.contains('hidden'));
   const real=await left();
   for(const id of ['hosts','history-results','history-repo','machine-operations','preflight-repo-options','history-host-options','machine-bootstrap-status'])
    assert.ok(real.some(x=>x.endsWith('#'+id)),way+': the fixture does not fill '+id);
@@ -223,6 +226,7 @@ async function signingOutClearsThePage(browser,fixture){
   }else await page.evaluate(id=>document.querySelector(id).click(),click||'#refresh-now');
   await freshness('Sign in required');
   assert.deepEqual(await left(),[],way);
+  assert.equal(await deploymentsHidden(),false,way);
   assert.doesNotMatch(page.url(),/MARKER/,way);
   for(const answer of late.splice(0))await answer();
   if(wait)await page.clock.runFor(100);
@@ -235,6 +239,7 @@ async function signingOutClearsThePage(browser,fixture){
   await page.waitForFunction(marker=>document.getElementById('machine-operations').textContent.includes(marker),M);
   await page.evaluate(()=>{document.getElementById('history-results').textContent='';document.getElementById('history-apply').click()});
   await page.waitForFunction(marker=>document.getElementById('history-results').textContent.includes(marker),M);
+  await page.waitForFunction(()=>document.getElementById('deployments-link').classList.contains('hidden'));
   assert.deepEqual(errors,[],way);
   await context.close();
  }));

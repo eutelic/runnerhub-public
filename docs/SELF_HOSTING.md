@@ -21,10 +21,10 @@ RunnerHub does not need any inbound connection from GitHub. No webhooks or publi
 
 ## 1. Download the release bundle
 
-Download the bundle and `runnerhub-selfhost-SHA256SUMS` from the [same release](https://github.com/eutelic/runnerhub-public/releases). In the download folder, replace `v0.1.3` below with your version. Check that the bundle says `OK` before unpacking it:
+Download the bundle and `runnerhub-selfhost-SHA256SUMS` from the [same release](https://github.com/eutelic/runnerhub-public/releases). In the download folder, replace `v0.1.4` below with your version. Check that the bundle says `OK` before unpacking it:
 
 ```bash
-version=v0.1.3
+version=v0.1.4
 sha256sum -c runnerhub-selfhost-SHA256SUMS &&
   tar -xzf "runnerhub-selfhost-$version.tar.gz" &&
   cd "runnerhub-selfhost-$version"
@@ -475,7 +475,7 @@ Then use **Send test notification** under Fleet alerts on the dashboard (admins 
 | `RUNNERHUB_ALERT_WEBHOOK_ALLOW_HTTP` | `false` | Allows an `http://` URL with a public address or a host name. |
 | `RUNNERHUB_ALERT_WEBHOOK_DESTINATIONS` | empty | More destinations, as described below. |
 
-The URL, token, signing secret and list of destinations can each come from a file instead: add `_FILE` to the name. The TrueNAS template passes these through, and the file can go in its secrets directory. In the TrueNAS catalog app, use the Alert Configuration section, which supports one destination. An invalid setting stops the control plane at startup.
+The URL, token, signing secret and list of destinations can each come from a file instead: add `_FILE` to the name. The TrueNAS template passes these through, and the file can go in its secrets directory. In the TrueNAS catalog app, add these variables under **Additional Environment Variables**. An invalid setting stops the control plane at startup.
 
 ### More than one destination
 
@@ -602,7 +602,7 @@ The day limits only apply once the control plane has run for a while without a b
 
 ### Delete old history
 
-By default RunnerHub keeps finished workers, operations, alerts and CI records forever, so the database grows with every job. To delete old ones, set `RUNNERHUB_HISTORY_RETENTION_DAYS` on the control plane to the number of days to keep them, at least `150`. With a smaller value the control plane refuses to start, because its own reports read that far back. `0`, the default, keeps everything. The Compose files pass the setting on. The TrueNAS catalog app has no field for it.
+By default RunnerHub keeps finished workers, operations, alerts and CI records forever, so the database grows with every job. To delete old ones, set `RUNNERHUB_HISTORY_RETENTION_DAYS` on the control plane to the number of days to keep them, at least `150`. With a smaller value the control plane refuses to start, because its own reports read that far back. `0`, the default, keeps everything. The Compose files pass the setting on. In the TrueNAS catalog app, add it under **Additional Environment Variables**.
 
 **Deleting can't be undone.** [Make a backup](#backups) first, and keep a copy outside the backup folder, because old snapshots are removed. Setting the value back to `0` stops further deletion but restores nothing. The age is measured with the control plane's clock, so [keep that clock right](#deletion-and-the-clock).
 

@@ -2,16 +2,16 @@ images:
   # The control plane. TrueNAS takes the catalog app_version from this tag.
   image:
     repository: ghcr.io/eutelic/runnerhub-control
-    tag: "v0.1.2@sha256:cbee6d3d82e979a1fbd1c5a36328b8aac6a2235ce1d0767baa50a8d20479a610"
+    tag: "v0.1.3@sha256:977271d1ec32a60ffe64f2b4756e047b047757c76d16b034a4166cf521031d02"
   agent_image:
     repository: ghcr.io/eutelic/runnerhub-agent
-    tag: "v0.1.2@sha256:2604558990a79b81e11817061b6e23003302b63011e47b7402f33c199739b8f6"
+    tag: "v0.1.3@sha256:1bd10ed7588bdecd0a6afe2e9d4f86340580f202d9e4578497db350012d33928"
   bootstrap_image:
     repository: ghcr.io/eutelic/runnerhub-bootstrap
-    tag: "v0.1.2@sha256:3557a72ba97441801e03fb81fd42d6809c23b7bcaa610ee5daeba9c8a54de406"
+    tag: "v0.1.3@sha256:4587c53b300ab6ff2566fb79345f047cb24b08a70951eec905c4746e7367577b"
   scaleset_image:
     repository: ghcr.io/eutelic/runnerhub-scaleset
-    tag: "v0.1.2@sha256:69dbcc04a8dcda5b5a2056f77da40ebf83738a4381480a6a0ce3149abf251144"
+    tag: "v0.1.3@sha256:cebe8469f3395192a6ae3257b6b1f97cd206ed08bab75acae6c4637fc8351d71"
 
 consts:
   init_container_name: runnerhub-init
@@ -25,7 +25,7 @@ consts:
 
     Security notes:
     - Docker socket access is host-level authority. Only install RunnerHub if you trust it with this TrueNAS host.
-    - The catalog build fixes RUNNERHUB_PROVIDER=docker and does not use the TrueNAS middleware/midclt provider.
+    - This app does not use the TrueNAS API.
     - Privileged worker/DinD mode is disabled in the catalog build.
     - The app's CPU and memory limits apply to the RunnerHub services, not to worker containers created through Docker. Configure per-pool worker limits in RunnerHub.
 

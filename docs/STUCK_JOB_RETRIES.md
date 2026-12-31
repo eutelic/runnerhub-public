@@ -101,7 +101,7 @@ Then turn on retries in stages:
 
 To stop, set the mode to `dry-run` or `off`. First check Diagnostics for a run whose last `stuck_job_rerun` result is `cancel_requested`: RunnerHub won't re-run it after you switch.
 
-The TrueNAS catalog app offers only `off` and `dry-run`.
+In the TrueNAS catalog app, add the variables under **Additional Environment Variables**.
 
 ## Reading the events
 

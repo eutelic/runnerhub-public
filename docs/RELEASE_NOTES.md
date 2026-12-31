@@ -1,5 +1,21 @@
 # Release notes
 
+## v0.1.4
+
+**Alpha for trusted private repositories.** A small release: you can turn off the TrueNAS redeployer.
+
+- **New setting `RUNNERHUB_DEPLOYER_ENABLED`.** Set it to `false` on the control plane if you use neither the **Deployments** page nor automatic redeploys of your TrueNAS apps. The control plane then never calls the TrueNAS API, does no automatic redeploys and hides that page. While new jobs are paused the page stays, because it has the button that resumes them. A redeployer you installed stays on your TrueNAS until you remove its app there.
+- **Nothing changes if you leave it out.** The default is `true`.
+- **With Docker Compose, the setting needs this release's Compose file.** Older ones don't pass it on.
+
+### Upgrading from v0.1.3
+
+Follow the [upgrade instructions](SELF_HOSTING.md#upgrading) and keep your `.env`. On TrueNAS, follow [its upgrade steps](../deploy/truenas/README.md#upgrading-runnerhub-itself-to-a-published-release). The agents have no changes. You can upgrade those on your other machines later; until then the dashboard shows them as outdated.
+
+You can also upgrade straight from an older version. Read its notes below first.
+
+The [limits of v0.1.3](#known-limits) still apply.
+
 ## v0.1.3
 
 **Alpha for trusted private repositories.** A large job history no longer slows down new jobs, and RunnerHub names the machine that keeps failing.

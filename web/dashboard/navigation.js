@@ -1,4 +1,5 @@
 // Dashboard navigation feature. Bundled into a private scope; see docs/DASHBOARD.md.
+let showPageFromHash=()=>{}; // Set once the page navigation is ready.
 function initPageNav(){
   const links=[...document.querySelectorAll('.page-nav a[data-page]')];
   const views=[...document.querySelectorAll('[data-page-view]')];
@@ -53,13 +54,14 @@ function initPageNav(){
   });
   window.addEventListener('popstate',activateFromHash);
   window.addEventListener('hashchange',activateFromHash);
+  showPageFromHash=activateFromHash;
   activateFromHash();
 }
 // Shared investigation links use the short #activity form; nav links use
-// the section IDs. Both, and the bare page name, select the same page.
+// the section IDs. Both, and the bare page name, select the same page. A hidden link has no page.
 function dashboardPageFromHash(hash,links=[...document.querySelectorAll('.page-nav a[data-page]')]){
   const value=String(hash||'').replace(/^\/(?=#)/,'');
-  const match=links.find(link=>link.getAttribute('href')===value||'#'+link.dataset.page===value);
+  const match=links.find(link=>!link.classList?.contains('hidden')&&(link.getAttribute('href')===value||'#'+link.dataset.page===value));
   return match?.dataset.page||links[0]?.dataset.page||'overview';
 }
 function activityPageVisible(){

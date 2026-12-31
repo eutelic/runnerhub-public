@@ -132,21 +132,11 @@ func main() {
 	if appSetupMode {
 		appSetup = newAppSetup(appDir, publicURL, filepath.Join(authStateDir(dbPath), githubauth.OwnerFileName), owner, authm, stop)
 	}
-	deployerBootstrap := &deployer.BootstrapManager{
-		Root:             deployerRoot,
-		MaintenanceToken: strings.TrimSpace(os.Getenv("RUNNERHUB_ADMIN_KEY")),
-		LegacyTrueNAS: deployer.TrueNASConfig{
-			Endpoint:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_URL")),
-			Username:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_USERNAME")),
-			CAFile:             strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_CA_FILE")),
-			InsecureSkipVerify: boolEnv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_INSECURE", false),
-		},
-	}
 	trustedProxies, err := apihttp.ParseTrustedProxies(os.Getenv("RUNNERHUB_TRUSTED_PROXY_CIDRS"))
 	if err != nil {
 		log.Fatalf("RUNNERHUB_TRUSTED_PROXY_CIDRS: %v", err)
 	}
-	svc := &apihttp.Service{TrustedProxies: trustedProxies, Exposure: &githubrunner.ExposureStatus{}, Store: st, GitHub: gh, Catalog: catalog, GitHubAuth: githubBrowser, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: allowed, MaxResources: core.Resources{CPUMillis: 64000, MemoryBytes: 256 << 30}, RequirePinnedImages: boolEnv("RUNNERHUB_REQUIRE_PINNED_IMAGES", true), AllowPrivileged: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false)}, Metrics: metrics, Auth: authm, MCP: grants, Cache: cacheStore, Static: webui.Handler(), MachineBootstrap: machinebootstrap.SSH{}, MachineBootstrapURL: publicURL, MachineAgentImage: env("RUNNERHUB_MACHINE_AGENT_IMAGE", "ghcr.io/eutelic/runnerhub-agent:latest"), AgentUpdateTargetImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_IMAGE"), AgentUpdateTargetRevision: os.Getenv("RUNNERHUB_AGENT_UPDATE_REVISION"), AgentUpdateHelperImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_HELPER_IMAGE"), AgentUpdateEnabled: boolEnv("RUNNERHUB_AGENT_UPDATE_ENABLED", false), ControlPlaneRevision: version, DeployerBootstrap: deployerBootstrap}
+	svc := &apihttp.Service{TrustedProxies: trustedProxies, Exposure: &githubrunner.ExposureStatus{}, Store: st, GitHub: gh, Catalog: catalog, GitHubAuth: githubBrowser, Hub: hub, Scheduler: scheduler.Scheduler{Store: st}, Policy: policy.Engine{AllowedImages: allowed, MaxResources: core.Resources{CPUMillis: 64000, MemoryBytes: 256 << 30}, RequirePinnedImages: boolEnv("RUNNERHUB_REQUIRE_PINNED_IMAGES", true), AllowPrivileged: boolEnv("RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", false)}, Metrics: metrics, Auth: authm, MCP: grants, Cache: cacheStore, Static: webui.Handler(), MachineBootstrap: machinebootstrap.SSH{}, MachineBootstrapURL: publicURL, MachineAgentImage: env("RUNNERHUB_MACHINE_AGENT_IMAGE", "ghcr.io/eutelic/runnerhub-agent:latest"), AgentUpdateTargetImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_IMAGE"), AgentUpdateTargetRevision: os.Getenv("RUNNERHUB_AGENT_UPDATE_REVISION"), AgentUpdateHelperImage: os.Getenv("RUNNERHUB_AGENT_UPDATE_HELPER_IMAGE"), AgentUpdateEnabled: boolEnv("RUNNERHUB_AGENT_UPDATE_ENABLED", false), ControlPlaneRevision: version, DeployerBootstrap: newDeployerBootstrap(deployerRoot), DeployerRoot: deployerRoot}
 	if appSetup != nil {
 		svc.GitHubAppSetup = appSetup
 	}
@@ -535,6 +525,24 @@ func durationEnv(k string, d time.Duration) time.Duration {
 		log.Fatalf("%s must be a non-negative duration such as 2h", k)
 	}
 	return parsed
+}
+
+// newDeployerBootstrap returns nil when the operator turned the TrueNAS
+// redeployer off. Nothing in the control plane then calls the TrueNAS API.
+func newDeployerBootstrap(root string) *deployer.BootstrapManager {
+	if !boolEnv("RUNNERHUB_DEPLOYER_ENABLED", true) {
+		return nil
+	}
+	return &deployer.BootstrapManager{
+		Root:             root,
+		MaintenanceToken: strings.TrimSpace(os.Getenv("RUNNERHUB_ADMIN_KEY")),
+		LegacyTrueNAS: deployer.TrueNASConfig{
+			Endpoint:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_URL")),
+			Username:           strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_USERNAME")),
+			CAFile:             strings.TrimSpace(os.Getenv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_CA_FILE")),
+			InsecureSkipVerify: boolEnv("RUNNERHUB_DEPLOYER_REPAIR_TRUENAS_INSECURE", false),
+		},
+	}
 }
 func boolEnv(k string, d bool) bool {
 	v := strings.TrimSpace(os.Getenv(k))

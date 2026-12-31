@@ -59,7 +59,9 @@ any change of person (see "Signing out and changing person"). A rejected API tok
 is named in the warning, and the token field is shown; a refusal that concerns only
 the GitHub session does not name the token. A proxy's HTML error page is reported as
 its status code. The deployer status is admin-only, so its refusal to viewers and
-operators is not a failure.
+operators is not a failure. When `RUNNERHUB_DEPLOYER_ENABLED` is `false`, the
+status says `disabled` (the refusal says "turned off") and the Deployments link is
+hidden, except while new jobs are paused: that page has the only resume button.
 
 The repository card, bulk connect and "Connect all" send `createOnly: true` to
 `POST /api/v1/github/connect`, which then answers 409 if the repository already

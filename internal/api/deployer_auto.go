@@ -46,7 +46,7 @@ func (s *Service) configureAutoPublishing(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("deployer is not configured"))
+		problem(w, http.StatusServiceUnavailable, errDeployerDisabled)
 		return
 	}
 	app := r.PathValue("app")

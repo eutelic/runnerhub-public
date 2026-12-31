@@ -11,7 +11,6 @@ for path in \
   "$app/README.md" \
   "$app/templates/docker-compose.yaml" \
   "$app/templates/test_values/basic-values.yaml" \
-  "$app/templates/test_values/github-dashboard-values.yaml" \
   "$app/templates/test_values/github-host-path-values.yaml"; do
   test -s "$path" || {
     echo "missing catalog file: $path" >&2
@@ -44,12 +43,12 @@ grep -Fq 'RUNNERHUB_ALLOW_PRIVILEGED_WORKERS", "false"' "$template"
 python3 - "$template" <<'PY'
 from pathlib import Path
 import sys
-expected = """scaleset.x.healthcheck.set_custom_test(["CMD-SHELL", 'grep -azFxq /usr/local/bin/runnerhub-scaleset /proc/1/cmdline'])"""
+expected = """scaleset.healthcheck.set_custom_test(["CMD-SHELL", 'grep -azFxq /usr/local/bin/runnerhub-scaleset /proc/1/cmdline'])"""
 if expected not in Path(sys.argv[1]).read_text():
     raise SystemExit("missing scaleset process liveness healthcheck")
 PY
-grep -Fq 'RUNNERHUB_ADMISSION_FAIRNESS", values.runnerhub.admission_fairness' "$template"
-grep -A8 -F 'variable: admission_fairness' "$app/questions.yaml" | grep -Fq 'default: false'
+# TrueNAS does not accept apps that use its API, which the Deployments page does.
+grep -Fq 'RUNNERHUB_DEPLOYER_ENABLED", "false"' "$template"
 grep -Fq 'private: true' "$app/questions.yaml"
 # The metrics key is a secret, and blank must leave the control plane unchanged.
 metrics_key="$(sed -n '/variable: metrics_key/,/valid_chars_error/p' "$app/questions.yaml")"
@@ -57,7 +56,7 @@ grep -Fq 'private: true' <<<"$metrics_key"
 grep -Fq 'default: ""' <<<"$metrics_key"
 grep -A1 -F '{% if values.runnerhub.metrics_key %}' "$template" | grep -Fq 'RUNNERHUB_VIEWER_KEY", values.runnerhub.metrics_key'
 grep -Fq 'host_path: /var/run/docker.sock' "$app/app.yaml"
-grep -Fq 'lib_version: 2.4.1' "$app/app.yaml"
+grep -Fq 'lib_version: 2.4.3' "$app/app.yaml"
 
 # Upstream conventions that reviewers check: a new app starts at 1.0.0, offers
 # the standard form fields and keeps its README short.
@@ -73,7 +72,7 @@ for name in control agent scaleset; do
 done
 # Without a shared network, adding only one service to another network cuts it off.
 grep -Fq 'tpl.networks.create_internal("runnerhub-net")' "$template"
-for service in control agent scaleset.x; do
+for service in control agent scaleset; do
   grep -Fq "do $service.add_network(runnerhub_net)" "$template"
 done
 test "$(sed '/x-readme:warnings:start/,$d' "$app/README.md" | wc -l)" -le 8

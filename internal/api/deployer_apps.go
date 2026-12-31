@@ -21,7 +21,7 @@ func (s *Service) deployerApps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("deployer is not configured"))
+		problem(w, http.StatusServiceUnavailable, errDeployerDisabled)
 		return
 	}
 	apps, err := s.DeployerBootstrap.ManagedApps(r.Context())
@@ -62,7 +62,7 @@ func (s *Service) setDeployerApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("deployer is not configured"))
+		problem(w, http.StatusServiceUnavailable, errDeployerDisabled)
 		return
 	}
 	var input struct {
@@ -103,7 +103,7 @@ func (s *Service) redeployApp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.DeployerBootstrap == nil {
-		problem(w, http.StatusServiceUnavailable, errors.New("deployer is not configured"))
+		problem(w, http.StatusServiceUnavailable, errDeployerDisabled)
 		return
 	}
 	// ContentLength is -1 for chunked bodies, so read one byte instead.

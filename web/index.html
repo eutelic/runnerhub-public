@@ -33,7 +33,7 @@
       <a href="#overview-section" data-page="overview">Overview</a>
       <a href="#active-runners-section" data-page="active">Active runners</a>
       <a href="#compute-section" data-page="compute">Compute</a>
-      <a href="#deployments-section" data-page="deployments">Deployments</a>
+      <a href="#deployments-section" data-page="deployments" id="deployments-link">Deployments</a>
       <a href="#repositories-section" data-page="repositories">Repositories</a>
       <a href="#activity-section" data-page="activity">Activity</a>
     </nav>
@@ -195,7 +195,7 @@
       </div>
       <div id="deployer-status" class="resource-note muted"></div>
       <button type="button" class="secondary compact hidden" id="repair-deployer">Repair deployer</button>
-      <div class="deployer-managed">
+      <div id="deployer-managed" class="deployer-managed">
         <div class="section-head">
           <div>
             <h3>TrueNAS apps</h3>
@@ -442,7 +442,7 @@
           <button type="button" id="history-next" class="secondary compact" disabled>Next</button>
         </div>
       </div>
-      <p id="history-retention" class="muted small">Finished records are kept until an admin sets RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane. The TrueNAS catalog app has no field for it. Deleting them can't be undone, so make a backup first.</p>
+      <p id="history-retention" class="muted small">Finished records are kept until an admin sets RUNNERHUB_HISTORY_RETENTION_DAYS on the control plane. In the TrueNAS catalog app, add it under Additional Environment Variables. Deleting them can't be undone, so make a backup first.</p>
     </section>
 
     <section id="ci-efficiency-section" class="card" data-page-view="activity">

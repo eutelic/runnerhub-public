@@ -18,6 +18,7 @@ import (
 	"github.com/eutelic/runnerhub/internal/agent"
 	"github.com/eutelic/runnerhub/internal/auth"
 	"github.com/eutelic/runnerhub/internal/core"
+	"github.com/eutelic/runnerhub/internal/deployer"
 	"github.com/eutelic/runnerhub/internal/githubrunner"
 	"github.com/eutelic/runnerhub/internal/policy"
 	"github.com/eutelic/runnerhub/internal/provider"
@@ -800,7 +801,7 @@ func TestDeployerStatusRefusalNamesAdminAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	handler := (&Service{Store: db, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("v:viewer:v,o:operator:o")})}).Handler()
+	handler := (&Service{Store: db, DeployerBootstrap: &deployer.BootstrapManager{}, Auth: auth.New(auth.Config{APIKeys: auth.ParseKeys("v:viewer:v,o:operator:o")})}).Handler()
 	for _, key := range []string{"v", "o"} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/deployer/status", nil)
 		req.Header.Set("Authorization", "Bearer "+key)

@@ -122,13 +122,27 @@ function maintenanceBanner(maintenance){
     maintenanceResumeControl(maintenance)+'</div>';
 }
 
+// With the redeployer turned off, the page has nothing to offer. The exception is
+// paused CI: the only button that resumes it is on this page.
+function renderDeployerPageVisibility(disabled,paused){
+  show(document.getElementById('deployer-managed'),!disabled);
+  show(document.getElementById('deployer-setup'),!disabled);
+  const link=document.getElementById('deployments-link');
+  const visible=!disabled||paused;
+  if(link.classList.contains('hidden')===!visible)return;
+  show(link,visible);
+  // Leaves the page if it was open, and opens it if the address asks for it.
+  if(/^#deployments/.test(location.hash))showPageFromHash();
+}
+
 function renderDeployerStatus(status,maintenance={}){
   maintenance=maintenance||{};
+  renderDeployerPageVisibility(Boolean(status?.disabled),Boolean(maintenance.paused));
   deployerBootstrapStatus=status||null;
   const outdated=Boolean(status?.outdated??String(status?.detail||'').includes('outdated'));
   show(els.repairDeployer,Boolean(status?.configured&&status.available!==false&&outdated));
   if(!status||status.available===false){
-    els.deployerSummary.textContent=maintenance.paused?'Draining CI':status?.adminOnly?'Admin only':'Unavailable';
+    els.deployerSummary.textContent=maintenance.paused?'Draining CI':status?.disabled?'Turned off':status?.adminOnly?'Admin only':'Unavailable';
     // Paused admissions must stay recoverable even when the deployer
     // bootstrap cannot be read.
     els.deployerStatus.innerHTML=esc(status?.detail||'Deployer bootstrap is unavailable on this RunnerHub instance.')+maintenanceBanner(maintenance);

@@ -1,26 +1,12 @@
 TZ: Etc/UTC
 
 runnerhub:
-  enable_scaleset: false
-  diagnostics_enabled: false
-  admission_fairness: false
-  database_snapshots: true
-  stuck_job_watchdog: "off"
   metrics_key: ""
   additional_envs: []
 
 github:
-  enabled: false
   setup_method: dashboard
-  app_id: 1
-  client_id: disabled-for-catalog-ci
-  app_slug: disabled-for-catalog-ci
-  client_secret: disabled-for-catalog-ci
-  private_key: disabled-for-catalog-ci
   public_url: http://127.0.0.1:30757
-
-alerts:
-  enabled: false
 
 network:
   networks: []

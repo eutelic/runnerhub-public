@@ -34,6 +34,7 @@ RunnerHub's binaries read these `RUNNERHUB_*` variables, but no other guide expl
 | `RUNNERHUB_WAKE_TIMEOUT` | `3m` | How long a host may take to send a heartbeat after a Wake-on-LAN request before it is reported as not woken. A Go duration such as `90s` or `5m`; `0` means the default. |
 | `RUNNERHUB_AUTO_WAKE_COOLDOWN` | `15m` | How long [automatic wake](SELF_HOSTING.md#waking-a-host-automatically) leaves a host alone after it did not wake, counted from the end of `RUNNERHUB_WAKE_TIMEOUT`, or after it woke but no job started on it, counted from its last heartbeat. A Go duration; `0` means the default. |
 | `RUNNERHUB_MACHINE_ID_FILE` | None | Path of a read-only mount of the host's `/etc/machine-id`, for a control plane in a container. RunnerHub uses it only to keep [idle sleep](SELF_HOSTING.md#putting-idle-hosts-to-sleep) from suspending its own machine. Without it, such a control plane puts no host to sleep. |
+| `RUNNERHUB_DEPLOYER_ENABLED` | `true` | Whether the dashboard offers the TrueNAS redeployer. When `false`, the control plane never calls the TrueNAS API, does no automatic redeploys, and hides the **Deployments** page (except while new jobs are paused, because that page resumes them). A redeployer that is already installed keeps running; remove its app in TrueNAS. |
 | `RUNNERHUB_DEPLOYER_BOOTSTRAP_ROOT` | `/data/deployer-bootstrap` | Folder where the control plane saves the TrueNAS deployer's setup: its state, its automatic-publishing rules and its secrets. |
 
 ## Host agent (`runnerhub-agent`)

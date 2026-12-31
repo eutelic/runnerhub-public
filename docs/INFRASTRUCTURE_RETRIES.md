@@ -87,7 +87,7 @@ RUNNERHUB_INFRA_RETRY=retry
 RUNNERHUB_INFRA_RETRY_REPOSITORIES=your-org/test-repo
 ```
 
-To stop, set the mode to `dry-run` or `off`. The TrueNAS catalog app doesn't offer this setting.
+To stop, set the mode to `dry-run` or `off`. In the TrueNAS catalog app, add the variables under **Additional Environment Variables**.
 
 ## Reading the events
 
